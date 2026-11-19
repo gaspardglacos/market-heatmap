@@ -1,0 +1,2376 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import threading
+import time
+
+from PySide6.QtCore import QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+    QWheelEvent,
+)
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizeGrip,
+    QSizePolicy,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from scanner.models import (
+    AssetCategory,
+    AssetItem,
+    FilterState,
+    SizeMode,
+    Timeframe,
+    TIMEFRAME_COLOR_SCALE,
+    change_to_rgb,
+    compute_top_movers,
+    filter_assets,
+    format_market_cap,
+    format_pct,
+    format_price,
+)
+from scanner.te_client import TradingEconomicsClient
+from scanner.treemap import Rect, TileBox, TreemapLayout, compute_treemap
+from scanner.volume_client import fetch_dollar_volumes
+
+def _make_svg_icon(paths_svg: str, color: str = "#d8e2f3", size: int = 15) -> QIcon:
+    """Render an ultra-light precision stroke SVG into a HiDPI QIcon."""
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+        f'fill="none" stroke="{color}" stroke-width="1.7" '
+        f'stroke-linecap="round" stroke-linejoin="round">{paths_svg}</svg>'
+    )
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(dpr)
+    painter = QPainter(pm)
+    renderer.render(painter, QRectF(0, 0, size, size))
+    painter.end()
+    return QIcon(pm)
+
+
+SVG_SIDEBAR_PANEL = '<rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/>'
+SVG_SEARCH = '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/>'
+SVG_TREEMAP = '<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/>'
+SVG_EQUAL_GLOBE = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a12 12 0 0 1 0 18"/><path d="M12 3a12 12 0 0 0 0 18"/>'
+SVG_DOLLAR = '<circle cx="12" cy="12" r="9"/><path d="M14.8 9a2.5 2.5 0 0 0-2.5-2h-1a2.3 2.3 0 0 0 0 4.6h1.4a2.3 2.3 0 0 1 0 4.6h-1.2a2.5 2.5 0 0 1-2.5-2"/><line x1="12" y1="5.5" x2="12" y2="18.5"/>'
+SVG_CLOCK = '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>'
+SVG_ZOOM_RESET = '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/><line x1="8.5" y1="11" x2="13.5" y2="11"/>'
+SVG_PIN = '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>'
+
+SVG_CAT_STOCKS = '<polyline points="3 17 9 11 13 15 21 7"/><polyline points="16 7 21 7 21 12"/>'
+SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>'
+SVG_CAT_CRYPTOS = '<polygon points="12 2 20 7 20 17 12 22 4 17 4 7"/><polyline points="12 22 12 12 20 7"/><line x1="12" y1="12" x2="4" y2="7"/>'
+SVG_CAT_BONDS = '<path d="M12 3l8 4.5v5c0 4.8-3.4 8-8 9.5-4.6-1.5-8-4.7-8-9.5v-5z"/><line x1="9" y1="14" x2="15" y2="8"/>'
+
+CATEGORY_SVGS: dict[AssetCategory, str] = {
+    AssetCategory.STOCKS: SVG_CAT_STOCKS,
+    AssetCategory.INDEXES: SVG_CAT_INDEXES,
+    AssetCategory.CRYPTOS: SVG_CAT_CRYPTOS,
+    AssetCategory.BONDS: SVG_CAT_BONDS,
+}
+
+
+DARK_STYLESHEET = """
+QMainWindow, QWidget#root {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #0b0e14, stop:0.55 #0e131d, stop:1 #090c12);
+    color: #dde5f2;
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 13px;
+}
+QFrame#topbar {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 26),
+        stop:0.16 rgba(255, 255, 255, 9),
+        stop:0.52 rgba(22, 28, 40, 215),
+        stop:1 rgba(14, 18, 27, 236));
+    border: 1px solid rgba(255, 255, 255, 34);
+    border-radius: 13px;
+}
+QFrame#sidebar {
+    background-color: #21252e;
+    border-right: 1px solid #333946;
+}
+QFrame#collapsedRail {
+    background-color: #21252e;
+    border-right: 1px solid #353c4a;
+}
+QFrame#viewAsCard {
+    background-color: #171a21;
+    border-radius: 9px;
+}
+QFrame#canvasFrame {
+    background-color: #0d1119;
+    border: 1px solid rgba(255, 255, 255, 20);
+    border-radius: 10px;
+}
+QFrame#bottombar {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 16),
+        stop:0.35 rgba(19, 24, 36, 216),
+        stop:1 rgba(12, 16, 24, 235));
+    border: 1px solid rgba(255, 255, 255, 24);
+    border-radius: 10px;
+}
+QFrame#glassIsland {
+    background: rgba(255, 255, 255, 11);
+    border: 1px solid rgba(255, 255, 255, 22);
+    border-radius: 9px;
+}
+QFrame#statusPill {
+    background: rgba(255, 255, 255, 9);
+    border: 1px solid rgba(255, 255, 255, 20);
+    border-radius: 9px;
+}
+QLineEdit {
+    background: rgba(8, 12, 19, 170);
+    color: #f1f5f9;
+    border: 1px solid rgba(255, 255, 255, 24);
+    border-radius: 9px;
+    padding: 4px 10px;
+    selection-background-color: #3898ff;
+}
+QLineEdit:focus {
+    border: 1px solid rgba(76, 166, 255, 190);
+    background: rgba(10, 15, 24, 210);
+}
+QLineEdit#pollInput {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 2px 2px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+QLineEdit#pollInput:focus {
+    background: transparent;
+    border: none;
+}
+QComboBox#finvizSelect {
+    background-color: #1f232c;
+    color: #e6ebf4;
+    border: 1px solid #3c4352;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QComboBox#finvizSelect:hover {
+    background-color: #272c37;
+    border: 1px solid #4e5769;
+}
+QComboBox#finvizSelect::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox QAbstractItemView {
+    background-color: #1c2029;
+    color: #f1f5f9;
+    selection-background-color: #3a4150;
+    border: 1px solid #3c4352;
+    border-radius: 8px;
+    padding: 4px;
+}
+QPushButton {
+    background: rgba(255, 255, 255, 12);
+    color: #d8e2f3;
+    border: 1px solid rgba(255, 255, 255, 22);
+    border-radius: 9px;
+    padding: 4px 9px;
+    font-weight: 500;
+}
+QPushButton:hover {
+    background: rgba(255, 255, 255, 24);
+    border: 1px solid rgba(255, 255, 255, 42);
+}
+QPushButton:checked {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(78, 168, 255, 195),
+        stop:1 rgba(37, 117, 214, 215));
+    border: 1px solid rgba(138, 202, 255, 180);
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#dockBtn {
+    background-color: #22262f;
+    border: 1px solid #3c4352;
+    border-radius: 7px;
+    padding: 0px;
+}
+QPushButton#dockBtn:hover {
+    background-color: #2d3340;
+    border: 1px solid #525b6e;
+}
+QPushButton#dockBtn:checked {
+    background-color: #22262f;
+    border: 1px solid #3c4352;
+}
+QPushButton#viewAsBtn {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: #9ba5b8;
+    text-align: left;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#viewAsBtn:hover {
+    background-color: #252a34;
+    color: #e2e8f0;
+}
+QPushButton#viewAsBtn:checked {
+    background-color: #3a4150;
+    border: none;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#sizePillBtn {
+    background-color: #21252e;
+    border: 1px solid #3c4352;
+    border-radius: 8px;
+    color: #c5cedf;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#sizePillBtn:hover {
+    background-color: #2a2f3b;
+    border: 1px solid #525b6e;
+    color: #ffffff;
+}
+QPushButton#sizePillBtn:checked {
+    background-color: #323846;
+    border: 1px solid #6b768c;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#dollarVolBtn {
+    background-color: #21252e;
+    border: 1px solid #3c4352;
+    border-radius: 8px;
+    color: #c5cedf;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#dollarVolBtn:hover {
+    background-color: #2a2f3b;
+    border: 1px solid #525b6e;
+    color: #ffffff;
+}
+QPushButton#dollarVolBtn:checked {
+    background-color: #2e8ae6;
+    border: 1px solid #489ef5;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#mapFilterBtn {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: #8b95a8;
+    text-align: left;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#mapFilterBtn:hover {
+    background-color: #292e39;
+    color: #e2e8f0;
+}
+QPushButton#mapFilterBtn:checked {
+    background-color: #3b4252;
+    border: none;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#linkBtn {
+    background: transparent;
+    border: none;
+    color: #7eb8ff;
+    padding: 2px 5px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#linkBtn:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 12);
+    border-radius: 5px;
+}
+QScrollArea, QScrollArea > QWidget, QWidget#groupsContainer {
+    border: none;
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 2px 0px;
+}
+QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 34);
+    border-radius: 3px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: rgba(255, 255, 255, 62);
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QPushButton#moverBtn {
+    background: transparent;
+    border: none;
+    color: #b7c4d8;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: left;
+    padding: 0 2px;
+}
+QPushButton#moverBtn:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 20);
+    border-radius: 4px;
+}
+QPushButton#winBtn {
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    color: rgba(216, 226, 243, 110);
+    font-size: 15px;
+    font-weight: 600;
+    padding: 0px;
+}
+QPushButton#winBtn:hover {
+    background: rgba(255, 255, 255, 30);
+    color: #ffffff;
+}
+QPushButton#winCloseBtn {
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    color: rgba(216, 226, 243, 110);
+    font-size: 15px;
+    font-weight: 600;
+    padding: 0px;
+}
+QPushButton#winCloseBtn:hover {
+    background: #e81123;
+    color: #ffffff;
+}
+"""
+
+
+class VolumeWorker(QThread):
+    """Background worker refreshing dollar volume via yfinance without blocking live price polling."""
+
+    volumes_ready = Signal(dict)
+
+    def __init__(self, refresh_seconds: float = 120.0) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._refresh_seconds = max(30.0, refresh_seconds)
+        self._items: list[AssetItem] = []
+        self._stop = False
+        self._wake = threading.Event()
+        self._has_initial = False
+
+    def submit_items(self, items: list[AssetItem]) -> None:
+        with self._lock:
+            self._items = list(items)
+            should_wake = not self._has_initial and bool(items)
+        if should_wake:
+            self._wake.set()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop = True
+        self._wake.set()
+
+    def run(self) -> None:
+        while True:
+            self._wake.wait(timeout=self._refresh_seconds)
+            self._wake.clear()
+            with self._lock:
+                if self._stop:
+                    return
+                items = list(self._items)
+            if not items:
+                continue
+            try:
+                vols = fetch_dollar_volumes(items)
+                if vols:
+                    self._has_initial = True
+                    self.volumes_ready.emit(vols)
+            except Exception:
+                pass
+
+
+def _remaining_wait(cycle_start: float, interval: float, now: float) -> float:
+    """Seconds until the next fixed-cadence tick (0 when the cycle overran)."""
+    return max(0.0, cycle_start + interval - now)
+
+
+class ScannerWorker(QThread):
+    snapshot_ready = Signal(list, str)
+    status_changed = Signal(str)
+    category_health_ready = Signal(dict)
+    startup_progress = Signal(int, int)
+
+    def __init__(
+        self,
+        obscura_bin: str = "obscura",
+        poll_interval: float = 5.0,
+        refresh_minutes: float = 45.0,
+        recycle_hours: float = 6.0,
+    ) -> None:
+        super().__init__()
+        self.obscura_bin = obscura_bin
+        self._lock = threading.Lock()
+        self._poll_interval = max(5.0, poll_interval)
+        self._enabled_categories: set[AssetCategory] = set(AssetCategory)
+        self._stop_requested = False
+        self._wake_event: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._client = TradingEconomicsClient(
+            obscura_bin=obscura_bin,
+            refresh_minutes=refresh_minutes,
+            recycle_hours=recycle_hours,
+        )
+
+    def set_enabled_categories(self, categories: set[AssetCategory]) -> None:
+        with self._lock:
+            self._enabled_categories = set(categories)
+        self.wake()
+
+    def set_poll_interval(self, seconds: float) -> None:
+        with self._lock:
+            self._poll_interval = max(5.0, seconds)
+        self.wake()
+
+    def wake(self) -> None:
+        if self._loop is not None and self._wake_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._wake_event.set)
+            except RuntimeError:
+                pass
+
+    def _emit_startup_progress(self, opened: int, total: int) -> None:
+        self.startup_progress.emit(opened, total)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_requested = True
+        self.wake()
+
+    def force_cleanup(self) -> None:
+        self._client.close_sync()
+
+    def run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._wake_event = asyncio.Event()
+        try:
+            loop.run_until_complete(self._run_loop())
+        finally:
+            # Let pending cancellations/close coroutines finish before the loop
+            # dies, otherwise half-closed websockets and subprocess pipes are left
+            # for interpreter finalization to untangle (that is the multi-second
+            # delay users see after the window disappears).
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            self._client.close_sync()
+            loop.close()
+            self._loop = None
+
+    async def _run_loop(self) -> None:
+        self.status_changed.emit("Loading live market data...")
+        try:
+            ready_ms = await self._client.start()
+            self.status_changed.emit("Connecting to live feeds...")
+        except Exception as exc:
+            self.status_changed.emit(f"Startup error: {exc}")
+            return
+
+        try:
+            while True:
+                with self._lock:
+                    if self._stop_requested:
+                        break
+                    cats = set(self._enabled_categories)
+                    interval = self._poll_interval
+
+                cycle_start = time.perf_counter()
+                if cats:
+                    result = await self._client.poll_categories(
+                        cats, on_progress=self._emit_startup_progress
+                    )
+                    if result.items:
+                        self.snapshot_ready.emit(result.items, result.status)
+                    else:
+                        self.status_changed.emit(result.status)
+                    self.category_health_ready.emit(result.health)
+                else:
+                    await self._client.close_disabled_tabs(set())
+                    self.snapshot_ready.emit([], "No categories selected")
+                    self.category_health_ready.emit({})
+
+                # Fixed cadence: the next tick lands at cycle_start + interval,
+                # so poll duration no longer stretches the refresh cycle.
+                assert self._wake_event is not None
+                remaining = _remaining_wait(cycle_start, interval, time.perf_counter())
+                if remaining > 0.0:
+                    self._wake_event.clear()
+                    try:
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            await self._client.close()
+
+
+# Pre-cached font pools and reusable colors/pens for >60fps TreemapCanvas painting
+_FONT_TICKER: dict[int, QFont] = {}
+_FONT_PCT: dict[int, QFont] = {}
+_FONT_PRICE: dict[int, QFont] = {}
+_FM_TICKER: dict[int, QFontMetrics] = {}
+
+_CLR_BG = QColor("#0d1119")
+_CLR_CAT_BG = QColor("#151923")
+_CLR_CAT_HDR = QColor("#11151e")
+_CLR_CAT_TXT = QColor("#8e9bb3")
+_CLR_GRP_HDR = QColor("#1a1f2b")
+_CLR_GRP_TXT = QColor("#c4cde0")
+_CLR_WHITE = QColor("#ffffff")
+_CLR_PCT_TXT = QColor("#f4f6fa")
+_CLR_PRICE_TXT = QColor("#dbe3f0")
+_CLR_SHADOW = QColor(0, 0, 0, 170)
+_PEN_BORDER = QPen(QColor("#0d1017"), 1.0)
+_PEN_HOVER = QPen(QColor("#f8fafc"), 1.5)
+
+
+def _get_ticker_font(pt: int) -> tuple[QFont, QFontMetrics]:
+    f = _FONT_TICKER.get(pt)
+    if f is None:
+        f = QFont("Segoe UI", pt, QFont.Weight.Bold)
+        _FONT_TICKER[pt] = f
+        _FM_TICKER[pt] = QFontMetrics(f)
+    return f, _FM_TICKER[pt]
+
+
+def _get_pct_font(pt: int) -> QFont:
+    f = _FONT_PCT.get(pt)
+    if f is None:
+        f = QFont("Segoe UI", pt, QFont.Weight.DemiBold)
+        _FONT_PCT[pt] = f
+    return f
+
+
+def _get_price_font(pt: int) -> QFont:
+    f = _FONT_PRICE.get(pt)
+    if f is None:
+        f = QFont("Segoe UI", pt)
+        _FONT_PRICE[pt] = f
+    return f
+
+
+class TreemapCanvas(QWidget):
+    zoom_changed = Signal(float)
+
+    MIN_ZOOM = 1.0
+    MAX_ZOOM = 10.0
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self._items: list[AssetItem] = []
+        self._size_mode: SizeMode = SizeMode.MARKET_CAP
+        self._timeframe: Timeframe = Timeframe.D1
+        self._layout: TreemapLayout = TreemapLayout([], [], [])
+        self._tile_cache: list[tuple[TileBox, QColor, str, str]] = []
+        self._hovered_id: str | None = None
+        self._status_overlay: str = "Loading live market data..."
+
+        # Startup loading state: rotating spinner + text until the first snapshot
+        self._loading = True
+        self._loading_angle = 0
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setInterval(80)
+        self._loading_timer.timeout.connect(self._step_loading)
+        self._loading_timer.start()
+        self._loading_progress: tuple[int, int] | None = None
+
+        # Smooth scroll-zoom and pan state
+        self._zoom: float = 1.0
+        self._target_zoom: float = 1.0
+        self._pan_x: float = 0.0
+        self._pan_y: float = 0.0
+        self._target_pan_x: float = 0.0
+        self._target_pan_y: float = 0.0
+
+        self._drag_active: bool = False
+        self._drag_moved: bool = False
+        self._drag_last_pos: QPointF | None = None
+
+        # Multi-layer QPixmap cache for 60+ fps zoom/pan & instant hover
+        self._layout_version: int = 0
+        self._settled_pixmap: QPixmap | None = None
+        self._settled_key: tuple[int, int, int, int, int, int] | None = None
+        self._settled_zoom: float = 1.0
+        self._settled_pan_x: float = 0.0
+        self._settled_pan_y: float = 0.0
+        self._settled_version: int = -1
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._step_zoom_animation)
+
+    def set_data(
+        self,
+        items: list[AssetItem],
+        size_mode: SizeMode,
+        timeframe: Timeframe,
+        empty_message: str | None = None,
+    ) -> None:
+        self._items = items
+        self._size_mode = size_mode
+        self._timeframe = timeframe
+        if empty_message is not None:
+            self._status_overlay = empty_message
+        # Only real data ends the loading screen. Restoring saved settings
+        # (size mode / timeframe) repaints an empty canvas during __init__,
+        # which must not kill the startup spinner or its progress bar.
+        if items:
+            if self._loading:
+                self.set_loading(False)
+            self._loading_progress = None
+        self._recompute()
+        self.update()
+
+    def set_overlay_message(self, message: str) -> None:
+        self._status_overlay = message
+        if not self._items:
+            self.update()
+
+    def set_loading(self, loading: bool) -> None:
+        if loading == self._loading:
+            return
+        self._loading = loading
+        if loading:
+            self._loading_timer.start()
+        else:
+            self._loading_timer.stop()
+        self.update()
+
+    def set_loading_progress(self, opened: int, total: int) -> None:
+        self._loading_progress = (opened, max(0, total))
+        if self._loading:
+            self.update()
+
+    def _step_loading(self) -> None:
+        if not self._loading:
+            self._loading_timer.stop()
+            return
+        self._loading_angle = (self._loading_angle + 40) % 360
+        self.update()
+
+    def _paint_loading(self, painter: QPainter) -> None:
+        """Unmissable startup loading state: big spinner ring, bold text, and a
+        progress bar fed by real per-feed milestones.
+
+        While tabs open (or before the first tab reports), the determinate feed
+        counter has nothing to show yet, so the bar falls back to an endless
+        striped marquee band instead of an empty track."""
+        cw = float(self.width())
+        ch = float(self.height())
+        cy = ch / 2.0 - 34.0
+        r = 26.0
+        ring = QRectF(cw / 2.0 - r, cy - r, 2.0 * r, 2.0 * r)
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # Dark track ring first so the spinner reads as a circle, then the bright arc
+        painter.setPen(QPen(QColor("#2a3244"), 5.0))
+        painter.drawArc(ring, 0, 360 * 16)
+        pen = QPen(QColor("#c3d2ee"), 5.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawArc(ring, int(-self._loading_angle * 16), -100 * 16)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+        painter.setPen(_CLR_PRICE_TXT)
+        painter.setFont(_get_ticker_font(14)[0])
+        painter.drawText(
+            QRectF(0.0, cy + r + 18.0, cw, 30.0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+            self._status_overlay,
+        )
+
+        # Prominent progress bar: a real bounded fill from real milestones
+        # (N of 4 feeds ready), or an endless striped band until the first
+        # milestone lands so the bar never reads as a frozen empty track.
+        opened, total = self._loading_progress or (0, 0)
+        frac = max(0.0, min(1.0, opened / total)) if total > 0 else 0.0
+        bw, bh = 280.0, 7.0
+        bx = (cw - bw) / 2.0
+        by = cy + r + 18.0 + 34.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#232b3a"))
+        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 3.5, 3.5)
+        if total > 0:
+            if frac > 0.0:
+                painter.setBrush(QColor("#7fb0f0"))
+                painter.drawRoundedRect(QRectF(bx, by, bw * frac, bh), 3.5, 3.5)
+        else:
+            # Indeterminate marquee: a bright band bouncing inside the track
+            # (constant ~5.2s round trip, derived from the spinner's angle).
+            band_w = bw * 0.32
+            phase = (self._loading_angle / 360.0) % 1.0
+            tri = 1.0 - abs(1.0 - 2.0 * phase)
+            painter.setBrush(QColor("#7fb0f0"))
+            painter.drawRoundedRect(
+                QRectF(bx + (bw - band_w) * tri, by, band_w, bh), 3.5, 3.5
+            )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        caption = f"{opened} of {total} feeds connected" if total > 0 else ""
+        painter.setPen(_CLR_CAT_TXT)
+        painter.setFont(_get_price_font(11))
+        painter.drawText(
+            QRectF(0.0, by + bh + 8.0, cw, 24.0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+            caption,
+        )
+
+    def _recompute(self) -> None:
+        self._layout = compute_treemap(
+            self._items,
+            float(self.width()),
+            float(self.height()),
+            self._size_mode,
+        )
+        tf = self._timeframe
+        cache: list[tuple[TileBox, QColor, str, str]] = []
+        for tb in self._layout.tiles:
+            item = tb.item
+            pct = item.pct_for(tf)
+            cr, cg, cb = change_to_rgb(pct, item.category, tf)
+            pct_txt = format_pct(pct)
+            if item.price is not None:
+                unit = "%" if item.category == AssetCategory.BONDS else ""
+                price_txt = format_price(item.price) + unit
+            else:
+                price_txt = ""
+            cache.append((tb, QColor(cr, cg, cb), pct_txt, price_txt))
+        self._tile_cache = cache
+        self._layout_version += 1
+        self._settled_pixmap = None
+        self._settled_key = None
+
+        self._target_pan_x, self._target_pan_y = self._clamp_pan(
+            self._target_pan_x, self._target_pan_y, self._target_zoom
+        )
+        self._pan_x, self._pan_y = self._clamp_pan(self._pan_x, self._pan_y, self._zoom)
+        self.update() # Ensure immediate refresh after data change
+
+    def _warm_base_cache(self) -> None:
+        # DEPRECATED: Base map caching removed to ensure 100% real-time crisp updates
+        pass
+
+    def _clamp_pan(self, px: float, py: float, zoom: float) -> tuple[float, float]:
+        max_x = max(0.0, float(self.width()) * (zoom - 1.0))
+        max_y = max(0.0, float(self.height()) * (zoom - 1.0))
+        return max(0.0, min(max_x, px)), max(0.0, min(max_y, py))
+
+    def _to_view_rect(self, r: Rect) -> QRectF:
+        z = self._zoom
+        return QRectF(
+            r.x * z - self._pan_x,
+            r.y * z - self._pan_y,
+            r.w * z,
+            r.h * z,
+        )
+
+    def zoom_toward(self, factor: float, anchor: QPointF | None = None) -> None:
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        ax = anchor.x() if anchor is not None else w * 0.5
+        ay = anchor.y() if anchor is not None else h * 0.5
+
+        old_z = self._target_zoom
+        new_z = max(self.MIN_ZOOM, min(self.MAX_ZOOM, old_z * factor))
+        if abs(new_z - 1.0) < 0.03:
+            new_z = 1.0
+
+        # Anchor virtual coordinates under the cursor
+        ux = (ax + self._target_pan_x) / (w * old_z)
+        uy = (ay + self._target_pan_y) / (h * old_z)
+        new_px = ux * (w * new_z) - ax
+        new_py = uy * (h * new_z) - ay
+        self._target_zoom = new_z
+        self._target_pan_x, self._target_pan_y = self._clamp_pan(new_px, new_py, new_z)
+
+        self.zoom_changed.emit(self._target_zoom)
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def reset_zoom(self) -> None:
+        self._target_zoom = 1.0
+        self._target_pan_x = 0.0
+        self._target_pan_y = 0.0
+        self.zoom_changed.emit(1.0)
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def _step_zoom_animation(self) -> None:
+        dz = self._target_zoom - self._zoom
+        dx = self._target_pan_x - self._pan_x
+        dy = self._target_pan_y - self._pan_y
+        if abs(dz) < 0.004 and abs(dx) < 0.35 and abs(dy) < 0.35:
+            self._zoom = self._target_zoom
+            self._pan_x = self._target_pan_x
+            self._pan_y = self._target_pan_y
+            self._anim_timer.stop()
+        else:
+            ease = 0.32
+            self._zoom += dz * ease
+            self._pan_x += dx * ease
+            self._pan_y += dy * ease
+            self._pan_x, self._pan_y = self._clamp_pan(self._pan_x, self._pan_y, self._zoom)
+        self.update()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y()
+        if delta != 0:
+            steps = delta / 120.0
+            factor = 1.22 ** steps
+            self.zoom_toward(factor, event.position())
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._recompute()
+
+    def _hit_test(self, pos: QPointF) -> TileBox | None:
+        px, py = pos.x(), pos.y()
+        for tb in self._layout.tiles:
+            vr = self._to_view_rect(tb.rect)
+            if vr.x() <= px <= vr.x() + vr.width() and vr.y() <= py <= vr.y() + vr.height():
+                return tb
+        return None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_active and self._drag_last_pos is not None and self._zoom > 1.0:
+            delta = event.position() - self._drag_last_pos
+            if delta.manhattanLength() > 2.0:
+                self._drag_moved = True
+            self._drag_last_pos = event.position()
+            self._target_pan_x, self._target_pan_y = self._clamp_pan(
+                self._target_pan_x - delta.x(),
+                self._target_pan_y - delta.y(),
+                self._target_zoom,
+            )
+            self._pan_x, self._pan_y = self._clamp_pan(
+                self._pan_x - delta.x(),
+                self._pan_y - delta.y(),
+                self._zoom,
+            )
+            QToolTip.hideText()
+            self.update()
+            event.accept()
+            return
+
+        hit = self._hit_test(event.position())
+        new_id = hit.item.id if hit else None
+        if new_id != self._hovered_id:
+            self._hovered_id = new_id
+            self.update()
+        if hit is not None:
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                self._format_tooltip(hit.item),
+                self,
+            )
+        else:
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        if self._hovered_id is not None:
+            self._hovered_id = None
+            self.update()
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    # Zero click popups/charts; drag pans when zoomed in
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._zoom > 1.0:
+            self._drag_active = True
+            self._drag_moved = False
+            self._drag_last_pos = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._drag_active:
+            self._drag_active = False
+            self._drag_last_pos = None
+            self.unsetCursor()
+            self.update()
+        event.accept()
+
+    def _format_tooltip(self, item: AssetItem) -> str:
+        unit = "%" if item.category == AssetCategory.BONDS else ""
+        price_str = format_price(item.price) + unit
+        lines = [
+            f"<b>{item.ticker}</b> — {item.name}",
+            f"<span style='color:#9aa6bd'>{item.category.value} · {item.group}"
+            + (f" / {item.subgroup}" if item.subgroup else "")
+            + "</span>",
+            f"{'Yield' if item.category == AssetCategory.BONDS else 'Price'}: <b>{price_str}</b>",
+            f"1D: <b>{format_pct(item.pct_1d)}</b>  |  1W: {format_pct(item.pct_1w)}  |  1M: {format_pct(item.pct_1m)}",
+            f"YTD: {format_pct(item.pct_ytd)}  |  YoY: {format_pct(item.pct_yoy)}",
+        ]
+        if item.market_cap:
+            lines.append(f"Market Cap: <b>{format_market_cap(item.market_cap)}</b>")
+        if item.dollar_volume:
+            lines.append(f"Dollar Vol: <b>{format_market_cap(item.dollar_volume)}</b>")
+        return "<br>".join(lines)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), _CLR_BG)
+
+        if not self._tile_cache:
+            if self._loading:
+                self._paint_loading(painter)
+            else:
+                painter.setPen(_CLR_CAT_TXT)
+                painter.setFont(_get_price_font(11))
+                painter.drawText(
+                    self.rect(),
+                    Qt.AlignmentFlag.AlignCenter,
+                    self._status_overlay,
+                )
+            return
+
+        cw = float(self.width())
+        ch = float(self.height())
+        z = self._zoom
+        px = self._pan_x
+        py = self._pan_y
+        interacting = self._anim_timer.isActive() or self._drag_active
+        if interacting:
+             # Fast vector render for active zoom/pan (no blurs, minimal text shaping)
+             self._paint_vector(painter, cw, ch, z, px, py, interacting=True)
+             return
+
+        # Settled state: reuse exact viewport QPixmap
+        key = (
+            int(round(z * 1000)),
+            int(round(px * 10)),
+            int(round(py * 10)),
+            int(cw),
+            int(ch),
+            self._layout_version,
+        )
+        if self._settled_pixmap is None or self._settled_key != key:
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            pm = QPixmap(max(1, int(round(cw * dpr))), max(1, int(round(ch * dpr))))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(_CLR_BG)
+            vp = QPainter(pm)
+            self._paint_vector(vp, cw, ch, z, px, py, interacting=False)
+            vp.end()
+            self._settled_pixmap = pm
+            self._settled_key = key
+            self._settled_zoom = z
+            self._settled_pan_x = px
+            self._settled_pan_y = py
+            self._settled_version = self._layout_version
+
+        painter.drawPixmap(0, 0, self._settled_pixmap)
+
+        if self._hovered_id is not None:
+            for tb, _, _, _ in self._tile_cache:
+                if tb.item.id == self._hovered_id:
+                    r = tb.rect
+                    hr = QRectF(r.x * z - px, r.y * z - py, r.w * z, r.h * z)
+                    painter.setPen(_PEN_HOVER)
+                    painter.drawRect(
+                        QRectF(
+                            hr.x() + 0.5,
+                            hr.y() + 0.5,
+                            max(0.0, hr.width() - 1.0),
+                            max(0.0, hr.height() - 1.0),
+                        )
+                    )
+                    break
+
+
+
+    def _paint_vector(
+        self,
+        painter: QPainter,
+        cw: float,
+        ch: float,
+        z: float,
+        px: float,
+        py: float,
+        interacting: bool,
+    ) -> None:
+        # 1. Category containers & headers
+        cat_pt = max(8, min(14, int(8 * z)))
+        cat_font, cat_fm = _get_ticker_font(cat_pt)
+        for cbox in self._layout.categories:
+            cr = cbox.rect
+            cx = cr.x * z - px
+            cy = cr.y * z - py
+            c_w = cr.w * z
+            c_h = cr.h * z
+            if cx + c_w < 0 or cx > cw or cy + c_h < 0 or cy > ch:
+                continue
+            painter.fillRect(QRectF(cx, cy, c_w, c_h), _CLR_CAT_BG)
+            hr = cbox.header_rect
+            if hr.h > 0:
+                hrect = QRectF(hr.x * z - px, hr.y * z - py, hr.w * z, hr.h * z)
+                painter.fillRect(hrect, _CLR_CAT_HDR)
+                painter.setFont(cat_font)
+                painter.setPen(_CLR_CAT_TXT)
+                txt = cbox.category.value.upper()
+                if not interacting:
+                    txt = cat_fm.elidedText(txt, Qt.TextElideMode.ElideRight, max(10, int(hrect.width() - 8)))
+                painter.drawText(
+                    hrect.adjusted(5, 0, -4, 0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    txt,
+                )
+
+        # 2. Sector/Region group headers
+        grp_pt = max(8, min(13, int(8 * z)))
+        grp_font, grp_fm = _get_ticker_font(grp_pt)
+        for gbox in self._layout.groups:
+            hr = gbox.header_rect
+            if hr.h <= 0:
+                continue
+            hx = hr.x * z - px
+            hy = hr.y * z - py
+            hw = hr.w * z
+            hh = hr.h * z
+            if hx + hw < 0 or hx > cw or hy + hh < 0 or hy > ch:
+                continue
+            hrect = QRectF(hx, hy, hw, hh)
+            painter.fillRect(hrect, _CLR_GRP_HDR)
+            painter.setFont(grp_font)
+            painter.setPen(_CLR_GRP_TXT)
+            txt = gbox.title.upper()
+            if not interacting:
+                txt = grp_fm.elidedText(txt, Qt.TextElideMode.ElideRight, max(8, int(hw - 6)))
+            painter.drawText(
+                hrect.adjusted(4, 0, -3, 0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                txt,
+            )
+
+        # 3. Asset tiles
+        align_center = Qt.AlignmentFlag.AlignCenter
+        for tb, fill_color, pct_txt, price_txt in self._tile_cache:
+            r = tb.rect
+            tw = r.w * z
+            th = r.h * z
+            if tw < 1.0 or th < 1.0:
+                continue
+            tx = r.x * z - px
+            ty = r.y * z - py
+            if tx + tw < 0 or tx > cw or ty + th < 0 or ty > ch:
+                continue
+
+            qrect = QRectF(tx, ty, tw, th)
+            painter.fillRect(qrect, fill_color)
+            painter.setPen(_PEN_BORDER)
+            painter.drawRect(qrect)
+
+            if tw >= 24 and th >= 14:
+                self._draw_tile_text_fast(
+                    painter,
+                    tb.item.ticker,
+                    qrect,
+                    pct_txt,
+                    price_txt,
+                    interacting,
+                    align_center,
+                )
+
+    def _draw_tile_text_fast(
+        self,
+        painter: QPainter,
+        ticker: str,
+        qrect: QRectF,
+        pct_txt: str,
+        price_txt: str,
+        interacting: bool,
+        align_center: Qt.AlignmentFlag,
+    ) -> None:
+        w = qrect.width()
+        h = qrect.height()
+        base_pt = max(8, min(32, int(min(w / 4.4, h / 2.4))))
+        ticker_font, fm_t = _get_ticker_font(base_pt)
+        ticker_txt = (
+            ticker
+            if interacting or fm_t.horizontalAdvance(ticker) <= (w - 6)
+            else fm_t.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(w - 6)))
+        )
+
+        show_pct = w >= 42 and h >= 28
+        show_price = w >= 88 and h >= 58 and bool(price_txt)
+
+        if not show_pct:
+            r = qrect.adjusted(2, 1, -2, -1)
+            painter.setFont(ticker_font)
+            if not interacting:
+                painter.setPen(_CLR_SHADOW)
+                painter.drawText(r.translated(1.0, 1.0), align_center, ticker_txt)
+            painter.setPen(_CLR_WHITE)
+            painter.drawText(r, align_center, ticker_txt)
+            return
+
+        pct_font = _get_pct_font(max(7, min(14, int(base_pt * 0.72))))
+        x_l = qrect.left() + 2
+        inner_w = w - 4
+
+        if show_price:
+            price_font = _get_price_font(max(7, min(11, int(base_pt * 0.56))))
+            t_h = h * 0.40
+            p_h = h * 0.30
+            pr_h = h * 0.24
+            top_y = qrect.top() + (h - (t_h + p_h + pr_h)) * 0.5
+            r1 = QRectF(x_l, top_y, inner_w, t_h)
+            r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
+            r3 = QRectF(x_l, top_y + t_h + p_h, inner_w, pr_h)
+
+            painter.setFont(ticker_font)
+            if not interacting:
+                painter.setPen(_CLR_SHADOW)
+                painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
+            painter.setPen(_CLR_WHITE)
+            painter.drawText(r1, align_center, ticker_txt)
+
+            painter.setFont(pct_font)
+            if not interacting:
+                painter.setPen(_CLR_SHADOW)
+                painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
+            painter.setPen(_CLR_PCT_TXT)
+            painter.drawText(r2, align_center, pct_txt)
+
+            painter.setFont(price_font)
+            painter.setPen(_CLR_PRICE_TXT)
+            painter.drawText(r3, align_center, price_txt)
+        else:
+            t_h = h * 0.50
+            p_h = h * 0.42
+            top_y = qrect.top() + (h - (t_h + p_h)) * 0.5
+            r1 = QRectF(x_l, top_y, inner_w, t_h)
+            r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
+
+            painter.setFont(ticker_font)
+            if not interacting:
+                painter.setPen(_CLR_SHADOW)
+                painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
+            painter.setPen(_CLR_WHITE)
+            painter.drawText(r1, align_center, ticker_txt)
+
+            painter.setFont(pct_font)
+            if not interacting:
+                painter.setPen(_CLR_SHADOW)
+                painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
+            painter.setPen(_CLR_PCT_TXT)
+            painter.drawText(r2, align_center, pct_txt)
+
+
+_SETTINGS_ORG = "obscura-market-scanner"
+_SETTINGS_APP = "MainWindow"
+
+
+def _settings_bool(raw: object) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _settings_float(raw: object) -> float | None:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    return None
+
+
+class MainWindow(QMainWindow):
+    _DOT_STYLES = {
+        "live": "color: #30cc5a; font-size: 8px; background: transparent;",
+        "stale": "color: #f59e0b; font-size: 8px; background: transparent;",
+        "error": "color: #f63538; font-size: 8px; background: transparent;",
+        "off": "color: #6b7280; font-size: 8px; background: transparent;",
+    }
+    _DOT_TOOLTIPS = {
+        "live": "Live Socket.IO feed",
+        "stale": "Feed quiet or cooling down",
+        "error": "Feed error or rate-limited",
+        "off": "Category disabled",
+    }
+
+    def __init__(
+        self,
+        obscura_bin: str = "obscura",
+        poll_interval: float | None = None,
+        refresh_minutes: float = 45.0,
+        recycle_hours: float = 6.0,
+        start_worker: bool = True,
+        settings: QSettings | None = None,
+        verbose: bool = False,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("Obscura Market Scanner — Trading Economics")
+        # Frameless: the app's own glass topbar doubles as the title bar, with
+        # quiet – □ × glyphs at its right edge. Saves the native title strip.
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.resize(min(1600, max(1100, int(avail.width() * 0.84))), min(980, max(680, int(avail.height() * 0.84))))
+        else:
+            self.resize(1440, 860)
+        self.setMinimumSize(280, 200)
+        self.setMaximumSize(16777215, 16777215)
+        self.setStyleSheet(DARK_STYLESHEET)
+        # Frameless windows get no OS edge resizing; track it ourselves.
+        self.setMouseTracking(True)
+        self._resize_edge: Qt.Edge | None = None
+        self._resize_start_geo: QRect | None = None
+        self._resize_start_pos: QPoint | None = None
+        self._drag_offset: QPoint | None = None
+
+        self._settings = (
+            settings if settings is not None else QSettings(_SETTINGS_ORG, _SETTINGS_APP)
+        )
+
+        # Poll interval precedence: explicit argument wins, then last saved, then 5.0
+        resolved_interval = poll_interval
+        if resolved_interval is None:
+            stored = _settings_float(self._settings.value("v1/poll_interval"))
+            resolved_interval = stored if stored is not None else 5.0
+        resolved_interval = max(5.0, float(resolved_interval))
+        self._current_poll_interval = resolved_interval
+
+        self._all_items: list[AssetItem] = []
+        self._dollar_volumes: dict[str, float] = {}
+        self._filter_state = FilterState()
+        self._mover_tickers: dict[str, list[str]] = {"gain": [], "lose": []}
+        self._group_checkboxes: dict[str, QPushButton] = {}
+        self._group_name_labels: dict[str, QLabel] = {}
+        self._group_count_labels: dict[str, QLabel] = {}
+        self._last_update_str = "—"
+        self._sidebar_pinned = True
+        self._drawer_open = False
+        self._drawer_target_open = False
+
+        self._build_ui(resolved_interval)
+        restored_categories = self._restore_ui_state()
+
+        self._worker: ScannerWorker | None = None
+        self._vol_worker: VolumeWorker | None = None
+        if start_worker:
+            self._worker = ScannerWorker(
+                obscura_bin=obscura_bin,
+                poll_interval=self._current_poll_interval,
+                refresh_minutes=refresh_minutes,
+                recycle_hours=recycle_hours,
+            )
+            self._worker.snapshot_ready.connect(self._on_snapshot)
+            self._worker.status_changed.connect(self._on_status)
+            self._worker.category_health_ready.connect(self._on_category_health)
+            self._worker.startup_progress.connect(self._on_startup_progress)
+            if verbose:
+                self._worker.status_changed.connect(self._verbose_status)
+                self._worker.snapshot_ready.connect(self._verbose_snapshot)
+            if restored_categories is not None:
+                self._worker.set_enabled_categories(restored_categories)
+            self._worker.start()
+
+            self._vol_worker = VolumeWorker(refresh_seconds=120.0)
+            self._vol_worker.volumes_ready.connect(self._on_volumes_ready)
+            self._vol_worker.start()
+
+    def _build_ui(self, poll_interval: float) -> None:
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(8)
+
+        # Floating liquid-glass top toolbar (Ignored horizontal policy so window resizes freely)
+        topbar = QFrame()
+        topbar.setObjectName("topbar")
+        topbar.setFixedHeight(46)
+        topbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        tb_layout = QHBoxLayout(topbar)
+        tb_layout.setContentsMargins(10, 5, 10, 5)
+        tb_layout.setSpacing(8)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search ticker or asset...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.addAction(
+            _make_svg_icon(SVG_SEARCH, color="#8fa0bc", size=14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.search_input.setMinimumWidth(40)
+        self.search_input.setMaximumWidth(280)
+        self.search_input.setFixedHeight(28)
+        self.search_input.textChanged.connect(self._on_search_changed)
+        tb_layout.addWidget(self.search_input, 1)
+
+        # Compact glass island for manual polling interval (seconds + Enter)
+        self._poll_island = QFrame()
+        self._poll_island.setObjectName("glassIsland")
+        self._poll_island.setFixedHeight(28)
+        pi_layout = QHBoxLayout(self._poll_island)
+        pi_layout.setContentsMargins(7, 2, 7, 2)
+        pi_layout.setSpacing(4)
+
+        poll_icon_lbl = QLabel()
+        poll_icon_lbl.setPixmap(_make_svg_icon(SVG_CLOCK, color="#93a8c9", size=13).pixmap(13, 13))
+        poll_icon_lbl.setToolTip("Refresh interval in seconds (press Enter to apply)")
+        pi_layout.addWidget(poll_icon_lbl)
+
+        self.poll_input = QLineEdit()
+        self.poll_input.setObjectName("pollInput")
+        default_sec_str = f"{int(poll_interval)}" if float(poll_interval).is_integer() else f"{poll_interval:g}"
+        self.poll_input.setText(default_sec_str)
+        self.poll_input.setPlaceholderText("5")
+        self.poll_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.poll_input.setFixedWidth(28)
+        self.poll_input.setToolTip("Refresh interval in seconds — type a number and press Enter")
+        self.poll_input.returnPressed.connect(self._on_manual_poll_changed)
+        pi_layout.addWidget(self.poll_input)
+
+        poll_unit = QLabel("s")
+        poll_unit.setStyleSheet("color: #7c8da8; font-size: 11px; font-weight: 600;")
+        pi_layout.addWidget(poll_unit)
+        tb_layout.addWidget(self._poll_island)
+
+        tb_layout.addStretch(1)
+
+        # Live status pill
+        self._status_pill = QFrame()
+        self._status_pill.setObjectName("statusPill")
+        self._status_pill.setFixedHeight(28)
+        sp_layout = QHBoxLayout(self._status_pill)
+        sp_layout.setContentsMargins(9, 2, 9, 2)
+        sp_layout.setSpacing(6)
+
+        self._status_dot = QLabel("●")
+        self._status_dot.setStyleSheet("color: #f59e0b; font-size: 9px;")
+        sp_layout.addWidget(self._status_dot)
+
+        self.status_label = QLabel("Connecting...")
+        self.status_label.setStyleSheet("color: #b7c4d8; font-size: 11px; font-weight: 500;")
+        sp_layout.addWidget(self.status_label)
+        tb_layout.addWidget(self._status_pill)
+
+        self.zoom_btn = QPushButton("1.0x")
+        self.zoom_btn.setIcon(_make_svg_icon(SVG_ZOOM_RESET, size=13))
+        self.zoom_btn.setIconSize(QSize(13, 13))
+        self.zoom_btn.setFixedHeight(28)
+        self.zoom_btn.setToolTip("Mouse wheel on map to zoom in/out; click or Ctrl+0 to reset")
+        self.zoom_btn.clicked.connect(lambda: self.canvas.reset_zoom())
+        tb_layout.addWidget(self.zoom_btn)
+
+        self.pin_btn = QPushButton()
+        self.pin_btn.setIcon(_make_svg_icon(SVG_PIN, size=14))
+        self.pin_btn.setIconSize(QSize(14, 14))
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setFixedSize(32, 28)
+        self.pin_btn.setToolTip("Pin window always on top (corner mode)")
+        self.pin_btn.toggled.connect(self._toggle_pin_on_top)
+        tb_layout.addWidget(self.pin_btn)
+
+        # Frameless window controls: Windows-proportioned targets.
+        tb_layout.addSpacing(6)
+        self.min_btn = QPushButton("–")
+        self.min_btn.setObjectName("winBtn")
+        self.min_btn.setFixedSize(46, 32)
+        self.min_btn.setToolTip("Minimize")
+        self.min_btn.clicked.connect(self.showMinimized)
+        tb_layout.addWidget(self.min_btn)
+
+        self.max_btn = QPushButton("□")
+        self.max_btn.setObjectName("winBtn")
+        self.max_btn.setFixedSize(46, 32)
+        self.max_btn.setToolTip("Maximize / restore")
+        self.max_btn.clicked.connect(self._toggle_maximized)
+        tb_layout.addWidget(self.max_btn)
+
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setObjectName("winCloseBtn")
+        self.close_btn.setFixedSize(46, 32)
+        self.close_btn.setToolTip("Close")
+        self.close_btn.clicked.connect(self.close)
+        tb_layout.addWidget(self.close_btn)
+
+        # The topbar is our title bar: drag empty areas to move the window.
+        topbar.installEventFilter(self)
+        self._topbar = topbar
+
+        outer.addWidget(topbar)
+
+        # Center area: Finviz-style sidebar + slim collapsed hover rail + treemap bezel
+        self._center_area = QWidget()
+        self._center_layout = QHBoxLayout(self._center_area)
+        self._center_layout.setContentsMargins(0, 0, 0, 0)
+        self._center_layout.setSpacing(6)
+
+        # Slim left strip visible only when sidebar is collapsed (hovering pops out sidebar)
+        self.collapsed_rail = QFrame(self._center_area)
+        self.collapsed_rail.setObjectName("collapsedRail")
+        self.collapsed_rail.setFixedWidth(26)
+        self.collapsed_rail.setMouseTracking(True)
+        rail_layout = QVBoxLayout(self.collapsed_rail)
+        rail_layout.setContentsMargins(2, 8, 2, 8)
+        rail_layout.setSpacing(0)
+
+        self.rail_dock_btn = QPushButton()
+        self.rail_dock_btn.setObjectName("dockBtn")
+        self.rail_dock_btn.setIcon(_make_svg_icon(SVG_SIDEBAR_PANEL, color="#cbd5e1", size=14))
+        self.rail_dock_btn.setIconSize(QSize(14, 14))
+        self.rail_dock_btn.setFixedSize(22, 24)
+        self.rail_dock_btn.setToolTip("Pin sidebar open (hover rail to peek)")
+        self.rail_dock_btn.clicked.connect(lambda: self._set_sidebar_pinned(True))
+        rail_layout.addWidget(self.rail_dock_btn, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        rail_layout.addStretch(1)
+        self.collapsed_rail.hide()
+        self._center_layout.addWidget(self.collapsed_rail)
+
+        # Finviz-style sidebar
+        self._sidebar_width = 216
+        self.sidebar = QFrame(self._center_area)
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(self._sidebar_width)
+        self.sidebar.setMouseTracking(True)
+
+        sb_layout = QVBoxLayout(self.sidebar)
+        sb_layout.setContentsMargins(12, 8, 10, 12)
+        sb_layout.setSpacing(8)
+
+        # Top row with right-aligned collapse dock icon button (matches Finviz screenshot)
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(2, 0, 0, 0)
+        view_hdr = QLabel("VIEW AS")
+        view_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px;")
+        hdr_row.addWidget(view_hdr)
+        hdr_row.addStretch(1)
+
+        self.sidebar_btn = QPushButton()
+        self.sidebar_btn.setObjectName("dockBtn")
+        self.sidebar_btn.setIcon(_make_svg_icon(SVG_SIDEBAR_PANEL, color="#cbd5e1", size=14))
+        self.sidebar_btn.setIconSize(QSize(14, 14))
+        self.sidebar_btn.setCheckable(True)
+        self.sidebar_btn.setChecked(True)
+        self.sidebar_btn.setFixedSize(26, 26)
+        self.sidebar_btn.setToolTip("Collapse / Pin sidebar")
+        self.sidebar_btn.toggled.connect(self._toggle_sidebar)
+        hdr_row.addWidget(self.sidebar_btn)
+        sb_layout.addLayout(hdr_row)
+
+        # ASSET CLASSES inset card (Finviz VIEW AS style)
+        view_card = QFrame()
+        view_card.setObjectName("viewAsCard")
+        vc_layout = QVBoxLayout(view_card)
+        vc_layout.setContentsMargins(4, 4, 4, 4)
+        vc_layout.setSpacing(2)
+
+        self.category_checks: dict[AssetCategory, QPushButton] = {}
+        self._category_dots: dict[AssetCategory, QLabel] = {}
+        self._category_dot_state: dict[AssetCategory, str] = {}
+        for cat in AssetCategory:
+            row = QWidget()
+            row_l = QHBoxLayout(row)
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(4)
+            btn = QPushButton(f"  {cat.value}")
+            btn.setObjectName("viewAsBtn")
+            btn.setIcon(_make_svg_icon(CATEGORY_SVGS[cat], color="#c8d2e4", size=14))
+            btn.setIconSize(QSize(14, 14))
+            btn.setCheckable(True)
+            btn.setChecked(True)
+            btn.setFixedHeight(30)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.toggled.connect(self._on_category_toggled)
+            self.category_checks[cat] = btn
+            row_l.addWidget(btn, 1)
+
+            dot = QLabel("●")
+            dot.setStyleSheet(self._DOT_STYLES["off"])
+            dot.setToolTip(self._DOT_TOOLTIPS["off"])
+            row_l.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._category_dots[cat] = dot
+            self._category_dot_state[cat] = "off"
+            vc_layout.addWidget(row)
+        sb_layout.addWidget(view_card)
+
+        # TOP MOVERS strip (recomputed per snapshot for the active timeframe)
+        movers_hdr = QLabel("TOP MOVERS")
+        movers_hdr.setStyleSheet(
+            "color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;"
+        )
+        sb_layout.addWidget(movers_hdr)
+
+        self._movers_rows: dict[str, list[QPushButton]] = {"gain": [], "lose": []}
+        movers_cols = QHBoxLayout()
+        movers_cols.setSpacing(8)
+        for kind, glyph in (("gain", "▲ Gainers"), ("lose", "▼ Losers")):
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            col_lbl = QLabel(glyph)
+            col_lbl.setStyleSheet("color: #7e889c; font-size: 9px; font-weight: 700;")
+            col.addWidget(col_lbl)
+            for i in range(5):
+                b = QPushButton("—")
+                b.setObjectName("moverBtn")
+                b.setFixedHeight(20)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setVisible(False)
+                b.clicked.connect(
+                    lambda _=False, kind=kind, idx=i: self._on_mover_clicked(kind, idx)
+                )
+                col.addWidget(b)
+                self._movers_rows[kind].append(b)
+            movers_cols.addLayout(col, 1)
+        sb_layout.addLayout(movers_cols)
+
+        # SIZE BY section (two side-by-side rounded outlined pills)
+        size_hdr = QLabel("SIZE BY")
+        size_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        sb_layout.addWidget(size_hdr)
+
+        size_row = QHBoxLayout()
+        size_row.setSpacing(8)
+        self.size_cap_btn = QPushButton(" Market")
+        self.size_cap_btn.setObjectName("sizePillBtn")
+        self.size_cap_btn.setIcon(_make_svg_icon(SVG_TREEMAP, color="#dce4f2", size=14))
+        self.size_cap_btn.setIconSize(QSize(14, 14))
+        self.size_cap_btn.setCheckable(True)
+        self.size_cap_btn.setChecked(True)
+        self.size_cap_btn.setFixedHeight(32)
+        self.size_cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.size_cap_btn.setToolTip("Size boxes by Market Cap")
+
+        self.size_eq_btn = QPushButton(" Equal")
+        self.size_eq_btn.setObjectName("sizePillBtn")
+        self.size_eq_btn.setIcon(_make_svg_icon(SVG_EQUAL_GLOBE, color="#dce4f2", size=14))
+        self.size_eq_btn.setIconSize(QSize(14, 14))
+        self.size_eq_btn.setCheckable(True)
+        self.size_eq_btn.setFixedHeight(32)
+        self.size_eq_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.size_eq_btn.setToolTip("Equal box sizes")
+
+        self.size_cap_btn.clicked.connect(lambda: self._set_size_mode(SizeMode.MARKET_CAP))
+        self.size_eq_btn.clicked.connect(lambda: self._set_size_mode(SizeMode.EQUAL))
+        size_row.addWidget(self.size_cap_btn, 1)
+        size_row.addWidget(self.size_eq_btn, 1)
+        sb_layout.addLayout(size_row)
+
+        self.size_dv_btn = QPushButton(" Dollar Volume")
+        self.size_dv_btn.setObjectName("dollarVolBtn")
+        self.size_dv_btn.setIcon(_make_svg_icon(SVG_DOLLAR, color="#e6eefb", size=14))
+        self.size_dv_btn.setIconSize(QSize(14, 14))
+        self.size_dv_btn.setCheckable(True)
+        self.size_dv_btn.setChecked(False)
+        self.size_dv_btn.setFixedHeight(32)
+        self.size_dv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.size_dv_btn.setToolTip("Size boxes by daily Dollar Volume (Price × Shares Traded)")
+        self.size_dv_btn.clicked.connect(lambda: self._set_size_mode(SizeMode.DOLLAR_VOLUME))
+        sb_layout.addWidget(self.size_dv_btn)
+
+        # SECTORS / GROUPS list (Finviz MAP FILTER style)
+        grp_hdr_row = QHBoxLayout()
+        grp_hdr_row.setContentsMargins(0, 6, 0, 0)
+        grp_hdr = QLabel("MAP FILTER")
+        grp_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px;")
+        grp_hdr_row.addWidget(grp_hdr)
+        grp_hdr_row.addStretch(1)
+        all_btn = QPushButton("All")
+        all_btn.setObjectName("linkBtn")
+        all_btn.clicked.connect(lambda: self._set_all_groups(True))
+        none_btn = QPushButton("None")
+        none_btn.setObjectName("linkBtn")
+        none_btn.clicked.connect(lambda: self._set_all_groups(False))
+        grp_hdr_row.addWidget(all_btn)
+        grp_hdr_row.addWidget(none_btn)
+        sb_layout.addLayout(grp_hdr_row)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self._groups_container = QWidget()
+        self._groups_container.setObjectName("groupsContainer")
+        self._groups_layout = QVBoxLayout(self._groups_container)
+        self._groups_layout.setContentsMargins(0, 0, 2, 0)
+        self._groups_layout.setSpacing(2)
+        self._groups_layout.addStretch(1)
+        scroll.setWidget(self._groups_container)
+        sb_layout.addWidget(scroll, 1)
+
+        # Bottom timeframe dropdown (matches Finviz "1-Day Performance" select)
+        self.tf_combo = QComboBox()
+        self.tf_combo.setObjectName("finvizSelect")
+        tf_labels = {
+            Timeframe.D1: "1-Day Performance",
+            Timeframe.W1: "1-Week Performance",
+            Timeframe.M1: "1-Month Performance",
+            Timeframe.YTD: "YTD Performance",
+            Timeframe.YOY: "YoY Performance",
+        }
+        for tf in Timeframe:
+            self.tf_combo.addItem(tf_labels[tf], tf.value)
+        self.tf_combo.setFixedHeight(34)
+        self.tf_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tf_combo.setToolTip("Performance timeframe")
+        self.tf_combo.currentIndexChanged.connect(self._on_timeframe_changed)
+        sb_layout.addWidget(self.tf_combo)
+
+        self._center_layout.addWidget(self.sidebar)
+
+        canvas_frame = QFrame(self._center_area)
+        canvas_frame.setObjectName("canvasFrame")
+        cf_layout = QVBoxLayout(canvas_frame)
+        cf_layout.setContentsMargins(1, 1, 1, 1)
+        cf_layout.setSpacing(0)
+
+        self.canvas = TreemapCanvas()
+        self.canvas.zoom_changed.connect(self._on_zoom_changed)
+        cf_layout.addWidget(self.canvas)
+        self._center_layout.addWidget(canvas_frame, 1)
+        outer.addWidget(self._center_area, 1)
+
+        # Smooth slide-in / slide-out animation for collapsed hover drawer
+        self._drawer_anim = QVariantAnimation(self)
+        self._drawer_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._drawer_anim.valueChanged.connect(self._on_drawer_anim_step)
+        self._drawer_anim.finished.connect(self._on_drawer_anim_finished)
+
+        self._hover_leave_timer = QTimer(self)
+        self._hover_leave_timer.setInterval(90)
+        self._hover_leave_timer.timeout.connect(self._check_hover_drawer_leave)
+
+        self.collapsed_rail.installEventFilter(self)
+        self.sidebar.installEventFilter(self)
+
+        # Keyboard zoom shortcuts
+        QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self.canvas.zoom_toward(1.25))
+        QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self.canvas.zoom_toward(1.25))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.canvas.zoom_toward(1.0 / 1.25))
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.canvas.reset_zoom())
+
+        # Bottom glass legend & summary bar (Ignored horizontal policy so window resizes freely)
+        bottombar = QFrame()
+        bottombar.setObjectName("bottombar")
+        bottombar.setFixedHeight(30)
+        bottombar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        bb_layout = QHBoxLayout(bottombar)
+        bb_layout.setContentsMargins(12, 2, 6, 2)
+        bb_layout.setSpacing(6)
+
+        self.summary_label = QLabel("Waiting for data...")
+        self.summary_label.setStyleSheet("color: #9aa8bf; font-size: 11px;")
+        bb_layout.addWidget(self.summary_label)
+        bb_layout.addStretch(1)
+
+        self._legend_pills: list[tuple[QLabel, float]] = []
+        legend_fractions = (-1.0, -2.0 / 3.0, -1.0 / 3.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0)
+        legend_hexes = (
+            "#f63538",
+            "#bf4045",
+            "#8b444e",
+            "#414554",
+            "#35764e",
+            "#2f9e4f",
+            "#30cc5a",
+        )
+        for frac, hex_color in zip(legend_fractions, legend_hexes):
+            pill = QLabel("")
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pill.setFixedSize(34, 18)
+            pill.setStyleSheet(
+                f"background-color: {hex_color}; color: #ffffff; font-size: 10px; font-weight: bold; border-radius: 4px;"
+            )
+            bb_layout.addWidget(pill)
+            self._legend_pills.append((pill, frac))
+        self._refresh_legend_labels(self._filter_state.timeframe)
+
+        bb_layout.addWidget(QSizeGrip(self))
+        outer.addWidget(bottombar)
+
+    def _toggle_sidebar(self, checked: bool) -> None:
+        self._set_sidebar_pinned(checked)
+
+    def _set_sidebar_pinned(self, pinned: bool) -> None:
+        if pinned == self._sidebar_pinned:
+            return
+        self._sidebar_pinned = pinned
+        self._hover_leave_timer.stop()
+        self._drawer_anim.stop()
+        self._drawer_open = False
+        self._drawer_target_open = False
+
+        self.sidebar_btn.blockSignals(True)
+        self.sidebar_btn.setChecked(pinned)
+        self.sidebar_btn.blockSignals(False)
+
+        if pinned:
+            self.collapsed_rail.hide()
+            if self._center_layout.indexOf(self.sidebar) < 0:
+                self._center_layout.insertWidget(1, self.sidebar)
+            self.sidebar.setFixedWidth(self._sidebar_width)
+            self.sidebar.show()
+        else:
+            self._center_layout.removeWidget(self.sidebar)
+            self.sidebar.hide()
+            self.collapsed_rail.show()
+
+    def _show_hover_drawer(self) -> None:
+        if self._sidebar_pinned or self._drawer_target_open:
+            return
+        self._drawer_target_open = True
+        self._drawer_open = True
+        h = max(120, self._center_area.height())
+        start_x = self.sidebar.x() if self.sidebar.isVisible() else -self._sidebar_width
+        self.sidebar.setGeometry(start_x, 0, self._sidebar_width, h)
+        self.sidebar.show()
+        self.sidebar.raise_()
+        self._drawer_anim.stop()
+        self._drawer_anim.setDuration(170)
+        self._drawer_anim.setStartValue(start_x)
+        self._drawer_anim.setEndValue(0)
+        self._drawer_anim.start()
+        self._hover_leave_timer.start()
+
+    def _hide_hover_drawer(self) -> None:
+        if self._sidebar_pinned or not self._drawer_target_open:
+            return
+        self._drawer_target_open = False
+        self._hover_leave_timer.stop()
+        self._drawer_anim.stop()
+        self._drawer_anim.setDuration(140)
+        self._drawer_anim.setStartValue(self.sidebar.x())
+        self._drawer_anim.setEndValue(-self._sidebar_width)
+        self._drawer_anim.start()
+
+    def _on_drawer_anim_step(self, value: object) -> None:
+        x = int(value)  # type: ignore[arg-type]
+        h = max(120, self._center_area.height())
+        self.sidebar.setGeometry(x, 0, self._sidebar_width, h)
+
+    def _on_drawer_anim_finished(self) -> None:
+        if not self._sidebar_pinned and not self._drawer_target_open:
+            self._drawer_open = False
+            self.sidebar.hide()
+
+    def _check_hover_drawer_leave(self) -> None:
+        if self._sidebar_pinned or not self._drawer_target_open:
+            self._hover_leave_timer.stop()
+            return
+        if self.tf_combo.view().isVisible():
+            return
+        gpos = QCursor.pos()
+        in_sidebar = self.sidebar.isVisible() and self.sidebar.rect().contains(
+            self.sidebar.mapFromGlobal(gpos)
+        )
+        in_rail = self.collapsed_rail.isVisible() and self.collapsed_rail.rect().contains(
+            self.collapsed_rail.mapFromGlobal(gpos)
+        )
+        if not in_sidebar and not in_rail:
+            self._hide_hover_drawer()
+
+    # ---- Frameless window: drag to move, edges to resize, double-click to maximize ----
+
+    _EDGE_MARGIN = 5
+
+    def _toggle_maximized(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+            self.max_btn.setText("□")
+            self.max_btn.setToolTip("Maximize")
+        else:
+            self.showMaximized()
+            self.max_btn.setText("❐")
+            self.max_btn.setToolTip("Restore down")
+
+    def _edge_at(self, pos: QPoint) -> Qt.Edge | None:
+        """Return the resize edge(s) under a local position, None inside the body."""
+        m = self._EDGE_MARGIN
+        x, y = pos.x(), pos.y()
+        w, h = self.width(), self.height()
+        on_l, on_r = x <= m, x >= w - m
+        on_t, on_b = y <= m, y >= h - m
+        if on_t and on_l:
+            return Qt.Edge.TopEdge | Qt.Edge.LeftEdge
+        if on_t and on_r:
+            return Qt.Edge.TopEdge | Qt.Edge.RightEdge
+        if on_b and on_l:
+            return Qt.Edge.BottomEdge | Qt.Edge.LeftEdge
+        if on_b and on_r:
+            return Qt.Edge.BottomEdge | Qt.Edge.RightEdge
+        if on_t:
+            return Qt.Edge.TopEdge
+        if on_b:
+            return Qt.Edge.BottomEdge
+        if on_l:
+            return Qt.Edge.LeftEdge
+        if on_r:
+            return Qt.Edge.RightEdge
+        return None
+
+    @staticmethod
+    def _edge_cursor(edge: Qt.Edge) -> Qt.CursorShape | None:
+        has_l = bool(edge & Qt.Edge.LeftEdge)
+        has_r = bool(edge & Qt.Edge.RightEdge)
+        has_t = bool(edge & Qt.Edge.TopEdge)
+        has_b = bool(edge & Qt.Edge.BottomEdge)
+        horiz = (has_l and has_t) or (has_r and has_b)
+        vert = (has_r and has_t) or (has_l and has_b)
+        if horiz or vert:
+            return Qt.CursorShape.SizeFDiagCursor if horiz else Qt.CursorShape.SizeBDiagCursor
+        if has_l or has_r:
+            return Qt.CursorShape.SizeHorCursor
+        if has_t or has_b:
+            return Qt.CursorShape.SizeVerCursor
+        return None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            gp = event.globalPosition().toPoint()
+            edge = self._edge_at(event.position().toPoint())
+            if edge is not None:
+                self._resize_edge = edge
+                self._resize_start_geo = self.geometry()
+                self._resize_start_pos = gp
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._resize_edge is not None and self._resize_start_geo is not None:
+            self._apply_resize(event.globalPosition().toPoint())
+            event.accept()
+            return
+        if not self.isMaximized():
+            cursor = self._edge_cursor(self._edge_at(event.position().toPoint()))
+            self.setCursor(cursor) if cursor else self.unsetCursor()
+        super().mouseMoveEvent(event)
+
+    def _apply_resize(self, gp: QPoint) -> None:
+        if self._resize_start_geo is None or self._resize_start_pos is None:
+            return
+        edge = self._resize_edge
+        if edge is None:
+            return
+        g0, p0 = self._resize_start_geo, self._resize_start_pos
+        dx, dy = gp.x() - p0.x(), gp.y() - p0.y()
+        nx, ny, nw, nh = g0.x(), g0.y(), g0.width(), g0.height()
+
+        if edge & Qt.Edge.LeftEdge:
+            nw = max(self.minimumWidth(), g0.width() - dx)
+            nx = g0.x() + (g0.width() - nw)
+        if edge & Qt.Edge.RightEdge:
+            nw = max(self.minimumWidth(), g0.width() + dx)
+        if edge & Qt.Edge.TopEdge:
+            nh = max(self.minimumHeight(), g0.height() - dy)
+            ny = g0.y() + (g0.height() - nh)
+        if edge & Qt.Edge.BottomEdge:
+            nh = max(self.minimumHeight(), g0.height() + dy)
+
+        self.setGeometry(nx, ny, nw, nh)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._resize_edge is not None:
+            self._resize_edge = None
+            self._resize_start_geo = None
+            self._resize_start_pos = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        if self._resize_edge is None:
+            self.unsetCursor()
+        super().leaveEvent(event)
+
+    def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
+        et = event.type()
+        if watched is getattr(self, "_topbar", None):
+            # The topbar is the title bar: drag empty space, double-click maximizes.
+            if et == QEvent.Type.MouseButtonPress:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._drag_offset = (
+                        event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                    )
+                    return True
+            elif et == QEvent.Type.MouseMove:
+                if self._drag_offset is not None and not self.isMaximized():
+                    self.move(event.globalPosition().toPoint() - self._drag_offset)
+                    return True
+            elif et == QEvent.Type.MouseButtonRelease:
+                self._drag_offset = None
+                return True
+            elif et == QEvent.Type.MouseButtonDblClick:
+                self._toggle_maximized()
+                return True
+        elif et == QEvent.Type.Enter and watched is getattr(self, "collapsed_rail", None):
+            if not self._sidebar_pinned:
+                self._show_hover_drawer()
+        elif et == QEvent.Type.Leave and watched is getattr(self, "sidebar", None):
+            if not self._sidebar_pinned and self._drawer_target_open:
+                self._hover_leave_timer.start()
+        return super().eventFilter(watched, event)
+
+    def _on_zoom_changed(self, zoom: float) -> None:
+        self.zoom_btn.setText(f"{zoom:.1f}x")
+
+    def _toggle_pin_on_top(self, checked: bool) -> None:
+        geom = self.geometry()
+        # setWindowFlag recreates the native window; re-assert frameless so the
+        # title bar does not come back when pinning toggles.
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
+        self.setGeometry(geom)
+        self.show()
+
+    def _set_size_mode(self, mode: SizeMode) -> None:
+        self._filter_state.size_mode = mode
+        self.size_cap_btn.setChecked(mode == SizeMode.MARKET_CAP)
+        self.size_eq_btn.setChecked(mode == SizeMode.EQUAL)
+        self.size_dv_btn.setChecked(mode == SizeMode.DOLLAR_VOLUME)
+        self._apply_filters()
+
+    def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
+        """Show the active timeframe's saturation window (±3% on 1D, ±25% on YTD...)."""
+        scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
+        for pill, frac in self._legend_pills:
+            val = int(round(frac * scale))
+            pill.setText(f"{val:+d}%" if val != 0 else "0%")
+
+    def _on_timeframe_changed(self) -> None:
+        raw = self.tf_combo.currentData()
+        if raw is not None:
+            self._filter_state.timeframe = Timeframe(raw)
+            self._refresh_legend_labels(self._filter_state.timeframe)
+            self._apply_filters()
+
+    def _restore_ui_state(self) -> set[AssetCategory]:
+        """Apply persisted window/UI state; corrupt values fall back to defaults.
+
+        Category visibility is deliberately NOT restored: every launch starts
+        with all four asset classes selected so Stocks, Indexes, Cryptos and
+        Bonds all load together on the first poll. A stale saved subset would
+        silently keep the worker from ever opening the other three tabs.
+
+        Returns the enabled-category set to hand to the worker."""
+        s = self._settings
+        restored_categories: set[AssetCategory] = set(AssetCategory)
+        for cat, cb in self.category_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(True)
+            cb.blockSignals(False)
+        self._filter_state.enabled_categories = set(restored_categories)
+
+        geo = s.value("v1/geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+
+        pinned = _settings_bool(s.value("v1/sidebar_pinned"))
+        if pinned is not None:
+            self._set_sidebar_pinned(pinned)
+
+        pin_top = _settings_bool(s.value("v1/pin_on_top"))
+        if pin_top is not None:
+            self.pin_btn.setChecked(pin_top)
+
+        tf_raw = s.value("v1/timeframe")
+        if isinstance(tf_raw, str):
+            try:
+                tf = Timeframe(tf_raw)
+            except ValueError:
+                tf = None
+            if tf is not None:
+                idx = self.tf_combo.findData(tf.value)
+                if idx >= 0:
+                    # Fires _on_timeframe_changed -> state + legend labels update
+                    self.tf_combo.setCurrentIndex(idx)
+
+        sm_raw = s.value("v1/size_mode")
+        if isinstance(sm_raw, str):
+            try:
+                self._set_size_mode(SizeMode(sm_raw))
+            except ValueError:
+                pass
+
+        # Category checkboxes intentionally ignored here (see docstring):
+        # they always start fully checked so all four feeds load together.
+
+        excl_raw = s.value("v1/excluded_groups")
+        if isinstance(excl_raw, str):
+            excl_raw = [excl_raw]
+        if isinstance(excl_raw, list):
+            self._filter_state.excluded_groups = {str(g) for g in excl_raw if g}
+
+        return restored_categories
+
+    def _save_settings(self) -> None:
+        s = self._settings
+        s.setValue("v1/geometry", self.saveGeometry())
+        s.setValue("v1/sidebar_pinned", bool(self._sidebar_pinned))
+        s.setValue("v1/pin_on_top", bool(self.pin_btn.isChecked()))
+        s.setValue("v1/poll_interval", float(self._current_poll_interval))
+        s.setValue("v1/timeframe", self._filter_state.timeframe.value)
+        s.setValue("v1/size_mode", self._filter_state.size_mode.value)
+        s.setValue(
+            "v1/categories",
+            [
+                c.value
+                for c in sorted(
+                    self._filter_state.enabled_categories, key=lambda c: c.value
+                )
+            ],
+        )
+        s.setValue("v1/excluded_groups", sorted(self._filter_state.excluded_groups))
+        s.sync()
+
+    def _on_manual_poll_changed(self) -> None:
+        text = self.poll_input.text().strip()
+        try:
+            sec = float(text)
+            if sec <= 0:
+                raise ValueError("must be positive")
+            actual = max(5.0, sec)
+            self._current_poll_interval = actual
+            if self._worker is not None:
+                self._worker.set_poll_interval(actual)
+            self.poll_input.setText(f"{int(actual)}" if actual.is_integer() else f"{actual:g}")
+            self.poll_input.clearFocus()
+            self._poll_island.setStyleSheet("")
+        except ValueError:
+            self._poll_island.setStyleSheet(
+                "QFrame#glassIsland { border: 1px solid rgba(246, 53, 56, 210); background: rgba(246, 53, 56, 28); border-radius: 9px; }"
+            )
+
+    def _on_search_changed(self, text: str) -> None:
+        self._filter_state.search_query = text
+        self._apply_filters()
+
+    def _on_category_toggled(self) -> None:
+        enabled = {cat for cat, cb in self.category_checks.items() if cb.isChecked()}
+        self._filter_state.enabled_categories = enabled
+        if self._worker is not None:
+            self._worker.set_enabled_categories(enabled)
+        self._rebuild_group_checkboxes()
+        self._apply_filters()
+
+    def _update_group_row_style(self, group: str, checked: bool) -> None:
+        nl = self._group_name_labels.get(group)
+        if nl is not None:
+            nl.setStyleSheet(
+                f"background: transparent; color: {'#ffffff' if checked else '#8b95a8'}; font-weight: 600; font-size: 12px;"
+            )
+
+    def _set_all_groups(self, checked: bool) -> None:
+        for grp, cb in self._group_checkboxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+            self._update_group_row_style(grp, checked)
+            if checked:
+                self._filter_state.excluded_groups.discard(grp)
+            else:
+                self._filter_state.excluded_groups.add(grp)
+        self._apply_filters()
+
+    def _on_group_toggled(self, group: str, checked: bool) -> None:
+        self._update_group_row_style(group, checked)
+        if checked:
+            self._filter_state.excluded_groups.discard(group)
+        else:
+            self._filter_state.excluded_groups.add(group)
+        self._apply_filters()
+
+    def _rebuild_group_checkboxes(self) -> None:
+        group_counts: dict[str, int] = {}
+        for item in self._all_items:
+            if item.category in self._filter_state.enabled_categories:
+                group_counts[item.group] = group_counts.get(item.group, 0) + 1
+        available_groups = sorted(group_counts.keys())
+
+        existing = list(self._group_checkboxes.keys())
+        if existing == available_groups:
+            for grp, count in group_counts.items():
+                lbl = self._group_count_labels.get(grp)
+                if lbl is not None:
+                    lbl.setText(str(count))
+            return
+
+        # Clear existing widgets except trailing stretch
+        while self._groups_layout.count() > 1:
+            child = self._groups_layout.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        self._group_checkboxes.clear()
+        self._group_name_labels.clear()
+        self._group_count_labels.clear()
+
+        for grp in available_groups:
+            is_checked = grp not in self._filter_state.excluded_groups
+            btn = QPushButton()
+            btn.setObjectName("mapFilterBtn")
+            btn.setCheckable(True)
+            btn.setChecked(is_checked)
+            btn.setFixedHeight(28)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            row_l = QHBoxLayout(btn)
+            row_l.setContentsMargins(10, 0, 10, 0)
+            row_l.setSpacing(6)
+            name_lbl = QLabel(grp)
+            name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            cnt_lbl = QLabel(str(group_counts[grp]))
+            cnt_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            cnt_lbl.setStyleSheet("background: transparent; color: #7e889c; font-size: 11px;")
+            row_l.addWidget(name_lbl, 1)
+            row_l.addWidget(cnt_lbl)
+
+            btn.toggled.connect(lambda ch, g=grp: self._on_group_toggled(g, ch))
+            self._group_checkboxes[grp] = btn
+            self._group_name_labels[grp] = name_lbl
+            self._group_count_labels[grp] = cnt_lbl
+            self._update_group_row_style(grp, is_checked)
+            self._groups_layout.insertWidget(self._groups_layout.count() - 1, btn)
+
+    def _merge_dollar_volumes(self, items: list[AssetItem]) -> list[AssetItem]:
+        if not self._dollar_volumes:
+            return items
+        return [
+            replace(it, dollar_volume=self._dollar_volumes.get(it.id, it.dollar_volume))
+            for it in items
+        ]
+
+    def _on_volumes_ready(self, vols: dict[str, float]) -> None:
+        self._dollar_volumes.update(vols)
+        self._all_items = self._merge_dollar_volumes(self._all_items)
+        if self._filter_state.size_mode == SizeMode.DOLLAR_VOLUME or self._all_items:
+            self._apply_filters()
+
+    def _on_snapshot(self, items: list[AssetItem], status: str) -> None:
+        # Merge incoming items for enabled categories so hiding a category temporarily
+        # preserves the others cleanly while keeping fresh updates.
+        if items:
+            by_cat: dict[AssetCategory, list[AssetItem]] = {}
+            for it in items:
+                by_cat.setdefault(it.category, []).append(it)
+            kept = [it for it in self._all_items if it.category not in by_cat]
+            self._all_items = self._merge_dollar_volumes(kept + items)
+            if self._vol_worker is not None:
+                self._vol_worker.submit_items(self._all_items)
+        self._last_update_str = time.strftime("%H:%M:%S")
+        self._status_dot.setStyleSheet("color: #30cc5a; font-size: 9px;")
+        self.status_label.setText(f"{status} · {self._last_update_str}")
+        self._rebuild_group_checkboxes()
+        self._apply_filters()
+
+    def _on_status(self, status: str) -> None:
+        is_warn = any(k in status.lower() for k in ("error", "rate", "cool", "warn"))
+        if is_warn:
+            self.canvas.set_loading(False)
+        self._status_dot.setStyleSheet(
+            f"color: {'#f63538' if is_warn else '#f59e0b'}; font-size: 9px;"
+        )
+        self.status_label.setText(status)
+        self.canvas.set_overlay_message(status)
+
+    def _verbose_status(self, status: str) -> None:
+        print(f"[{time.strftime('%H:%M:%S')}] [status] {status}", flush=True)
+
+    def _verbose_snapshot(self, items: list, status: str) -> None:
+        print(f"[{time.strftime('%H:%M:%S')}] [snapshot] {status}", flush=True)
+
+    def _on_mover_clicked(self, kind: str, idx: int) -> None:
+        try:
+            ticker = self._mover_tickers[kind][idx]
+        except IndexError:
+            return
+        if ticker:
+            self.search_input.setText(ticker)
+
+    def _update_movers(self, visible: list[AssetItem]) -> None:
+        gainers, losers = compute_top_movers(visible, self._filter_state.timeframe, n=5)
+        for kind, movers in (("gain", gainers), ("lose", losers)):
+            btns = self._movers_rows[kind]
+            tickers: list[str] = []
+            for btn, item in zip(btns, movers):
+                pct = item.pct_for(self._filter_state.timeframe)
+                btn.setText(f"{item.ticker}  {format_pct(pct)}")
+                btn.setVisible(True)
+                tickers.append(item.ticker)
+            for btn in btns[len(movers):]:
+                btn.setVisible(False)
+            self._mover_tickers[kind] = tickers
+
+    def _on_category_health(self, health: dict) -> None:
+        for cat, dot in self._category_dots.items():
+            if cat not in self._filter_state.enabled_categories:
+                state = "off"
+            else:
+                h = health.get(cat)
+                if h is None:
+                    state = "stale"  # no report yet (startup or cooldown)
+                elif h.rate_limited_status is not None or not h.ok:
+                    state = "error"
+                elif h.stale:
+                    state = "stale"
+                else:
+                    state = "live"
+            if self._category_dot_state.get(cat) != state:
+                self._category_dot_state[cat] = state
+                dot.setStyleSheet(self._DOT_STYLES[state])
+                dot.setToolTip(self._DOT_TOOLTIPS[state])
+
+    def _on_startup_progress(self, opened: int, total: int) -> None:
+        self.canvas.set_loading_progress(opened, total)
+
+    def _apply_filters(self) -> None:
+        visible = filter_assets(self._all_items, self._filter_state)
+        empty_msg = None
+        if not self._filter_state.enabled_categories:
+            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, or Bonds in the sidebar."
+        elif self._all_items and not visible:
+            empty_msg = "No matching assets for the current filter."
+
+        self.canvas.set_data(
+            visible,
+            self._filter_state.size_mode,
+            self._filter_state.timeframe,
+            empty_message=empty_msg,
+        )
+
+        gainers = sum(
+            1 for i in visible if (i.pct_for(self._filter_state.timeframe) or 0.0) > 0.0
+        )
+        losers = sum(
+            1 for i in visible if (i.pct_for(self._filter_state.timeframe) or 0.0) < 0.0
+        )
+        flat = len(visible) - gainers - losers
+        bond_note = "  |  Bonds: tighter scale" if AssetCategory.BONDS in self._filter_state.enabled_categories else ""
+        self.summary_label.setText(
+            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{bond_note}"
+        )
+        self._update_movers(visible)
+
+    def load_snapshot_for_test(self, items: list[AssetItem], status: str = "SNAPSHOT") -> None:
+        self._on_snapshot(items, status)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._status_pill.setVisible(self.width() >= 660)
+        self.zoom_btn.setVisible(self.width() >= 450)
+        self.summary_label.setVisible(self.width() >= 580)
+        if not self._sidebar_pinned and self.sidebar.isVisible():
+            h = max(120, self._center_area.height())
+            self.sidebar.setGeometry(self.sidebar.x(), 0, self._sidebar_width, h)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._save_settings()
+        # Hide first so the window vanishes the instant the user clicks ✕;
+        # teardown then runs with no window on screen to look frozen.
+        self.hide()
+        if self._vol_worker is not None:
+            self._vol_worker.stop()
+            if not self._vol_worker.wait(2000):
+                self._vol_worker.terminate()
+                self._vol_worker.wait(500)
+        if self._worker is not None:
+            self._worker.stop()
+            if not self._worker.wait(4000):
+                self._worker.force_cleanup()
+                self._worker.terminate()
+                self._worker.wait(1000)
+        super().closeEvent(event)
+
+
+def run_app(
+    obscura_bin: str = "obscura",
+    poll_interval: float | None = None,
+    refresh_minutes: float = 45.0,
+    recycle_hours: float = 6.0,
+    verbose: bool = False,
+) -> int:
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(
+        obscura_bin=obscura_bin,
+        poll_interval=poll_interval,
+        refresh_minutes=refresh_minutes,
+        recycle_hours=recycle_hours,
+        start_worker=True,
+        verbose=verbose,
+    )
+    app.aboutToQuit.connect(win.close)
+    win.show()
+    return app.exec()

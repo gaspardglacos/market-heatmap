@@ -1,0 +1,11 @@
+# Obscura Market Heatmap Scanner
+# Python 3.14
+
+# Runtime
+PySide6==6.12.0      # desktop UI (QMainWindow, QPainter treemap canvas)
+websockets==16.0     # Obscura serve CDP WebSocket client
+yfinance==1.5.1      # optional dollar-volume enrichment (scanner/volume_client.py)
+
+# Testing
+pytest==9.1.1
+pytest-asyncio==1.4.0

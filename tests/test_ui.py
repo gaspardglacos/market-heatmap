@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
+from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QApplication
+
+from scanner.models import AssetCategory, AssetItem, SizeMode, Timeframe
+from scanner.ui import MainWindow, _remaining_wait
+
+
+def _app() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+def _sample_items() -> list[AssetItem]:
+    return [
+        AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 166.2, -7.5, -4.34, -8.5, -27.2, -10.8, -11.0, 5.07e12),
+        AssetItem("Stocks:AVGO", "AVGO", "Broadcom", AssetCategory.STOCKS, "Technology", "Semis", 364.3, 19.1, 5.54, 24.9, 1.9, 5.2, 7.1, 1.72e12),
+        AssetItem("Stocks:AAPL", "AAPL", "Apple", AssetCategory.STOCKS, "Technology", "Hardware", 354.8, -0.7, -0.21, 3.1, 3.9, 30.5, 30.0, 5.14e12),
+        AssetItem("Stocks:JPM", "JPM", "JPMorgan", AssetCategory.STOCKS, "Financials", "Banks", 210.0, -1.2, -0.57, 1.1, 2.2, 8.0, 14.0, 6.2e11),
+        AssetItem("Indexes:US500", "US500", "US Index 500", AssetCategory.INDEXES, "America", "", 7600.0, -26.9, -0.35, 3.3, -2.6, 11.0, 12.8, 6.59e13),
+        AssetItem("Indexes:DE40", "DE40", "Germany 40", AssetCategory.INDEXES, "Europe", "", 26772.0, 109.0, 0.41, 1.7, 5.9, 9.3, 11.3, 2.9e12),
+        AssetItem("Cryptos:BTCUSD", "BTCUSD", "Bitcoin", AssetCategory.CRYPTOS, "Cryptos", "", 71425.0, -2600.0, -3.51, -5.9, -14.0, -18.3, -28.3, 1.43e12),
+        AssetItem("Cryptos:ETHUSD", "ETHUSD", "Ether", AssetCategory.CRYPTOS, "Cryptos", "", 2014.8, -42.8, -2.08, -9.8, -19.3, -32.1, -37.6, 3.20e11),
+        AssetItem("Bonds:USGG10YR:IND", "US 10Y", "United States", AssetCategory.BONDS, "America", "10Y Sovereign", 5.134, 0.144, 2.88, 0.30, -0.09, 0.96, 1.01, None),
+        AssetItem("Bonds:GDBR10:IND", "DE 10Y", "Germany", AssetCategory.BONDS, "Europe", "10Y Sovereign", 3.357, 0.034, 1.01, 0.11, -0.10, 0.49, 0.67, None),
+    ]
+
+
+def test_main_window_filters_controls_and_click_is_noop(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=True, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_sample_items(), "LIVE · 10 assets")
+        win.resize(1000, 620)
+        app.processEvents()
+
+        assert len(win.canvas._layout.tiles) == 10
+
+        # Hide Cryptos
+        win.category_checks[AssetCategory.CRYPTOS].setChecked(False)
+        app.processEvents()
+        tickers = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert "BTCUSD" not in tickers
+        assert "NVDA" in tickers
+
+        # Search filter
+        win.search_input.setText("nvd")
+        app.processEvents()
+        assert [t.item.ticker for t in win.canvas._layout.tiles] == ["NVDA"]
+
+        win.search_input.clear()
+        win.category_checks[AssetCategory.CRYPTOS].setChecked(True)
+        app.processEvents()
+
+        # Toggle Equal vs Dollar Volume vs Market Cap
+        win.size_eq_btn.click()
+        assert win._filter_state.size_mode == SizeMode.EQUAL
+        win.size_dv_btn.click()
+        assert win._filter_state.size_mode == SizeMode.DOLLAR_VOLUME
+        win.size_cap_btn.click()
+        assert win._filter_state.size_mode == SizeMode.MARKET_CAP
+
+        # Switch Timeframe
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.W1.value))
+        assert win._filter_state.timeframe == Timeframe.W1
+
+        # Switch Poll Interval
+        win.poll_input.setText("10")
+        win.poll_input.returnPressed.emit()
+        assert win._worker._poll_interval == 10.0
+
+        # Collapse sidebar -> slim hover rail appears; hovering opens drawer; dock re-pins
+        win.sidebar_btn.setChecked(False)
+        app.processEvents()
+        assert win.sidebar.isHidden()
+        assert not win.collapsed_rail.isHidden()
+
+        win._show_hover_drawer()
+        app.processEvents()
+        assert not win.sidebar.isHidden()
+        assert win._drawer_target_open
+
+        win.rail_dock_btn.click()
+        app.processEvents()
+        assert win._sidebar_pinned
+        assert not win.sidebar.isHidden()
+        assert win.collapsed_rail.isHidden()
+
+        win.sidebar_btn.setChecked(False)
+        app.processEvents()
+        assert win.sidebar.isHidden()
+
+        # Clicking canvas opens no modal or child windows
+        before_windows = len(app.topLevelWidgets())
+        ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(50, 50),
+            QPointF(50, 50),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        win.canvas.mousePressEvent(ev)
+        assert len(app.topLevelWidgets()) == before_windows
+
+        # Window resizes freely both small (corner) and large (big monitor)
+        win.resize(300, 220)
+        app.processEvents()
+        assert win.width() == 300 and win.height() == 220
+
+        win.resize(1800, 1020)
+        app.processEvents()
+        assert win.width() == 1800 and win.height() == 1020
+
+        # Mouse wheel zooms smoothly and reset_zoom restores 1.0x
+        wheel_up = QWheelEvent(
+            QPointF(400, 300),
+            QPointF(400, 300),
+            QPoint(0, 0),
+            QPoint(0, 240),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        win.canvas.wheelEvent(wheel_up)
+        assert win.canvas._target_zoom > 1.4
+        assert win.zoom_btn.text() != "1.0x"
+        for _ in range(40):
+            win.canvas._step_zoom_animation()
+        assert abs(win.canvas._zoom - win.canvas._target_zoom) < 0.01
+
+        win.canvas.reset_zoom()
+        for _ in range(40):
+            win.canvas._step_zoom_animation()
+        assert win.canvas._zoom == 1.0
+        assert win.zoom_btn.text() == "1.0x"
+    finally:
+        win.close()
+
+
+def test_legend_labels_track_timeframe_scale(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        texts = [p.text() for p, _ in win._legend_pills]
+        assert texts == ["-3%", "-2%", "-1%", "0%", "+1%", "+2%", "+3%"]
+
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        app.processEvents()
+        texts = [p.text() for p, _ in win._legend_pills]
+        assert texts[0] == "-25%"
+        assert texts[3] == "0%"
+        assert texts[-1] == "+25%"
+        assert win._filter_state.timeframe == Timeframe.YTD
+    finally:
+        win.close()
+
+
+def test_loading_spinner_runs_until_first_snapshot_or_error(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        # Startup: spinner active, neutral loading text, no "Obscura" mention
+        assert win.canvas._loading is True
+        assert win.canvas._loading_timer.isActive()
+        assert "Obscura" not in win.canvas._status_overlay
+        assert win.canvas._loading_progress is None
+
+        # Startup progress events (N of 4 tabs ready) drive the loading bar
+        win._on_startup_progress(2, 4)
+        app.processEvents()
+        assert win.canvas._loading_progress == (2, 4)
+        win._on_startup_progress(4, 4)
+        app.processEvents()
+        assert win.canvas._loading_progress == (4, 4)
+
+        # First data snapshot clears the loading state and the progress bar
+        win.load_snapshot_for_test(_sample_items(), "LIVE · 10 assets")
+        app.processEvents()
+        assert win.canvas._loading is False
+        assert not win.canvas._loading_timer.isActive()
+        assert win.canvas._loading_progress is None
+
+        # Startup errors also stop the spinner and show the plain error text
+        win.canvas.set_loading(True)
+        win._on_status("Startup error: boom")
+        assert win.canvas._loading is False
+        assert win.status_label.text() == "Startup error: boom"
+    finally:
+        win.close()
+
+
+def test_loading_screen_survives_settings_restore(tmp_path):
+    """Restoring saved size-mode/timeframe during __init__ must not end loading."""
+    app = _app()
+    settings = _fresh_settings(tmp_path)
+    settings.setValue("v1/size_mode", SizeMode.EQUAL.value)
+    settings.setValue("v1/timeframe", Timeframe.YTD.value)
+    settings.setValue("v1/categories", [AssetCategory.STOCKS.value])
+    win = MainWindow(start_worker=False, settings=settings)
+    try:
+        assert win.canvas._loading is True
+        assert win.canvas._loading_timer.isActive()
+        # Empty repaints keep the overlay text, they do not clear progress
+        win.canvas.set_loading_progress(1, 4)
+        win._apply_filters()
+        assert win.canvas._loading is True
+        assert win.canvas._loading_progress == (1, 4)
+    finally:
+        win.close()
+
+
+def test_loading_screen_actually_paints(tmp_path):
+    """Pixel-level regression guard: the startup loading screen must render.
+
+    A paint-time exception is swallowed by Qt and leaves a blank canvas, so
+    flag-based tests cannot catch it — this counts actual painted pixels."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 620)
+        win.show()
+        app.processEvents()
+        win.canvas._loading_progress = (2, 4)
+        app.processEvents()
+
+        img = win.canvas.grab().toImage()
+        wanted = {
+            (195, 210, 238): 0,  # spinner arc  #c3d2ee
+            (35, 43, 58): 0,     # bar track    #232b3a
+            (127, 176, 240): 0,  # bar fill     #7fb0f0
+        }
+        for x in range(img.width() // 2 - 220, img.width() // 2 + 220):
+            for y in range(img.height() // 2 - 110, img.height() // 2 + 160):
+                c = img.pixelColor(x, y)
+                key = (c.red(), c.green(), c.blue())
+                if key in wanted:
+                    wanted[key] += 1
+
+        assert wanted[(195, 210, 238)] > 0, "spinner arc did not paint"
+        assert wanted[(35, 43, 58)] > 0, "progress bar track did not paint"
+        assert wanted[(127, 176, 240)] > 0, "progress bar fill did not paint"
+    finally:
+        win.close()
+
+
+def test_loading_bar_moves_before_first_feed_reports(tmp_path):
+    """Before any tab reports (total == 0) the bar must animate, not sit empty."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 620)
+        win.show()
+        app.processEvents()
+        assert win.canvas._loading is True
+        assert win.canvas._loading_timer.isActive()
+        assert win.canvas.isVisible()
+        assert win.canvas._loading_progress is None
+
+        def fill_pixels() -> int:
+            img = win.canvas.grab().toImage()
+            n = 0
+            for x in range(img.width() // 2 - 220, img.width() // 2 + 220):
+                for y in range(img.height() // 2 + 50, img.height() // 2 + 120):
+                    c = img.pixelColor(x, y)
+                    if (c.red(), c.green(), c.blue()) == (127, 176, 240):
+                        n += 1
+            return n
+
+        # Marquee band present even with no milestone yet
+        assert fill_pixels() > 0, "indeterminate bar did not paint a moving band"
+
+        # The band keeps moving as the spinner angle advances
+        before = win.canvas.grab().toImage()
+        win.canvas._loading_angle = (win.canvas._loading_angle + 90) % 360
+        app.processEvents()
+        after = win.canvas.grab().toImage()
+        assert fill_pixels() > 0
+        assert before != after, "indeterminate bar did not animate"
+    finally:
+        win.close()
+
+
+def test_remaining_wait_computes_fixed_cadence():
+    assert _remaining_wait(0.0, 5.0, 2.0) == 3.0
+    assert _remaining_wait(0.0, 5.0, 4.999) == pytest.approx(0.001)
+    assert _remaining_wait(0.0, 5.0, 5.0) == 0.0
+    # An overrunning poll (longer than the interval) fires the next tick immediately
+    assert _remaining_wait(0.0, 5.0, 7.5) == 0.0
+
+
+def _fresh_settings(tmp_path) -> QSettings:
+    return QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+
+
+def test_settings_roundtrip_restores_state(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(777, 555)
+        win.category_checks[AssetCategory.CRYPTOS].setChecked(False)
+        win.category_checks[AssetCategory.BONDS].setChecked(False)
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.size_eq_btn.click()
+        win.poll_input.setText("7")
+        win.poll_input.returnPressed.emit()
+        win._filter_state.excluded_groups.add("Technology")
+        win.sidebar_btn.setChecked(False)
+        win.pin_btn.setChecked(True)
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win2._filter_state.timeframe == Timeframe.YTD
+        assert win2._filter_state.size_mode == SizeMode.EQUAL
+        # Category visibility is intentionally NOT persisted: every launch
+        # starts with all four asset classes so all four feeds load together.
+        assert win2._filter_state.enabled_categories == set(AssetCategory)
+        assert all(cb.isChecked() for cb in win2.category_checks.values())
+        assert "Technology" in win2._filter_state.excluded_groups
+        assert win2._current_poll_interval == 7.0
+        assert win2.poll_input.text() == "7"
+        assert win2._sidebar_pinned is False
+        assert win2.pin_btn.isChecked()
+        assert win2.width() == 777 and win2.height() == 555
+    finally:
+        win2.close()
+
+
+def test_settings_corrupt_values_fall_back_to_defaults(tmp_path):
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/poll_interval", "abc")
+    s.setValue("v1/timeframe", "NOPE")
+    s.setValue("v1/size_mode", "BOGUS")
+    s.setValue("v1/categories", ["Stocks", "Wat"])
+    s.setValue("v1/sidebar_pinned", "maybe")
+    s.setValue("v1/pin_on_top", "maybe")
+    s.sync()
+
+    win = MainWindow(start_worker=False, settings=s)
+    try:
+        assert win._current_poll_interval == 5.0
+        assert win._filter_state.timeframe == Timeframe.D1
+        assert win._filter_state.size_mode == SizeMode.MARKET_CAP
+        # A corrupt/stale saved subset must not restrict the launch set
+        assert win._filter_state.enabled_categories == set(AssetCategory)
+        assert win._sidebar_pinned is True
+        assert not win.pin_btn.isChecked()
+    finally:
+        win.close()
+
+
+def test_movers_strip_updates_and_click_filters(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_sample_items(), "LIVE · 10 assets")
+        app.processEvents()
+
+        # Gainers strip is populated for the current timeframe (1D)
+        gain_btns = win._movers_rows["gain"]
+        assert gain_btns[0].text().startswith("AVGO")  # +5.54% top 1D gainer
+        assert all(b.isVisibleTo(win.sidebar) for b in gain_btns)
+
+        # Clicking a mover sets the search filter to that ticker
+        gain_btns[0].click()
+        app.processEvents()
+        assert win.search_input.text() == "AVGO"
+        assert [t.item.ticker for t in win.canvas._layout.tiles] == ["AVGO"]
+
+        win.search_input.clear()
+        app.processEvents()
+
+        # Losers strip: worst 1D performer first
+        assert win._movers_rows["lose"][0].text().startswith("NVDA")  # -4.34%
+
+        # Timeframe switch recomputes movers
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        app.processEvents()
+        assert win._movers_rows["gain"][0].text().startswith("AAPL")  # +30.5% YTD
+    finally:
+        win.close()
+
+
+def test_freshness_dots_track_health(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        from scanner.te_client import CategoryHealth
+
+        # Disabled category -> gray "off"; enabled with no report yet -> amber
+        win.category_checks[AssetCategory.CRYPTOS].setChecked(False)
+        app.processEvents()
+        win._on_category_health({})
+        assert win._category_dot_state[AssetCategory.CRYPTOS] == "off"
+        assert win._category_dot_state[AssetCategory.STOCKS] == "stale"
+
+        # Healthy tab -> live
+        win._on_category_health(
+            {
+                AssetCategory.STOCKS: CategoryHealth(
+                    AssetCategory.STOCKS, ok=True, item_count=400,
+                    heartbeat_age_s=2.0, stale=False,
+                )
+            }
+        )
+        assert win._category_dot_state[AssetCategory.STOCKS] == "live"
+
+        # Stale heartbeat -> amber
+        win._on_category_health(
+            {
+                AssetCategory.STOCKS: CategoryHealth(
+                    AssetCategory.STOCKS, ok=True, item_count=400,
+                    heartbeat_age_s=90.0, stale=True,
+                )
+            }
+        )
+        assert win._category_dot_state[AssetCategory.STOCKS] == "stale"
+
+        # Rate-limited -> red
+        win._on_category_health(
+            {
+                AssetCategory.STOCKS: CategoryHealth(
+                    AssetCategory.STOCKS, ok=False, rate_limited_status=403,
+                    note="HTTP 403",
+                )
+            }
+        )
+        assert win._category_dot_state[AssetCategory.STOCKS] == "error"
+    finally:
+        win.close()
+
+
+def test_frameless_window_has_merged_title_bar_controls(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win.windowFlags() & Qt.WindowType.FramelessWindowHint
+        # – □ × live on the app's own topbar, not the native title strip
+        for btn in (win.min_btn, win.max_btn, win.close_btn):
+            assert btn.parent() is win._topbar
+        assert win.close_btn.objectName() == "winCloseBtn"
+
+        # Maximize toggle swaps glyph and reports state
+        win.show()
+        app.processEvents()
+        win._toggle_maximized()
+        assert win.isMaximized()
+        win._toggle_maximized()
+        assert not win.isMaximized()
+
+        # Pinning always-on-top re-asserts frameless (setWindowFlag recreates the window)
+        win.pin_btn.setChecked(True)
+        app.processEvents()
+        assert win.windowFlags() & Qt.WindowType.FramelessWindowHint
+        assert win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    finally:
+        win.close()
+
+
+def test_frameless_window_edges_start_resize(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 600)
+        win.show()
+        app.processEvents()
+        # Corners and edges map to the right resize regions/cursors
+        assert win._edge_at(QPoint(1, 1)) == (Qt.Edge.TopEdge | Qt.Edge.LeftEdge)
+        assert win._edge_at(QPoint(win.width() - 1, win.height() - 1)) == (
+            Qt.Edge.BottomEdge | Qt.Edge.RightEdge
+        )
+        assert win._edge_at(QPoint(400, 300)) is None
+        assert win._edge_cursor(Qt.Edge.RightEdge) == Qt.CursorShape.SizeHorCursor
+        assert win._edge_cursor(Qt.Edge.BottomEdge) == Qt.CursorShape.SizeVerCursor
+    finally:
+        win.close()
+
+
+def test_window_buttons_are_comfortably_sized(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        for btn in (win.min_btn, win.max_btn, win.close_btn):
+            assert btn.width() >= 40 and btn.height() >= 28
+        # The title bar grew to fit them without clipping
+        assert win._topbar.height() >= win.min_btn.height() + 8
+    finally:
+        win.close()
+
+
+def test_close_hides_window_before_teardown(tmp_path):
+    """The window must vanish immediately, not sit on screen during teardown."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    win.resize(900, 600)
+    win.show()
+    app.processEvents()
+    assert win.isVisible()
+    win.close()
+    assert not win.isVisible()
+
+
+def test_launch_always_selects_all_four_asset_classes(tmp_path):
+    """Regression: a stale saved subset (e.g. Stocks only) must never keep the
+    other feeds from loading at launch."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/categories", [AssetCategory.STOCKS.value])
+    s.sync()
+
+    win = MainWindow(start_worker=False, settings=s)
+    try:
+        assert win._filter_state.enabled_categories == set(AssetCategory)
+        assert all(cb.isChecked() for cb in win.category_checks.values())
+    finally:
+        win.close()

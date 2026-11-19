@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class AssetCategory(str, Enum):
+    STOCKS = "Stocks"
+    INDEXES = "Indexes"
+    CRYPTOS = "Cryptos"
+    BONDS = "Bonds"
+
+
+class Timeframe(str, Enum):
+    D1 = "1D"
+    W1 = "1W"
+    M1 = "1M"
+    YTD = "YTD"
+    YOY = "YoY"
+
+
+class SizeMode(str, Enum):
+    MARKET_CAP = "Market Cap"
+    EQUAL = "Equal"
+    DOLLAR_VOLUME = "Dollar Volume"
+
+
+@dataclass(frozen=True)
+class AssetItem:
+    id: str
+    ticker: str
+    name: str
+    category: AssetCategory
+    group: str
+    subgroup: str = ""
+    price: float | None = None
+    change: float | None = None
+    pct_1d: float | None = None
+    pct_1w: float | None = None
+    pct_1m: float | None = None
+    pct_ytd: float | None = None
+    pct_yoy: float | None = None
+    market_cap: float | None = None
+    dollar_volume: float | None = None
+
+    def pct_for(self, timeframe: Timeframe) -> float | None:
+        if timeframe == Timeframe.D1:
+            return self.pct_1d
+        if timeframe == Timeframe.W1:
+            return self.pct_1w
+        if timeframe == Timeframe.M1:
+            return self.pct_1m
+        if timeframe == Timeframe.YTD:
+            return self.pct_ytd
+        if timeframe == Timeframe.YOY:
+            return self.pct_yoy
+        return self.pct_1d
+
+
+@dataclass
+class FilterState:
+    enabled_categories: set[AssetCategory] = field(
+        default_factory=lambda: set(AssetCategory)
+    )
+    excluded_groups: set[str] = field(default_factory=set)
+    search_query: str = ""
+    timeframe: Timeframe = Timeframe.D1
+    size_mode: SizeMode = SizeMode.MARKET_CAP
+
+
+# Finviz heatmap color stops: -3%, -2%, -1%, 0%, +1%, +2%, +3%
+_COLOR_STOPS: list[tuple[float, tuple[int, int, int]]] = [
+    (-3.0, (246, 53, 56)),   # #f63538 bright red
+    (-2.0, (191, 64, 69)),   # #bf4045 medium red
+    (-1.0, (139, 68, 78)),   # #8b444e dark red
+    (0.0, (65, 69, 84)),     # #414554 neutral charcoal
+    (1.0, (53, 118, 78)),    # #35764e dark green
+    (2.0, (47, 158, 79)),    # #2f9e4f medium green
+    (3.0, (48, 204, 90)),    # #30cc5a bright green
+]
+
+
+# Percentage move that fully saturates the color scale for each timeframe:
+# +3% saturates on 1D, but a +3% YTD move is nothing — widen the window so
+# longer timeframes do not render every tile as full red/green.
+TIMEFRAME_COLOR_SCALE: dict[Timeframe, float] = {
+    Timeframe.D1: 3.0,
+    Timeframe.W1: 8.0,
+    Timeframe.M1: 15.0,
+    Timeframe.YTD: 25.0,
+    Timeframe.YOY: 35.0,
+}
+
+
+def change_to_rgb(
+    pct: float | None,
+    category: AssetCategory = AssetCategory.STOCKS,
+    timeframe: Timeframe = Timeframe.D1,
+) -> tuple[int, int, int]:
+    """Map a percentage move onto the Finviz red -> charcoal -> green gradient."""
+    if pct is None:
+        return (50, 54, 66)
+
+    # Bonds move in tighter bands on 1D; scale up so yield shifts remain visually legible
+    scaled = pct
+    if category == AssetCategory.BONDS and timeframe == Timeframe.D1:
+        scaled = pct * 2.5
+    elif category == AssetCategory.BONDS:
+        scaled = pct * 1.5
+
+    # Normalize the timeframe's full saturation window onto the ±3 stop range
+    # (identity for 1D, so 1D rendering is unchanged).
+    scaled *= 3.0 / TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
+
+    clamped = max(-3.0, min(3.0, scaled))
+    for i in range(len(_COLOR_STOPS) - 1):
+        x0, c0 = _COLOR_STOPS[i]
+        x1, c1 = _COLOR_STOPS[i + 1]
+        if x0 <= clamped <= x1:
+            t = (clamped - x0) / (x1 - x0) if x1 != x0 else 0.0
+            r = round(c0[0] + (c1[0] - c0[0]) * t)
+            g = round(c0[1] + (c1[1] - c0[1]) * t)
+            b = round(c0[2] + (c1[2] - c0[2]) * t)
+            return (r, g, b)
+    return _COLOR_STOPS[-1][1]
+
+
+def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
+    q = state.search_query.strip().lower()
+    result: list[AssetItem] = []
+    for item in items:
+        if item.category not in state.enabled_categories:
+            continue
+        if item.group in state.excluded_groups:
+            continue
+        if q:
+            if (
+                q not in item.ticker.lower()
+                and q not in item.name.lower()
+                and q not in item.group.lower()
+                and q not in item.subgroup.lower()
+            ):
+                continue
+        result.append(item)
+    return result
+
+
+def compute_top_movers(
+    items: list[AssetItem], timeframe: Timeframe, n: int = 5
+) -> tuple[list[AssetItem], list[AssetItem]]:
+    """Top-N gainers and losers by percentage for the timeframe (None pcts excluded).
+
+    Ties break deterministically by ticker. Losses sort worst-first.
+    """
+    scored: list[tuple[float, str, AssetItem]] = []
+    for item in items:
+        pct = item.pct_for(timeframe)
+        if pct is not None:
+            scored.append((pct, item.ticker, item))
+    gainers = [it for _, _, it in sorted(scored, key=lambda s: (-s[0], s[1]))[:n]]
+    losers = [it for _, _, it in sorted(scored, key=lambda s: (s[0], s[1]))[:n]]
+    return gainers, losers
+
+
+def format_pct(val: float | None) -> str:
+    if val is None:
+        return "—"
+    sign = "+" if val > 0 else ""
+    return f"{sign}{val:.2f}%"
+
+
+def format_price(val: float | None) -> str:
+    if val is None:
+        return "—"
+    abs_v = abs(val)
+    if abs_v >= 1000:
+        return f"{val:,.2f}"
+    if abs_v >= 10:
+        return f"{val:.2f}"
+    if abs_v >= 1:
+        return f"{val:.3f}"
+    return f"{val:.4f}"
+
+
+def format_market_cap(val: float | None) -> str:
+    if val is None or val <= 0:
+        return "—"
+    if val >= 1e12:
+        return f"${val / 1e12:.2f}T"
+    if val >= 1e9:
+        return f"${val / 1e9:.1f}B"
+    if val >= 1e6:
+        return f"${val / 1e6:.0f}M"
+    return f"${val:,.0f}"
