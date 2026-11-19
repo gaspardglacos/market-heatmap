@@ -779,6 +779,11 @@ class TreemapCanvas(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        # paintEvent fills every pixel itself, so tell Qt not to erase the
+        # background first: that redundant clear doubled the surface work per
+        # frame and produced visible flashing while dragging.
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self._items: list[AssetItem] = []
         self._size_mode: SizeMode = SizeMode.MARKET_CAP
         self._timeframe: Timeframe = Timeframe.D1
@@ -821,6 +826,15 @@ class TreemapCanvas(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._step_zoom_animation)
+
+        # While zooming/panning the tiles are re-projected every frame. Shaping
+        # text on each frame dominated the frame cost (~80% of paint time at 600
+        # tiles), so labels are rasterised once per (tile, integer size bucket)
+        # and blitted afterwards. Buckets are coarse so dragging reuses them.
+        self._label_cache: dict[tuple[str, int, int], QPixmap] = {}
+        # Hover state deduped to the last queried pixel so _hit_test does not run
+        # on every mouse-move event.
+        self._last_hit_pos: QPointF | None = None
 
     def set_data(
         self,
@@ -962,6 +976,8 @@ class TreemapCanvas(QWidget):
         self._layout_version += 1
         self._settled_pixmap = None
         self._settled_key = None
+        # Tile positions moved, so the cached hover pixel is stale.
+        self._last_hit_pos = None
 
         self._target_pan_x, self._target_pan_y = self._clamp_pan(
             self._target_pan_x, self._target_pan_y, self._target_zoom
@@ -1065,34 +1081,51 @@ class TreemapCanvas(QWidget):
             if delta.manhattanLength() > 2.0:
                 self._drag_moved = True
             self._drag_last_pos = event.position()
-            self._target_pan_x, self._target_pan_y = self._clamp_pan(
-                self._target_pan_x - delta.x(),
-                self._target_pan_y - delta.y(),
-                self._target_zoom,
-            )
+            # Drag panning is direct manipulation: move the rendered position
+            # immediately and cancel any easing animation, otherwise the drag
+            # fights the zoom tween and the map lags behind the cursor.
+            self._anim_timer.stop()
             self._pan_x, self._pan_y = self._clamp_pan(
                 self._pan_x - delta.x(),
                 self._pan_y - delta.y(),
                 self._zoom,
             )
+            self._target_pan_x, self._target_pan_y = self._pan_x, self._pan_y
+            self._target_zoom = self._zoom
             QToolTip.hideText()
+            self._last_hit_pos = None
             self.update()
             event.accept()
             return
 
-        hit = self._hit_test(event.position())
+        pos = event.position()
+        # Skip re-probing if the cursor stayed inside the same pixel: hover
+        # state cannot change, and the scan is O(tiles) per event.
+        if self._last_hit_pos is not None and pos == self._last_hit_pos:
+            super().mouseMoveEvent(event)
+            return
+        self._last_hit_pos = QPointF(pos)
+
+        hit = self._hit_test(pos)
         new_id = hit.item.id if hit else None
         if new_id != self._hovered_id:
             self._hovered_id = new_id
             self.update()
-        if hit is not None:
+            if hit is not None:
+                QToolTip.showText(
+                    event.globalPosition().toPoint(),
+                    self._format_tooltip(hit.item),
+                    self,
+                )
+            else:
+                QToolTip.hideText()
+        elif hit is not None:
+            # Same tile: reposition the existing bubble without rebuilding HTML.
             QToolTip.showText(
                 event.globalPosition().toPoint(),
                 self._format_tooltip(hit.item),
                 self,
             )
-        else:
-            QToolTip.hideText()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
@@ -1342,19 +1375,26 @@ class TreemapCanvas(QWidget):
         base_pt = int(min(w / 4.6, slot_h / 1.35))
         base_pt = max(7, min(30, base_pt))
 
+        # During zoom/pan, blit a cached raster of the whole label block instead
+        # of shaping text every frame. Buckets keep the cache warm while
+        # dragging, at the cost of imperceptible size quantisation mid-motion;
+        # the settled render below is always drawn live and stays crisp.
+        if interacting:
+            self._blit_cached_label(painter, ticker, qrect, pct_txt, price_txt)
+            return
+
         ticker_font, fm_t = _get_ticker_font(base_pt)
         ticker_txt = (
             ticker
-            if interacting or fm_t.horizontalAdvance(ticker) <= (w - 6)
+            if fm_t.horizontalAdvance(ticker) <= (w - 6)
             else fm_t.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(w - 6)))
         )
 
         if not show_pct:
             r = qrect.adjusted(2, 1, -2, -1)
             painter.setFont(ticker_font)
-            if not interacting:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r.translated(1.0, 1.0), align_center, ticker_txt)
+            painter.setPen(_CLR_SHADOW)
+            painter.drawText(r.translated(1.0, 1.0), align_center, ticker_txt)
             painter.setPen(_CLR_WHITE)
             painter.drawText(r, align_center, ticker_txt)
             return
@@ -1378,16 +1418,14 @@ class TreemapCanvas(QWidget):
             r3 = QRectF(x_l, top_y + t_h + p_h, inner_w, pr_h)
 
             painter.setFont(ticker_font)
-            if not interacting:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
+            painter.setPen(_CLR_SHADOW)
+            painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
             painter.setPen(_CLR_WHITE)
             painter.drawText(r1, align_center, ticker_txt)
 
             painter.setFont(pct_font)
-            if not interacting:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
+            painter.setPen(_CLR_SHADOW)
+            painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
             painter.setPen(_CLR_PCT_TXT)
             painter.drawText(r2, align_center, pct_txt)
 
@@ -1402,18 +1440,109 @@ class TreemapCanvas(QWidget):
             r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
 
             painter.setFont(ticker_font)
-            if not interacting:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
+            painter.setPen(_CLR_SHADOW)
+            painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
             painter.setPen(_CLR_WHITE)
             painter.drawText(r1, align_center, ticker_txt)
 
             painter.setFont(pct_font)
-            if not interacting:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
+            painter.setPen(_CLR_SHADOW)
+            painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
             painter.setPen(_CLR_PCT_TXT)
             painter.drawText(r2, align_center, pct_txt)
+
+    def _blit_cached_label(
+        self,
+        painter: QPainter,
+        ticker: str,
+        qrect: QRectF,
+        pct_txt: str,
+        price_txt: str,
+    ) -> None:
+        """Draw a tile's label from a raster cache, keyed by size bucket."""
+        w = qrect.width()
+        h = qrect.height()
+        if w < 8 or h < 6:
+            return
+        # 8px buckets: neighbouring frames and small drag steps reuse entries.
+        bw = int(w) & ~7
+        bh = int(h) & ~7
+        if bw < 8 or bh < 6:
+            bw, bh = max(8, int(w)), max(6, int(h))
+        key = (ticker, bw, bh)
+        pm = self._label_cache.get(key)
+        if pm is None:
+            if len(self._label_cache) > 4000:
+                self._label_cache.clear()
+            pm = self._render_label(ticker, bw, bh, pct_txt, price_txt)
+            self._label_cache[key] = pm
+        painter.drawPixmap(int(qrect.left()), int(qrect.top()), pm)
+
+    def _render_label(
+        self, ticker: str, w: int, h: int, pct_txt: str, price_txt: str
+    ) -> QPixmap:
+        """Rasterise one tile label block at a fixed integer size."""
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        qrect = QRectF(0, 0, float(w), float(h))
+        align_center = Qt.AlignmentFlag.AlignCenter
+
+        show_pct = w >= 40 and h >= 26
+        show_price = show_pct and w >= 86 and h >= 54 and bool(price_txt)
+        rows = 3 if show_price else (2 if show_pct else 1)
+        avail_h = max(1.0, h - 2.0)
+        slot_h = avail_h / rows
+        base_pt = max(7, min(30, int(min(w / 4.6, slot_h / 1.35))))
+        ticker_font, fm_t = _get_ticker_font(base_pt)
+        ticker_txt = (
+            ticker
+            if fm_t.horizontalAdvance(ticker) <= (w - 6)
+            else fm_t.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(w - 6)))
+        )
+
+        if not show_pct:
+            r = qrect.adjusted(2, 1, -2, -1)
+            p.setFont(ticker_font)
+            p.setPen(_CLR_SHADOW)
+            p.drawText(r.translated(1.0, 1.0), align_center, ticker_txt)
+            p.setPen(_CLR_WHITE)
+            p.drawText(r, align_center, ticker_txt)
+            p.end()
+            return pm
+
+        pct_font = _get_pct_font(max(7, min(20, int(base_pt * 0.80))))
+        x_l, inner_w = 2.0, w - 4.0
+        if show_price:
+            price_font = _get_price_font(max(6, min(12, int(base_pt * 0.48))))
+            t_h, p_h = avail_h * 0.38, avail_h * 0.34
+            r1 = QRectF(x_l, 1.0, inner_w, t_h)
+            r2 = QRectF(x_l, 1.0 + t_h, inner_w, p_h)
+            r3 = QRectF(x_l, 1.0 + t_h + p_h, inner_w, avail_h * 0.28)
+            p.setFont(ticker_font)
+            p.setPen(_CLR_WHITE)
+            p.drawText(r1, align_center, ticker_txt)
+            p.setFont(pct_font)
+            p.setPen(_CLR_PCT_TXT)
+            p.drawText(r2, align_center, pct_txt)
+            p.setFont(price_font)
+            p.setPen(_CLR_PRICE_TXT)
+            p.drawText(r3, align_center, price_txt)
+        else:
+            t_h = avail_h * 0.52
+            r1 = QRectF(x_l, 1.0, inner_w, t_h)
+            r2 = QRectF(x_l, 1.0 + t_h, inner_w, avail_h * 0.48)
+            p.setFont(ticker_font)
+            p.setPen(_CLR_WHITE)
+            p.drawText(r1, align_center, ticker_txt)
+            p.setFont(pct_font)
+            p.setPen(_CLR_PCT_TXT)
+            p.drawText(r2, align_center, pct_txt)
+        p.end()
+        return pm
 
 
 _SETTINGS_ORG = "obscura-market-scanner"

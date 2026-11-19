@@ -8,7 +8,7 @@ from datetime import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
-from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtGui import QMouseEvent, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from scanner.models import (
@@ -665,6 +665,95 @@ def test_map_fullscreen_hides_chrome_and_restores(tmp_path):
         assert win.sidebar.isVisible()
         assert win._outer_layout.contentsMargins().left() == 10
         assert win.size() == start_size
+    finally:
+        win.close()
+
+
+def test_drag_pans_one_to_one_and_cancels_zoom_tween(tmp_path):
+    """Dragging must track the cursor exactly, not lag behind a running tween."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1200, 700)
+        win.load_snapshot_for_test(_sample_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        c = win.canvas
+        c._zoom = c._target_zoom = 3.0
+        c._pan_x = c._target_pan_x = 100.0
+        c._pan_y = c._target_pan_y = 100.0
+
+        def ev(kind, pos, button, buttons):
+            return QMouseEvent(
+                kind,
+                QPointF(*pos),
+                QPointF(*pos),
+                button,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            )
+
+        c.mousePressEvent(
+            ev(QEvent.Type.MouseButtonPress, (500, 350), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        )
+        assert c._drag_active
+
+        # A tween must not survive a drag, or the two fight each other.
+        c._anim_timer.start()
+        c._drag_last_pos = QPointF(500, 350)
+        c.mouseMoveEvent(
+            ev(QEvent.Type.MouseMove, (540, 380), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        )
+        assert not c._anim_timer.isActive()
+        assert (c._pan_x, c._pan_y) == (60.0, 70.0)
+        assert (c._target_pan_x, c._target_pan_y) == (c._pan_x, c._pan_y)
+
+        c.mouseReleaseEvent(
+            ev(QEvent.Type.MouseButtonRelease, (540, 380), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+        )
+        assert not c._drag_active
+    finally:
+        win.close()
+
+
+def test_canvas_is_declared_opaque(tmp_path):
+    """paintEvent fills every pixel; letting Qt also erase causes frame flashing."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win.canvas.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        assert win.canvas.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+    finally:
+        win.close()
+
+
+def test_interacting_frames_use_cached_labels(tmp_path):
+    """Text shaping dominated drag frames, so motion must reuse rasterised labels."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1200, 700)
+        win.load_snapshot_for_test(_sample_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        c = win.canvas
+        assert not c._label_cache
+
+        # Paint into a real pixmap, as the widget does, rather than into a
+        # QPixmap returned ad-hoc by grab().
+        target = QPixmap(c.size())
+        target.fill()
+        p = QPainter(target)
+        c._paint_vector(p, float(c.width()), float(c.height()), 2.0, 0.0, 0.0, True)
+        p.end()
+        assert c._label_cache, "interacting paint must populate the label cache"
+        first = len(c._label_cache)
+
+        # A second frame at the same zoom reuses entries instead of re-shaping.
+        p = QPainter(target)
+        c._paint_vector(p, float(c.width()), float(c.height()), 2.0, 5.0, 5.0, True)
+        p.end()
+        assert len(c._label_cache) == first
     finally:
         win.close()
 
