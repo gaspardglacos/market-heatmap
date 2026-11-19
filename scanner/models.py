@@ -83,6 +83,15 @@ _COLOR_STOPS: list[tuple[float, tuple[int, int, int]]] = [
 ]
 
 
+def color_stops() -> list[tuple[float, tuple[int, int, int]]]:
+    """The live gradient ramp, for UI elements that must not drift from it.
+
+    Exposed so the legend is drawn from the same stops the tiles use; a
+    hardcoded copy in the UI silently went stale once already.
+    """
+    return list(_COLOR_STOPS)
+
+
 # Percentage move that fully saturates the color scale for each timeframe:
 # +3% saturates on 1D, but a +3% YTD move is nothing — widen the window so
 # longer timeframes do not render every tile as full red/green.

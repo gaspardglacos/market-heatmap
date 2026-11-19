@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QIcon,
     QKeySequence,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPen,
@@ -49,6 +50,7 @@ from scanner.models import (
     Timeframe,
     TIMEFRAME_COLOR_SCALE,
     change_to_rgb,
+    color_stops,
     compute_top_movers,
     filter_assets,
     format_market_cap,
@@ -129,10 +131,23 @@ QMainWindow, QWidget#root {
 
 /* ---- Panels --------------------------------------------------- */
 
-QFrame#topbar {
+QFrame#titlebar {
     background-color: #12161f;
-    border: 1px solid #1e2530;
-    border-radius: 8px;
+    border: none;
+    border-bottom: 1px solid #1e2530;
+    border-radius: 0px;
+}
+
+QFrame#titleSeparator {
+    background-color: #262e3c;
+    border: none;
+}
+
+QFrame#statusbar {
+    background-color: transparent;
+    border: none;
+    border-top: 1px solid #1a2029;
+    border-radius: 0px;
 }
 
 QFrame#sidebar {
@@ -172,6 +187,28 @@ QFrame#statusPill {
     background-color: #161b26;
     border: 1px solid #232a36;
     border-radius: 6px;
+}
+
+/* Borderless glyph buttons for the title-bar cluster. They only gain a
+   surface on hover, which is how a real title bar behaves. */
+QPushButton#iconBtn {
+    background: transparent;
+    border: none;
+    border-radius: 5px;
+    color: #93a0b5;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0px;
+}
+
+QPushButton#iconBtn:hover {
+    background-color: #1f2734;
+    color: #ffffff;
+}
+
+QPushButton#iconBtn:checked {
+    background-color: #1f2734;
+    color: #4d94f0;
 }
 
 /* ---- Inputs --------------------------------------------------- */
@@ -1520,15 +1557,15 @@ class MainWindow(QMainWindow):
         outer.setSpacing(8)
         self._outer_layout = outer
 
-        # Floating top toolbar (Ignored horizontal policy so window resizes freely)
+        # Title bar: flush with the window, no floating card, no side margin.
         topbar = QFrame()
-        topbar.setObjectName("topbar")
-        topbar.setFixedHeight(46)
+        topbar.setObjectName("titlebar")
+        topbar.setFixedHeight(38)
         topbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._topbar = topbar
         tb_layout = QHBoxLayout(topbar)
-        tb_layout.setContentsMargins(10, 5, 10, 5)
-        tb_layout.setSpacing(8)
+        tb_layout.setContentsMargins(10, 0, 6, 0)
+        tb_layout.setSpacing(7)
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search ticker or asset...")
@@ -1538,8 +1575,8 @@ class MainWindow(QMainWindow):
             QLineEdit.ActionPosition.LeadingPosition,
         )
         self.search_input.setMinimumWidth(40)
-        self.search_input.setMaximumWidth(280)
-        self.search_input.setFixedHeight(28)
+        self.search_input.setMaximumWidth(300)
+        self.search_input.setFixedHeight(26)
         self.search_input.textChanged.connect(self._on_search_changed)
         tb_layout.addWidget(self.search_input, 1)
 
@@ -1574,53 +1611,57 @@ class MainWindow(QMainWindow):
 
         tb_layout.addStretch(1)
 
-        # Live status pill
-        self._status_pill = QFrame()
-        self._status_pill.setObjectName("statusPill")
-        self._status_pill.setFixedHeight(28)
-        sp_layout = QHBoxLayout(self._status_pill)
-        sp_layout.setContentsMargins(9, 2, 9, 2)
-        sp_layout.setSpacing(6)
-
+        # ---- Status: plain text, no container -------------------------------
+        # Two bordered pills for two dots was heavy; the dot carries the state
+        # and the border was doing nothing but adding boxes.
         self._status_dot = QLabel("●")
-        self._status_dot.setStyleSheet("color: #f59e0b; font-size: 9px;")
-        sp_layout.addWidget(self._status_dot)
+        self._status_dot.setStyleSheet("color: #f59e0b; font-size: 8px;")
+        tb_layout.addWidget(self._status_dot)
 
         self.status_label = QLabel("Connecting...")
-        self.status_label.setStyleSheet("color: #b7c4d8; font-size: 11px; font-weight: 500;")
-        sp_layout.addWidget(self.status_label)
-        tb_layout.addWidget(self._status_pill)
+        self.status_label.setStyleSheet("color: #8f9cb0; font-size: 11px;")
+        tb_layout.addWidget(self.status_label)
 
-        # US equity session state: stocks only, so this reads separately from feed health
-        self._session_pill = QFrame()
-        self._session_pill.setObjectName("statusPill")
-        self._session_pill.setFixedHeight(28)
-        sess_layout = QHBoxLayout(self._session_pill)
-        sess_layout.setContentsMargins(9, 2, 9, 2)
-        sess_layout.setSpacing(6)
+        self._status_pill = QFrame()
+        self._status_pill.setVisible(False)
+        self._status_pill.setFixedSize(0, 0)
+
+        tb_layout.addSpacing(10)
+
         self._session_dot = QLabel("●")
-        self._session_dot.setStyleSheet("color: #6b7280; font-size: 9px;")
-        sess_layout.addWidget(self._session_dot)
+        self._session_dot.setStyleSheet("color: #6b7280; font-size: 8px;")
+        tb_layout.addWidget(self._session_dot)
+
         self.session_label = QLabel("US —")
-        self.session_label.setStyleSheet(
-            "color: #b7c4d8; font-size: 11px; font-weight: 500;"
-        )
-        sess_layout.addWidget(self.session_label)
-        tb_layout.addWidget(self._session_pill)
+        self.session_label.setStyleSheet("color: #8f9cb0; font-size: 11px;")
+        tb_layout.addWidget(self.session_label)
+
+        self._session_pill = QFrame()
+        self._session_pill.setVisible(False)
+        self._session_pill.setFixedSize(0, 0)
+
+        tb_layout.addStretch(1)
+
+        # ---- Icon cluster: borderless, hover-only background ----------------
+        tb_layout.addWidget(self._separator())
 
         self.zoom_btn = QPushButton("1.0x")
+        self.zoom_btn.setObjectName("iconBtn")
         self.zoom_btn.setIcon(_make_svg_icon(SVG_ZOOM_RESET, size=13))
         self.zoom_btn.setIconSize(QSize(13, 13))
-        self.zoom_btn.setFixedHeight(28)
+        self.zoom_btn.setFixedHeight(30)
+        self.zoom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.zoom_btn.setToolTip("Mouse wheel on map to zoom in/out; click or Ctrl+0 to reset")
         self.zoom_btn.clicked.connect(lambda: self.canvas.reset_zoom())
         tb_layout.addWidget(self.zoom_btn)
 
         self.pin_btn = QPushButton()
-        self.pin_btn.setIcon(_make_svg_icon(SVG_PIN, size=14))
-        self.pin_btn.setIconSize(QSize(14, 14))
+        self.pin_btn.setObjectName("iconBtn")
+        self.pin_btn.setIcon(_make_svg_icon(SVG_PIN, size=15))
+        self.pin_btn.setIconSize(QSize(15, 15))
         self.pin_btn.setCheckable(True)
-        self.pin_btn.setFixedSize(32, 28)
+        self.pin_btn.setFixedSize(30, 30)
+        self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pin_btn.setToolTip("Pin window always on top (corner mode)")
         self.pin_btn.toggled.connect(self._toggle_pin_on_top)
         tb_layout.addWidget(self.pin_btn)
@@ -1628,32 +1669,33 @@ class MainWindow(QMainWindow):
         # Map-only fullscreen: hides topbar, sidebar and legend so the treemap
         # fills the whole display (F11, Esc to leave).
         self.fullscreen_btn = QPushButton()
-        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, size=14))
-        self.fullscreen_btn.setIconSize(QSize(14, 14))
-        self.fullscreen_btn.setFixedSize(32, 28)
+        self.fullscreen_btn.setObjectName("iconBtn")
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, size=15))
+        self.fullscreen_btn.setIconSize(QSize(15, 15))
+        self.fullscreen_btn.setFixedSize(30, 30)
+        self.fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
         self.fullscreen_btn.clicked.connect(self._toggle_map_fullscreen)
         tb_layout.addWidget(self.fullscreen_btn)
 
-        # Frameless window controls: Windows-proportioned targets.
-        tb_layout.addSpacing(6)
+        # ---- Window controls: flush to the window edge ----------------------
         self.min_btn = QPushButton("–")
         self.min_btn.setObjectName("winBtn")
-        self.min_btn.setFixedSize(46, 32)
+        self.min_btn.setFixedSize(40, 30)
         self.min_btn.setToolTip("Minimize")
         self.min_btn.clicked.connect(self.showMinimized)
         tb_layout.addWidget(self.min_btn)
 
         self.max_btn = QPushButton("□")
         self.max_btn.setObjectName("winBtn")
-        self.max_btn.setFixedSize(46, 32)
+        self.max_btn.setFixedSize(40, 30)
         self.max_btn.setToolTip("Maximize / restore")
         self.max_btn.clicked.connect(self._toggle_maximized)
         tb_layout.addWidget(self.max_btn)
 
         self.close_btn = QPushButton("✕")
         self.close_btn.setObjectName("winCloseBtn")
-        self.close_btn.setFixedSize(46, 32)
+        self.close_btn.setFixedSize(40, 30)
         self.close_btn.setToolTip("Close")
         self.close_btn.clicked.connect(self.close)
         tb_layout.addWidget(self.close_btn)
@@ -1914,41 +1956,51 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_map_fullscreen)
         QShortcut(QKeySequence("Escape"), self, activated=self._escape)
 
-        # Bottom legend & summary bar (Ignored horizontal policy so window resizes freely)
+        # Bottom status strip: thin, flat, no card. A hairline divider is enough.
         bottombar = QFrame()
-        bottombar.setObjectName("bottombar")
+        bottombar.setObjectName("statusbar")
         self._bottombar = bottombar
         bottombar.setFixedHeight(30)
         bottombar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         bb_layout = QHBoxLayout(bottombar)
-        bb_layout.setContentsMargins(12, 2, 6, 2)
-        bb_layout.setSpacing(6)
+        bb_layout.setContentsMargins(10, 0, 8, 0)
+        bb_layout.setSpacing(8)
 
         self.summary_label = QLabel("Waiting for data...")
-        self.summary_label.setStyleSheet("color: #9aa8bf; font-size: 11px;")
-        bb_layout.addWidget(self.summary_label)
+        self.summary_label.setStyleSheet("color: #7d889b; font-size: 11px;")
+        bb_layout.addWidget(self.summary_label, 0, Qt.AlignmentFlag.AlignVCenter)
         bb_layout.addStretch(1)
 
-        self._legend_pills: list[tuple[QLabel, float]] = []
-        legend_fractions = (-1.0, -2.0 / 3.0, -1.0 / 3.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0)
-        legend_hexes = (
-            "#f63538",
-            "#bf4045",
-            "#8b444e",
-            "#414554",
-            "#35764e",
-            "#2f9e4f",
-            "#30cc5a",
-        )
-        for frac, hex_color in zip(legend_fractions, legend_hexes):
-            pill = QLabel("")
-            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            pill.setFixedSize(34, 18)
-            pill.setStyleSheet(
-                f"background-color: {hex_color}; color: #ffffff; font-size: 10px; font-weight: bold; border-radius: 4px;"
-            )
-            bb_layout.addWidget(pill)
-            self._legend_pills.append((pill, frac))
+        # Continuous scale strip drawn from the live color stops, so it can
+        # never advertise a palette the tiles no longer use. Labels sit in a
+        # row underneath, aligned to the strip's ends and midpoint.
+        legend_box = QVBoxLayout()
+        legend_box.setContentsMargins(0, 0, 0, 0)
+        legend_box.setSpacing(2)
+
+        self._legend = QLabel()
+        self._legend.setObjectName("scaleLegend")
+        self._legend.setFixedSize(196, 10)
+        self._legend.setToolTip("Color scale — move percent at the active timeframe")
+        legend_box.addWidget(self._legend, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        labels_row = QHBoxLayout()
+        labels_row.setContentsMargins(0, 0, 0, 0)
+        labels_row.setSpacing(0)
+        self._legend_lo = QLabel("-3%")
+        self._legend_mid = QLabel("0")
+        self._legend_hi = QLabel("+3%")
+        for lbl in (self._legend_lo, self._legend_mid, self._legend_hi):
+            lbl.setStyleSheet("color: #6f7a8d; font-size: 9px; font-weight: 500;")
+        self._legend_lo.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._legend_mid.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._legend_hi.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        labels_row.addWidget(self._legend_lo, 1)
+        labels_row.addWidget(self._legend_mid, 1)
+        labels_row.addWidget(self._legend_hi, 1)
+        legend_box.addLayout(labels_row)
+
+        bb_layout.addLayout(legend_box)
         self._refresh_legend_labels(self._filter_state.timeframe)
 
         bb_layout.addWidget(QSizeGrip(self))
@@ -1964,6 +2016,14 @@ class MainWindow(QMainWindow):
 
     def _toggle_sidebar(self, checked: bool) -> None:
         self._set_sidebar_pinned(checked)
+
+    @staticmethod
+    def _separator() -> QFrame:
+        """Thin vertical rule used to group the title-bar icon cluster."""
+        line = QFrame()
+        line.setObjectName("titleSeparator")
+        line.setFixedSize(1, 18)
+        return line
 
     def _set_sidebar_pinned(self, pinned: bool) -> None:
         if pinned == self._sidebar_pinned:
@@ -2302,11 +2362,27 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
-        """Show the active timeframe's saturation window (±3% on 1D, ±25% on YTD...)."""
+        """Re-render the scale strip and its end labels for the active timeframe."""
         scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
-        for pill, frac in self._legend_pills:
-            val = int(round(frac * scale))
-            pill.setText(f"{val:+d}%" if val != 0 else "0%")
+        self._legend_lo.setText(f"{-int(scale)}%")
+        self._legend_mid.setText("0")
+        self._legend_hi.setText(f"+{int(scale)}%")
+
+        stops = color_stops()
+        span = stops[-1][0] - stops[0][0]
+        grad = QLinearGradient(0, 0, self._legend.width(), 0)
+        for value, rgb in stops:
+            pos = (value - stops[0][0]) / span if span else 0.0
+            grad.setColorAt(max(0.0, min(1.0, pos)), QColor(*rgb))
+        pm = QPixmap(self._legend.size())
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(grad)
+        painter.drawRoundedRect(QRectF(0, 0, self._legend.width(), self._legend.height()), 3, 3)
+        painter.end()
+        self._legend.setPixmap(pm)
 
     def _on_timeframe_changed(self) -> None:
         raw = self.tf_combo.currentData()
@@ -2549,10 +2625,10 @@ class MainWindow(QMainWindow):
             SessionState.POST: "#f59e0b",
             SessionState.CLOSED: "#6b7280",
         }[state]
-        self._session_dot.setStyleSheet(f"color: {dot}; font-size: 9px;")
+        self._session_dot.setStyleSheet(f"color: {dot}; font-size: 8px;")
         text = session_label(state, clock, now)
         self.session_label.setText(text)
-        self._session_pill.setToolTip(
+        self.session_label.setToolTip(
             f"{state.value} — stocks show the last completed US session while closed. "
             "Indexes, Cryptos and Bonds are unaffected."
         )
@@ -2654,9 +2730,17 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        self._status_pill.setVisible(self.width() >= 660)
-        self.zoom_btn.setVisible(self.width() >= 450)
+        # Narrow layouts shed the least essential chrome first: the status text,
+        # then the zoom readout, then the legend and summary.
+        self.status_label.setVisible(self.width() >= 640)
+        self._status_dot.setVisible(self.width() >= 560)
+        self.session_label.setVisible(self.width() >= 780)
+        self._session_dot.setVisible(self.width() >= 700)
+        self.zoom_btn.setVisible(self.width() >= 490)
         self.summary_label.setVisible(self.width() >= 580)
+        self._legend.setVisible(self.width() >= 700)
+        for lbl in (self._legend_lo, self._legend_mid, self._legend_hi):
+            lbl.setVisible(self.width() >= 700)
         if not self._sidebar_pinned and self.sidebar.isVisible():
             h = max(120, self._center_area.height())
             self.sidebar.setGeometry(self.sidebar.x(), 0, self._sidebar_width, h)

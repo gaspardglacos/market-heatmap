@@ -11,7 +11,14 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
-from scanner.models import AssetCategory, AssetItem, SizeMode, Timeframe
+from scanner.models import (
+    AssetCategory,
+    AssetItem,
+    SizeMode,
+    Timeframe,
+    change_to_rgb,
+    color_stops,
+)
 from scanner.session import SessionClock, SessionState
 from scanner.ui import MainWindow, _remaining_wait
 
@@ -152,16 +159,57 @@ def test_legend_labels_track_timeframe_scale(tmp_path):
     app = _app()
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
     try:
-        texts = [p.text() for p, _ in win._legend_pills]
-        assert texts == ["-3%", "-2%", "-1%", "0%", "+1%", "+2%", "+3%"]
+        assert win._legend_lo.text() == "-3%"
+        assert win._legend_mid.text() == "0"
+        assert win._legend_hi.text() == "+3%"
 
         win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
         app.processEvents()
-        texts = [p.text() for p, _ in win._legend_pills]
-        assert texts[0] == "-25%"
-        assert texts[3] == "0%"
-        assert texts[-1] == "+25%"
+        assert win._legend_lo.text() == "-25%"
+        assert win._legend_mid.text() == "0"
+        assert win._legend_hi.text() == "+25%"
         assert win._filter_state.timeframe == Timeframe.YTD
+    finally:
+        win.close()
+
+
+def test_legend_strip_uses_the_live_map_palette(tmp_path):
+    """Regression: the legend once hardcoded a palette the tiles no longer used.
+
+    The strip is rasterised, so assert against its pixels: the left end must be
+    the map's strong red and the right end its bright green.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        stops = color_stops()
+        pm = win._legend.pixmap()
+        assert not pm.isNull() and pm.width() > 0
+        img = pm.toImage()
+        mid_y = img.height() // 2
+        w = img.width()
+
+        # The strip is a continuous gradient, so a pixel is only an exact stop
+        # colour at a stop position. What matters is parity with the function
+        # the tiles use: sample several positions and compare against
+        # change_to_rgb at the percentage each position represents.
+        lo, hi = stops[0][0], stops[-1][0]
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            x = min(w - 1, max(0, int(round(frac * (w - 1)))))
+            if x < 4 or x > w - 5:
+                continue  # skip the antialiased rounded corners
+            pct = lo + frac * (hi - lo)
+            expect = change_to_rgb(pct, AssetCategory.STOCKS, Timeframe.D1)
+            got = img.pixelColor(x, mid_y)
+            assert all(
+                abs(a - b) <= 12 for a, b in zip((got.red(), got.green(), got.blue()), expect)
+            ), f"{pct:+.2f}% legend {(got.red(), got.green(), got.blue())} vs map {expect}"
+
+        # Direction sanity: red on the left, green on the right, grey in between.
+        left_px = img.pixelColor(6, mid_y)
+        right_px = img.pixelColor(w - 7, mid_y)
+        assert left_px.red() > left_px.green()
+        assert right_px.green() > right_px.red()
     finally:
         win.close()
 
