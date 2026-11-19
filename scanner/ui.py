@@ -11,6 +11,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontDatabase,
     QFontMetrics,
     QGuiApplication,
     QIcon,
@@ -91,6 +92,8 @@ SVG_DOLLAR = '<circle cx="12" cy="12" r="9"/><path d="M14.8 9a2.5 2.5 0 0 0-2.5-
 SVG_CLOCK = '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>'
 SVG_ZOOM_RESET = '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/><line x1="8.5" y1="11" x2="13.5" y2="11"/>'
 SVG_PIN = '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>'
+SVG_EXPAND = '<polyline points="4 9 4 4 9 4"/><polyline points="15 4 20 4 20 9"/><polyline points="20 15 20 20 15 20"/><polyline points="9 20 4 20 4 15"/>'
+SVG_COLLAPSE = '<polyline points="9 4 9 9 4 9"/><polyline points="20 9 15 9 15 4"/><polyline points="15 20 15 15 20 15"/><polyline points="4 15 9 15 9 20"/>'
 
 SVG_CAT_STOCKS = '<polyline points="3 17 9 11 13 15 21 7"/><polyline points="16 7 21 7 21 12"/>'
 SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>'
@@ -106,292 +109,393 @@ CATEGORY_SVGS: dict[AssetCategory, str] = {
 
 
 DARK_STYLESHEET = """
+/* ============================================================
+   Finviz-inspired dark theme.
+
+   Design rules (kept deliberately tight so it does not drift back
+   into "glass" territory):
+   - Exactly three surfaces: app bg, panel bg, raised control bg.
+   - Exactly two radii: 6px controls, 8px panels.
+   - No gradients anywhere except the checked-state accent.
+   - Borders are a single flat hairline, never rgba fog.
+   ============================================================ */
+
 QMainWindow, QWidget#root {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #0b0e14, stop:0.55 #0e131d, stop:1 #090c12);
-    color: #dde5f2;
-    font-family: "Segoe UI", Arial, sans-serif;
+    background-color: #0a0d13;
+    color: #dfe6f2;
+    font-family: "Inter", "Segoe UI", Arial, sans-serif;
     font-size: 13px;
 }
+
+/* ---- Panels --------------------------------------------------- */
+
 QFrame#topbar {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 rgba(255, 255, 255, 26),
-        stop:0.16 rgba(255, 255, 255, 9),
-        stop:0.52 rgba(22, 28, 40, 215),
-        stop:1 rgba(14, 18, 27, 236));
-    border: 1px solid rgba(255, 255, 255, 34);
-    border-radius: 13px;
+    background-color: #12161f;
+    border: 1px solid #1e2530;
+    border-radius: 8px;
 }
+
 QFrame#sidebar {
-    background-color: #21252e;
-    border-right: 1px solid #333946;
+    background-color: #12161f;
+    border-right: 1px solid #1e2530;
 }
+
 QFrame#collapsedRail {
-    background-color: #21252e;
-    border-right: 1px solid #353c4a;
+    background-color: #12161f;
+    border-right: 1px solid #1e2530;
 }
+
 QFrame#viewAsCard {
-    background-color: #171a21;
-    border-radius: 9px;
+    background-color: #161b26;
+    border-radius: 6px;
 }
+
 QFrame#canvasFrame {
-    background-color: #0d1119;
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 10px;
+    background-color: #0a0d13;
+    border: 1px solid #1a2029;
+    border-radius: 8px;
 }
+
 QFrame#bottombar {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 rgba(255, 255, 255, 16),
-        stop:0.35 rgba(19, 24, 36, 216),
-        stop:1 rgba(12, 16, 24, 235));
-    border: 1px solid rgba(255, 255, 255, 24);
-    border-radius: 10px;
+    background-color: #12161f;
+    border: 1px solid #1e2530;
+    border-radius: 8px;
 }
+
 QFrame#glassIsland {
-    background: rgba(255, 255, 255, 11);
-    border: 1px solid rgba(255, 255, 255, 22);
-    border-radius: 9px;
+    background-color: #1a202b;
+    border: 1px solid #262e3c;
+    border-radius: 6px;
 }
+
 QFrame#statusPill {
-    background: rgba(255, 255, 255, 9);
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 9px;
+    background-color: #161b26;
+    border: 1px solid #232a36;
+    border-radius: 6px;
 }
+
+/* ---- Inputs --------------------------------------------------- */
+
 QLineEdit {
-    background: rgba(8, 12, 19, 170);
-    color: #f1f5f9;
-    border: 1px solid rgba(255, 255, 255, 24);
-    border-radius: 9px;
+    background-color: #0e1219;
+    color: #e8eef8;
+    border: 1px solid #232a36;
+    border-radius: 6px;
     padding: 4px 10px;
-    selection-background-color: #3898ff;
+    selection-background-color: #2f6fd0;
 }
+
+QLineEdit:hover {
+    border: 1px solid #303849;
+}
+
 QLineEdit:focus {
-    border: 1px solid rgba(76, 166, 255, 190);
-    background: rgba(10, 15, 24, 210);
+    border: 1px solid #3d7fe0;
+    background-color: #0b0f16;
 }
+
 QLineEdit#pollInput {
     background: transparent;
     border: none;
     border-radius: 0px;
     padding: 2px 2px;
     font-weight: 600;
-    color: #e2e8f0;
+    color: #e8eef8;
 }
+
 QLineEdit#pollInput:focus {
     background: transparent;
     border: none;
 }
+
 QComboBox#finvizSelect {
-    background-color: #1f232c;
-    color: #e6ebf4;
-    border: 1px solid #3c4352;
-    border-radius: 8px;
+    background-color: #161b26;
+    color: #e8eef8;
+    border: 1px solid #232a36;
+    border-radius: 6px;
     padding: 5px 10px;
     font-size: 12px;
     font-weight: 500;
 }
+
 QComboBox#finvizSelect:hover {
-    background-color: #272c37;
-    border: 1px solid #4e5769;
+    background-color: #1c2230;
+    border: 1px solid #303849;
 }
+
 QComboBox#finvizSelect::drop-down {
     border: none;
     width: 22px;
 }
+
 QComboBox QAbstractItemView {
-    background-color: #1c2029;
-    color: #f1f5f9;
-    selection-background-color: #3a4150;
-    border: 1px solid #3c4352;
-    border-radius: 8px;
+    background-color: #161b26;
+    color: #e8eef8;
+    border: 1px solid #2a3242;
+    border-radius: 6px;
     padding: 4px;
+    selection-background-color: #2f6fd0;
+    outline: none;
 }
+
+/* ---- Buttons -------------------------------------------------- */
+
 QPushButton {
-    background: rgba(255, 255, 255, 12);
-    color: #d8e2f3;
-    border: 1px solid rgba(255, 255, 255, 22);
-    border-radius: 9px;
+    background-color: #1a202b;
+    color: #c9d3e3;
+    border: 1px solid #262e3c;
+    border-radius: 6px;
     padding: 4px 9px;
     font-weight: 500;
 }
+
 QPushButton:hover {
-    background: rgba(255, 255, 255, 24);
-    border: 1px solid rgba(255, 255, 255, 42);
+    background-color: #222a38;
+    border: 1px solid #333c4d;
+    color: #ffffff;
 }
+
+QPushButton:pressed {
+    background-color: #151a24;
+}
+
 QPushButton:checked {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 rgba(78, 168, 255, 195),
-        stop:1 rgba(37, 117, 214, 215));
-    border: 1px solid rgba(138, 202, 255, 180);
+    background-color: #2f6fd0;
+    border: 1px solid #3d7fe0;
     color: #ffffff;
     font-weight: 600;
 }
+
+QPushButton:disabled {
+    color: #5a6478;
+    background-color: #141821;
+    border: 1px solid #1e2530;
+}
+
 QPushButton#dockBtn {
-    background-color: #22262f;
-    border: 1px solid #3c4352;
-    border-radius: 7px;
+    background-color: #1a202b;
+    border: 1px solid #262e3c;
+    border-radius: 6px;
     padding: 0px;
 }
+
 QPushButton#dockBtn:hover {
-    background-color: #2d3340;
-    border: 1px solid #525b6e;
+    background-color: #222a38;
+    border: 1px solid #333c4d;
 }
+
 QPushButton#dockBtn:checked {
-    background-color: #22262f;
-    border: 1px solid #3c4352;
+    background-color: #1a202b;
+    border: 1px solid #262e3c;
 }
+
 QPushButton#viewAsBtn {
     background: transparent;
     border: none;
     border-radius: 6px;
-    color: #9ba5b8;
+    color: #96a2b8;
     text-align: left;
     padding: 5px 10px;
     font-size: 12px;
     font-weight: 600;
 }
+
 QPushButton#viewAsBtn:hover {
-    background-color: #252a34;
-    color: #e2e8f0;
+    background-color: #1c2230;
+    color: #e8eef8;
 }
+
 QPushButton#viewAsBtn:checked {
-    background-color: #3a4150;
+    background-color: #1f2734;
     border: none;
     color: #ffffff;
-    font-weight: 600;
 }
+
 QPushButton#sizePillBtn {
-    background-color: #21252e;
-    border: 1px solid #3c4352;
-    border-radius: 8px;
-    color: #c5cedf;
+    background-color: #161b26;
+    border: 1px solid #232a36;
+    border-radius: 6px;
+    color: #c1cbdc;
     padding: 5px 8px;
     font-size: 12px;
     font-weight: 600;
 }
+
 QPushButton#sizePillBtn:hover {
-    background-color: #2a2f3b;
-    border: 1px solid #525b6e;
+    background-color: #1c2230;
+    border: 1px solid #303849;
     color: #ffffff;
 }
+
 QPushButton#sizePillBtn:checked {
-    background-color: #323846;
-    border: 1px solid #6b768c;
+    background-color: #2f6fd0;
+    border: 1px solid #3d7fe0;
     color: #ffffff;
-    font-weight: 600;
 }
+
 QPushButton#dollarVolBtn {
-    background-color: #21252e;
-    border: 1px solid #3c4352;
-    border-radius: 8px;
-    color: #c5cedf;
+    background-color: #161b26;
+    border: 1px solid #232a36;
+    border-radius: 6px;
+    color: #c1cbdc;
     padding: 5px 10px;
     font-size: 12px;
     font-weight: 600;
 }
+
 QPushButton#dollarVolBtn:hover {
-    background-color: #2a2f3b;
-    border: 1px solid #525b6e;
+    background-color: #1c2230;
+    border: 1px solid #303849;
     color: #ffffff;
 }
+
 QPushButton#dollarVolBtn:checked {
-    background-color: #2e8ae6;
-    border: 1px solid #489ef5;
+    background-color: #2f6fd0;
+    border: 1px solid #3d7fe0;
     color: #ffffff;
-    font-weight: 600;
 }
+
 QPushButton#mapFilterBtn {
     background: transparent;
     border: none;
     border-radius: 6px;
-    color: #8b95a8;
+    color: #808b9f;
     text-align: left;
     padding: 5px 10px;
     font-size: 12px;
     font-weight: 600;
 }
+
 QPushButton#mapFilterBtn:hover {
-    background-color: #292e39;
-    color: #e2e8f0;
+    background-color: #1c2230;
+    color: #e8eef8;
 }
+
 QPushButton#mapFilterBtn:checked {
-    background-color: #3b4252;
+    background-color: #1f2734;
     border: none;
     color: #ffffff;
-    font-weight: 600;
 }
+
 QPushButton#linkBtn {
     background: transparent;
     border: none;
-    color: #7eb8ff;
+    color: #4d94f0;
     padding: 2px 5px;
     font-size: 11px;
     font-weight: 600;
 }
+
 QPushButton#linkBtn:hover {
     color: #ffffff;
-    background: rgba(255, 255, 255, 12);
-    border-radius: 5px;
+    background-color: #1c2230;
+    border-radius: 4px;
 }
-QScrollArea, QScrollArea > QWidget, QWidget#groupsContainer {
-    border: none;
-    background: transparent;
-}
-QScrollBar:vertical {
-    background: transparent;
-    width: 6px;
-    margin: 2px 0px;
-}
-QScrollBar::handle:vertical {
-    background: rgba(255, 255, 255, 34);
-    border-radius: 3px;
-    min-height: 24px;
-}
-QScrollBar::handle:vertical:hover {
-    background: rgba(255, 255, 255, 62);
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
+
 QPushButton#moverBtn {
     background: transparent;
     border: none;
-    color: #b7c4d8;
+    color: #b3c0d4;
     font-size: 11px;
     font-weight: 600;
     text-align: left;
     padding: 0 2px;
 }
+
 QPushButton#moverBtn:hover {
     color: #ffffff;
-    background: rgba(255, 255, 255, 20);
+    background-color: #1c2230;
     border-radius: 4px;
 }
+
+/* ---- Window controls: square, flat, no rounding ------------- */
+
 QPushButton#winBtn {
     background: transparent;
     border: none;
-    border-radius: 7px;
-    color: rgba(216, 226, 243, 110);
-    font-size: 15px;
+    border-radius: 0px;
+    color: #8b97ab;
+    font-size: 14px;
     font-weight: 600;
     padding: 0px;
 }
+
 QPushButton#winBtn:hover {
-    background: rgba(255, 255, 255, 30);
+    background-color: #1f2734;
     color: #ffffff;
 }
+
 QPushButton#winCloseBtn {
     background: transparent;
     border: none;
-    border-radius: 7px;
-    color: rgba(216, 226, 243, 110);
-    font-size: 15px;
+    border-radius: 0px;
+    color: #8b97ab;
+    font-size: 14px;
     font-weight: 600;
     padding: 0px;
 }
+
 QPushButton#winCloseBtn:hover {
-    background: #e81123;
+    background-color: #e01b24;
     color: #ffffff;
+}
+
+/* ---- Scrollbars: thin, flat, no arrows ---------------------- */
+
+QScrollArea, QScrollArea > QWidget, QWidget#groupsContainer {
+    border: none;
+    background: transparent;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 0px;
+}
+
+QScrollBar::handle:vertical {
+    background: #2b3444;
+    border-radius: 4px;
+    min-height: 28px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #3d495d;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 0px;
+}
+
+QScrollBar::handle:horizontal {
+    background: #2b3444;
+    border-radius: 4px;
+    min-width: 28px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background: #3d495d;
+}
+
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+    border: none;
+    background: none;
+}
+
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+
+QToolTip {
+    background-color: #10141c;
+    color: #e8eef8;
+    border: 1px solid #2a3242;
+    border-radius: 6px;
+    padding: 6px 8px;
 }
 """
 
@@ -580,24 +684,34 @@ _FONT_PCT: dict[int, QFont] = {}
 _FONT_PRICE: dict[int, QFont] = {}
 _FM_TICKER: dict[int, QFontMetrics] = {}
 
-_CLR_BG = QColor("#0d1119")
-_CLR_CAT_BG = QColor("#151923")
-_CLR_CAT_HDR = QColor("#11151e")
-_CLR_CAT_TXT = QColor("#8e9bb3")
-_CLR_GRP_HDR = QColor("#1a1f2b")
-_CLR_GRP_TXT = QColor("#c4cde0")
+_CLR_BG = QColor("#0a0d13")
+_CLR_CAT_BG = QColor("#11151d")
+_CLR_CAT_HDR = QColor("#0d1119")
+_CLR_CAT_TXT = QColor("#7f8ca3")
+_CLR_GRP_HDR = QColor("#161b25")
+_CLR_GRP_TXT = QColor("#b9c4d6")
 _CLR_WHITE = QColor("#ffffff")
-_CLR_PCT_TXT = QColor("#f4f6fa")
-_CLR_PRICE_TXT = QColor("#dbe3f0")
-_CLR_SHADOW = QColor(0, 0, 0, 170)
-_PEN_BORDER = QPen(QColor("#0d1017"), 1.0)
-_PEN_HOVER = QPen(QColor("#f8fafc"), 1.5)
+_CLR_PCT_TXT = QColor("#f2f5fa")
+_CLR_PRICE_TXT = QColor("#cdd7e6")
+_CLR_SHADOW = QColor(0, 0, 0, 150)
+_PEN_BORDER = QPen(QColor("#080a10"), 1.0)
+_PEN_HOVER = QPen(QColor("#ffffff"), 2.0)
+_UI_FONT: str | None = None
+
+
+def _ui_font_family() -> str:
+    """Prefer Inter when installed, otherwise fall back to the system UI face."""
+    global _UI_FONT
+    if _UI_FONT is None:
+        families = set(QFontDatabase.families())
+        _UI_FONT = "Inter" if "Inter" in families else "Segoe UI"
+    return _UI_FONT
 
 
 def _get_ticker_font(pt: int) -> tuple[QFont, QFontMetrics]:
     f = _FONT_TICKER.get(pt)
     if f is None:
-        f = QFont("Segoe UI", pt, QFont.Weight.Bold)
+        f = QFont(_ui_font_family(), pt, QFont.Weight.Bold)
         _FONT_TICKER[pt] = f
         _FM_TICKER[pt] = QFontMetrics(f)
     return f, _FM_TICKER[pt]
@@ -606,7 +720,7 @@ def _get_ticker_font(pt: int) -> tuple[QFont, QFontMetrics]:
 def _get_pct_font(pt: int) -> QFont:
     f = _FONT_PCT.get(pt)
     if f is None:
-        f = QFont("Segoe UI", pt, QFont.Weight.DemiBold)
+        f = QFont(_ui_font_family(), pt, QFont.Weight.DemiBold)
         _FONT_PCT[pt] = f
     return f
 
@@ -614,7 +728,7 @@ def _get_pct_font(pt: int) -> QFont:
 def _get_price_font(pt: int) -> QFont:
     f = _FONT_PRICE.get(pt)
     if f is None:
-        f = QFont("Segoe UI", pt)
+        f = QFont(_ui_font_family(), pt)
         _FONT_PRICE[pt] = f
     return f
 
@@ -1077,8 +1191,12 @@ class TreemapCanvas(QWidget):
         interacting: bool,
     ) -> None:
         # 1. Category containers & headers
-        cat_pt = max(8, min(14, int(8 * z)))
-        cat_font, cat_fm = _get_ticker_font(cat_pt)
+        cat_pt = max(8, min(12, int(7 * z)))
+        # Copy: _get_*_font returns shared cached instances, and letter spacing
+        # must apply to headers only.
+        cat_font = QFont(_get_pct_font(cat_pt))
+        cat_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.0)
+        cat_fm = QFontMetrics(cat_font)
         for cbox in self._layout.categories:
             cr = cbox.rect
             cx = cr.x * z - px
@@ -1098,14 +1216,16 @@ class TreemapCanvas(QWidget):
                 if not interacting:
                     txt = cat_fm.elidedText(txt, Qt.TextElideMode.ElideRight, max(10, int(hrect.width() - 8)))
                 painter.drawText(
-                    hrect.adjusted(5, 0, -4, 0),
+                    hrect.adjusted(6, 0, -4, 0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                     txt,
                 )
 
         # 2. Sector/Region group headers
-        grp_pt = max(8, min(13, int(8 * z)))
-        grp_font, grp_fm = _get_ticker_font(grp_pt)
+        grp_pt = max(8, min(11, int(7 * z)))
+        grp_font = QFont(_get_pct_font(grp_pt))
+        grp_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
+        grp_fm = QFontMetrics(grp_font)
         for gbox in self._layout.groups:
             hr = gbox.header_rect
             if hr.h <= 0:
@@ -1170,16 +1290,27 @@ class TreemapCanvas(QWidget):
     ) -> None:
         w = qrect.width()
         h = qrect.height()
-        base_pt = max(8, min(32, int(min(w / 4.4, h / 2.4))))
+
+        # Decide which rows to show first, then size the ticker so the chosen
+        # rows actually fit. Deriving the font from tile size alone (the old
+        # behaviour) let ticker, percentage and price collide in short tiles.
+        show_pct = w >= 40 and h >= 26
+        show_price = show_pct and w >= 86 and h >= 54 and bool(price_txt)
+        rows = 3 if show_price else (2 if show_pct else 1)
+
+        pad = 2.0
+        avail_h = max(1.0, h - 2.0)
+        # Reserve a little vertical breathing room between rows.
+        slot_h = avail_h / rows
+        base_pt = int(min(w / 4.6, slot_h / 1.35))
+        base_pt = max(7, min(30, base_pt))
+
         ticker_font, fm_t = _get_ticker_font(base_pt)
         ticker_txt = (
             ticker
             if interacting or fm_t.horizontalAdvance(ticker) <= (w - 6)
             else fm_t.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(w - 6)))
         )
-
-        show_pct = w >= 42 and h >= 28
-        show_price = w >= 88 and h >= 58 and bool(price_txt)
 
         if not show_pct:
             r = qrect.adjusted(2, 1, -2, -1)
@@ -1191,16 +1322,20 @@ class TreemapCanvas(QWidget):
             painter.drawText(r, align_center, ticker_txt)
             return
 
-        pct_font = _get_pct_font(max(7, min(14, int(base_pt * 0.72))))
-        x_l = qrect.left() + 2
-        inner_w = w - 4
+        # The percentage is the second-most important element, so it keeps a
+        # healthy share of the ticker's size.
+        pct_pt = max(7, min(20, int(base_pt * 0.80)))
+        pct_font = _get_pct_font(pct_pt)
+        x_l = qrect.left() + pad
+        inner_w = w - 2 * pad
 
         if show_price:
-            price_font = _get_price_font(max(7, min(11, int(base_pt * 0.56))))
-            t_h = h * 0.40
-            p_h = h * 0.30
-            pr_h = h * 0.24
-            top_y = qrect.top() + (h - (t_h + p_h + pr_h)) * 0.5
+            price_font = _get_price_font(max(6, min(12, int(base_pt * 0.48))))
+            # Weight the ticker largest, then the move, then the reference price.
+            t_h = avail_h * 0.38
+            p_h = avail_h * 0.34
+            pr_h = avail_h * 0.28
+            top_y = qrect.top() + 1.0
             r1 = QRectF(x_l, top_y, inner_w, t_h)
             r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
             r3 = QRectF(x_l, top_y + t_h + p_h, inner_w, pr_h)
@@ -1223,9 +1358,9 @@ class TreemapCanvas(QWidget):
             painter.setPen(_CLR_PRICE_TXT)
             painter.drawText(r3, align_center, price_txt)
         else:
-            t_h = h * 0.50
-            p_h = h * 0.42
-            top_y = qrect.top() + (h - (t_h + p_h)) * 0.5
+            t_h = avail_h * 0.52
+            p_h = avail_h * 0.48
+            top_y = qrect.top() + 1.0
             r1 = QRectF(x_l, top_y, inner_w, t_h)
             r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
 
@@ -1383,12 +1518,14 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(root)
         outer.setContentsMargins(10, 8, 10, 8)
         outer.setSpacing(8)
+        self._outer_layout = outer
 
-        # Floating liquid-glass top toolbar (Ignored horizontal policy so window resizes freely)
+        # Floating top toolbar (Ignored horizontal policy so window resizes freely)
         topbar = QFrame()
         topbar.setObjectName("topbar")
         topbar.setFixedHeight(46)
         topbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._topbar = topbar
         tb_layout = QHBoxLayout(topbar)
         tb_layout.setContentsMargins(10, 5, 10, 5)
         tb_layout.setSpacing(8)
@@ -1487,6 +1624,16 @@ class MainWindow(QMainWindow):
         self.pin_btn.setToolTip("Pin window always on top (corner mode)")
         self.pin_btn.toggled.connect(self._toggle_pin_on_top)
         tb_layout.addWidget(self.pin_btn)
+
+        # Map-only fullscreen: hides topbar, sidebar and legend so the treemap
+        # fills the whole display (F11, Esc to leave).
+        self.fullscreen_btn = QPushButton()
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, size=14))
+        self.fullscreen_btn.setIconSize(QSize(14, 14))
+        self.fullscreen_btn.setFixedSize(32, 28)
+        self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
+        self.fullscreen_btn.clicked.connect(self._toggle_map_fullscreen)
+        tb_layout.addWidget(self.fullscreen_btn)
 
         # Frameless window controls: Windows-proportioned targets.
         tb_layout.addSpacing(6)
@@ -1735,6 +1882,7 @@ class MainWindow(QMainWindow):
 
         canvas_frame = QFrame(self._center_area)
         canvas_frame.setObjectName("canvasFrame")
+        self._canvas_frame = canvas_frame
         cf_layout = QVBoxLayout(canvas_frame)
         cf_layout.setContentsMargins(1, 1, 1, 1)
         cf_layout.setSpacing(0)
@@ -1763,10 +1911,13 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self.canvas.zoom_toward(1.25))
         QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.canvas.zoom_toward(1.0 / 1.25))
         QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.canvas.reset_zoom())
+        QShortcut(QKeySequence("F11"), self, activated=self._toggle_map_fullscreen)
+        QShortcut(QKeySequence("Escape"), self, activated=self._escape)
 
-        # Bottom glass legend & summary bar (Ignored horizontal policy so window resizes freely)
+        # Bottom legend & summary bar (Ignored horizontal policy so window resizes freely)
         bottombar = QFrame()
         bottombar.setObjectName("bottombar")
+        self._bottombar = bottombar
         bottombar.setFixedHeight(30)
         bottombar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         bb_layout = QHBoxLayout(bottombar)
@@ -2084,6 +2235,64 @@ class MainWindow(QMainWindow):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
         self.setGeometry(geom)
         self.show()
+
+    def _toggle_map_fullscreen(self) -> None:
+        """Fill the screen with the treemap only: no topbar, sidebar or legend."""
+        if getattr(self, "_map_fullscreen", False):
+            self._exit_map_fullscreen()
+        else:
+            self._enter_map_fullscreen()
+
+    def _escape(self) -> None:
+        """Esc leaves fullscreen only; otherwise it clears the search box."""
+        if getattr(self, "_map_fullscreen", False):
+            self._exit_map_fullscreen()
+        elif self.search_input.text():
+            self.search_input.clear()
+
+    def _enter_map_fullscreen(self) -> None:
+        if getattr(self, "_map_fullscreen", False):
+            return
+        # Remember what to restore; geometry is saved so the window comes back
+        # exactly as it was rather than snapping to a default size.
+        self._pre_fs_geometry = self.geometry()
+        self._pre_fs_pinned = self._sidebar_pinned
+        self._map_fullscreen = True
+
+        # Hide the chrome. The canvas widget itself is never re-parented, so
+        # zoom/pan state and the paint cache survive the round trip.
+        self._topbar.hide()
+        self._bottombar.hide()
+        self._set_sidebar_pinned(False)
+        self.collapsed_rail.hide()
+        self.sidebar.hide()
+        self._outer_layout.setContentsMargins(0, 0, 0, 0)
+        self._outer_layout.setSpacing(0)
+        self._canvas_frame.setObjectName("canvasFrameFullscreen")
+        self._canvas_frame.setStyleSheet(
+            "QFrame#canvasFrameFullscreen { border: none; border-radius: 0px; background: #0a0d13; }"
+        )
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_COLLAPSE, size=14))
+        self.fullscreen_btn.setToolTip("Exit fullscreen (Esc)")
+        self.showFullScreen()
+        self.canvas.reset_zoom()
+
+    def _exit_map_fullscreen(self) -> None:
+        if not getattr(self, "_map_fullscreen", False):
+            return
+        self._map_fullscreen = False
+        self.showNormal()
+        if self._pre_fs_geometry is not None:
+            self.setGeometry(self._pre_fs_geometry)
+        self._topbar.show()
+        self._bottombar.show()
+        self._outer_layout.setContentsMargins(10, 8, 10, 8)
+        self._outer_layout.setSpacing(8)
+        self._canvas_frame.setStyleSheet("")
+        self._canvas_frame.setObjectName("canvasFrame")
+        self._set_sidebar_pinned(self._pre_fs_pinned)
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, size=14))
+        self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
 
     def _set_size_mode(self, mode: SizeMode) -> None:
         self._filter_state.size_mode = mode

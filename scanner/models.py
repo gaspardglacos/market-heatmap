@@ -69,14 +69,17 @@ class FilterState:
 
 
 # Finviz heatmap color stops: -3%, -2%, -1%, 0%, +1%, +2%, +3%
+# The ramp stays on a warm-red / neutral-grey / green axis. Earlier values had
+# a blue-heavy dark red (#8b444e) fading into a blue-grey neutral (#414554),
+# which made small negative moves render mauve instead of a dull red.
 _COLOR_STOPS: list[tuple[float, tuple[int, int, int]]] = [
-    (-3.0, (246, 53, 56)),   # #f63538 bright red
-    (-2.0, (191, 64, 69)),   # #bf4045 medium red
-    (-1.0, (139, 68, 78)),   # #8b444e dark red
-    (0.0, (65, 69, 84)),     # #414554 neutral charcoal
-    (1.0, (53, 118, 78)),    # #35764e dark green
-    (2.0, (47, 158, 79)),    # #2f9e4f medium green
-    (3.0, (48, 204, 90)),    # #30cc5a bright green
+    (-3.0, (221, 45, 45)),   # #dd2d2d strong red
+    (-2.0, (170, 52, 52)),   # #aa3434 medium red
+    (-1.0, (121, 58, 58)),   # #793a3a dark red (r>g=b: no purple cast)
+    (0.0, (58, 58, 58)),     # #3a3a3a neutral grey (r=g=b: no hue at 0%)
+    (1.0, (42, 112, 64)),    # #2a7040 dark green
+    (2.0, (37, 154, 78)),    # #259a4e medium green
+    (3.0, (32, 200, 88)),    # #20c858 bright green
 ]
 
 

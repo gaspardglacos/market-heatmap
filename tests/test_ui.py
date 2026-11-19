@@ -581,6 +581,46 @@ def _by_ticker(win: MainWindow, ticker: str) -> AssetItem:
     raise AssertionError(f"{ticker} not in snapshot")
 
 
+def test_map_fullscreen_hides_chrome_and_restores(tmp_path):
+    """The fullscreen button must show only the map, then restore exactly."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 700)
+        win.show()
+        app.processEvents()
+        win._set_sidebar_pinned(True)
+        app.processEvents()
+        assert win._topbar.isVisible() and win._bottombar.isVisible()
+        assert win.sidebar.isVisible()
+        start_size = win.size()
+
+        win._enter_map_fullscreen()
+        app.processEvents()
+        assert win._map_fullscreen is True
+        assert not win._topbar.isVisible()
+        assert not win._bottombar.isVisible()
+        assert not win.sidebar.isVisible()
+        assert not win.collapsed_rail.isVisible()
+        assert win._outer_layout.contentsMargins().left() == 0
+        assert win.canvas.isVisible()
+
+        # Entering twice must not corrupt the saved restore state.
+        win._enter_map_fullscreen()
+        app.processEvents()
+
+        win._exit_map_fullscreen()
+        app.processEvents()
+        assert win._map_fullscreen is False
+        assert win._topbar.isVisible()
+        assert win._bottombar.isVisible()
+        assert win.sidebar.isVisible()
+        assert win._outer_layout.contentsMargins().left() == 10
+        assert win.size() == start_size
+    finally:
+        win.close()
+
+
 def test_frameless_window_edges_are_resizable(tmp_path):
     """Regression: the frameless window must expose a usable resize border.
 

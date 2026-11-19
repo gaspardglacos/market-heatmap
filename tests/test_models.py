@@ -82,10 +82,28 @@ def test_bond_color_scaling_is_more_sensitive_on_1d():
 
 
 def test_timeframe_color_scale_regression_1d():
-    # Byte-identical 1D anchors (legacy fixed ±3% window)
-    assert change_to_rgb(1.0, AssetCategory.STOCKS, Timeframe.D1) == (53, 118, 78)
-    assert change_to_rgb(3.0, AssetCategory.STOCKS, Timeframe.D1) == (48, 204, 90)
-    assert change_to_rgb(-3.0, AssetCategory.STOCKS, Timeframe.D1) == (246, 53, 56)
+    # Exact 1D anchors (legacy fixed ±3% window, current warm-neutral palette)
+    assert change_to_rgb(1.0, AssetCategory.STOCKS, Timeframe.D1) == (42, 112, 64)
+    assert change_to_rgb(3.0, AssetCategory.STOCKS, Timeframe.D1) == (32, 200, 88)
+    assert change_to_rgb(-3.0, AssetCategory.STOCKS, Timeframe.D1) == (221, 45, 45)
+
+
+def test_negative_ramp_has_no_purple_cast():
+    """Regression: the dark red stop must stay red, not drift mauve.
+
+    The old ramp mixed a blue-heavy dark red (#8b444e, b=78) with a blue-grey
+    neutral (#414554, b>g), so a small negative move rendered purple. The
+    neutral stop is now exactly r=g=b and the red stops are r>g=b, so no
+    negative step can pick up a blue cast.
+    """
+    for pct in (-0.1, -0.5, -1.0, -1.5, -2.0, -2.5, -3.0):
+        r, g, b = change_to_rgb(pct, AssetCategory.STOCKS, Timeframe.D1)
+        assert r > g, f"{pct}% is not red-dominant: {(r, g, b)}"
+        assert b == g, f"{pct}% picks up a blue cast: {(r, g, b)}"
+
+    # A dead-flat tile is a true neutral grey, not a blue-tinted charcoal.
+    neutral = change_to_rgb(0.0, AssetCategory.STOCKS, Timeframe.D1)
+    assert neutral[0] == neutral[1] == neutral[2]
 
 
 def test_longer_timeframes_widen_the_saturation_window():
@@ -98,23 +116,23 @@ def test_longer_timeframes_widen_the_saturation_window():
     # A +10% YTD move is mid-green, not saturated bright green
     assert ytd_10[1] > ytd_1[1]
     assert ytd_10 != d1_10  # same % reads calmer on the longer timeframe
-    assert ytd_10 != (48, 204, 90)
+    assert ytd_10 != (32, 200, 88)
     # ±25% is exactly full saturation on YTD, clamped beyond
-    assert ytd_25 == (48, 204, 90)
+    assert ytd_25 == (32, 200, 88)
     assert ytd_40 == ytd_25
-    assert change_to_rgb(-25.0, AssetCategory.STOCKS, Timeframe.YTD) == (246, 53, 56)
+    assert change_to_rgb(-25.0, AssetCategory.STOCKS, Timeframe.YTD) == (221, 45, 45)
 
 
 def test_w1_m1_yoy_windows_saturate_at_their_scale():
     for tf, edge in ((Timeframe.W1, 8.0), (Timeframe.M1, 15.0), (Timeframe.YOY, 35.0)):
-        assert change_to_rgb(edge, AssetCategory.STOCKS, tf) == (48, 204, 90)
-        assert change_to_rgb(-edge, AssetCategory.STOCKS, tf) == (246, 53, 56)
+        assert change_to_rgb(edge, AssetCategory.STOCKS, tf) == (32, 200, 88)
+        assert change_to_rgb(-edge, AssetCategory.STOCKS, tf) == (221, 45, 45)
 
 
 def test_bond_sensitivity_survives_timeframe_scaling():
     # Bonds keep their ×1.5 boost on W1: they saturate before stocks do
-    assert change_to_rgb(5.5, AssetCategory.BONDS, Timeframe.W1) == (48, 204, 90)
-    assert change_to_rgb(5.5, AssetCategory.STOCKS, Timeframe.W1) != (48, 204, 90)
+    assert change_to_rgb(5.5, AssetCategory.BONDS, Timeframe.W1) == (32, 200, 88)
+    assert change_to_rgb(5.5, AssetCategory.STOCKS, Timeframe.W1) != (32, 200, 88)
 
 
 def test_compute_top_movers_orders_and_excludes_none():
