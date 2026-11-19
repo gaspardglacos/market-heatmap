@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from datetime import time
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
@@ -579,3 +579,50 @@ def _by_ticker(win: MainWindow, ticker: str) -> AssetItem:
         if item.ticker == ticker:
             return item
     raise AssertionError(f"{ticker} not in snapshot")
+
+
+def test_frameless_window_edges_are_resizable(tmp_path):
+    """Regression: the frameless window must expose a usable resize border.
+
+    The window has no OS frame, so the only sizing affordance is the root
+    widget's margin. Hovering there must show a resize cursor and pressing
+    must start a resize (native system resize, or the manual fallback).
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 700)
+        win.show()
+        app.processEvents()
+        root = win.centralWidget()
+        assert root.hasMouseTracking(), "root must report hover for cursor feedback"
+        g = win.geometry().topLeft()
+
+        def hover(x: int, y: int) -> Qt.CursorShape:
+            win.unsetCursor()
+            ev = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(x, y),
+                QPointF(g.x() + x, g.y() + y),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(root, ev)
+            app.processEvents()
+            return win.cursor().shape()
+
+        # Edges give directional cursors; the body stays an arrow.
+        assert hover(2, 350) == Qt.CursorShape.SizeHorCursor
+        assert hover(400, 2) == Qt.CursorShape.SizeVerCursor
+        assert hover(400, 350) == Qt.CursorShape.ArrowCursor
+        # Bottom-right corner is a diagonal resize.
+        assert hover(win.width() - 3, win.height() - 3) == Qt.CursorShape.SizeFDiagCursor
+
+        # Shrinking below the hint is allowed; only minimumSize is the hard floor.
+        win.resize(400, 300)
+        app.processEvents()
+        assert win.width() == 400 and win.height() == 300
+        assert win.minimumWidth() == 280
+    finally:
+        win.close()

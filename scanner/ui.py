@@ -1373,6 +1373,11 @@ class MainWindow(QMainWindow):
     def _build_ui(self, poll_interval: float) -> None:
         root = QWidget()
         root.setObjectName("root")
+        # The frameless window has no OS border to grab, so the root widget's
+        # exposed margin is the resize handle. It must report mouse movement
+        # (hover -> resize cursor) and forward presses to the window.
+        root.setMouseTracking(True)
+        root.installEventFilter(self)
         self.setCentralWidget(root)
 
         outer = QVBoxLayout(root)
@@ -1889,7 +1894,7 @@ class MainWindow(QMainWindow):
 
     # ---- Frameless window: drag to move, edges to resize, double-click to maximize ----
 
-    _EDGE_MARGIN = 5
+    _EDGE_MARGIN = 8
 
     def _toggle_maximized(self) -> None:
         if self.isMaximized():
@@ -1947,6 +1952,12 @@ class MainWindow(QMainWindow):
             gp = event.globalPosition().toPoint()
             edge = self._edge_at(event.position().toPoint())
             if edge is not None:
+                # Prefer the OS resize loop: it handles snapping, min/max size
+                # and multi-monitor DPI correctly, unlike manual setGeometry.
+                handle = self.windowHandle()
+                if handle is not None and handle.startSystemResize(edge):
+                    event.accept()
+                    return
                 self._resize_edge = edge
                 self._resize_start_geo = self.geometry()
                 self._resize_start_pos = gp
@@ -1954,14 +1965,23 @@ class MainWindow(QMainWindow):
                 return
         super().mousePressEvent(event)
 
+    def _update_edge_cursor(self, pos: QPoint) -> None:
+        """Show the resize cursor on the frameless window's sizing border."""
+        if self._resize_edge is not None or self.isMaximized():
+            return
+        edge = self._edge_at(pos)
+        cursor = self._edge_cursor(edge) if edge is not None else None
+        if cursor is not None:
+            self.setCursor(cursor)
+        else:
+            self.unsetCursor()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._resize_edge is not None and self._resize_start_geo is not None:
             self._apply_resize(event.globalPosition().toPoint())
             event.accept()
             return
-        if not self.isMaximized():
-            cursor = self._edge_cursor(self._edge_at(event.position().toPoint()))
-            self.setCursor(cursor) if cursor else self.unsetCursor()
+        self._update_edge_cursor(event.position().toPoint())
         super().mouseMoveEvent(event)
 
     def _apply_resize(self, gp: QPoint) -> None:
@@ -2028,6 +2048,29 @@ class MainWindow(QMainWindow):
         elif et == QEvent.Type.Leave and watched is getattr(self, "sidebar", None):
             if not self._sidebar_pinned and self._drawer_target_open:
                 self._hover_leave_timer.start()
+        elif watched is self.centralWidget():
+            # The exposed margin of the frameless window is its resize border.
+            if et == QEvent.Type.MouseMove:
+                if self._resize_edge is None:
+                    self._update_edge_cursor(event.position().toPoint())
+            elif et == QEvent.Type.MouseButtonPress:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    edge = self._edge_at(event.position().toPoint())
+                    if edge is not None:
+                        handle = self.windowHandle()
+                        if handle is not None and handle.startSystemResize(edge):
+                            return True
+                        self._resize_edge = edge
+                        self._resize_start_geo = self.geometry()
+                        self._resize_start_pos = event.globalPosition().toPoint()
+                        return True
+            elif et == QEvent.Type.MouseButtonRelease:
+                if self._resize_edge is not None:
+                    self._resize_edge = None
+                    self._resize_start_geo = None
+                    self._resize_start_pos = None
+                    self.unsetCursor()
+                    return True
         return super().eventFilter(watched, event)
 
     def _on_zoom_changed(self, zoom: float) -> None:
