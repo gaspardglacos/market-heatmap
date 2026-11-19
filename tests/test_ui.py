@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from datetime import time
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
@@ -801,5 +801,139 @@ def test_frameless_window_edges_are_resizable(tmp_path):
         app.processEvents()
         assert win.width() == 400 and win.height() == 300
         assert win.minimumWidth() == 280
+    finally:
+        win.close()
+
+
+def _pin_items() -> list[AssetItem]:
+    return [
+        AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Information Technology", "Semis", 166.2, -7.5, -4.3, None, None, None, None, 5e12),
+        AssetItem("Stocks:AAPL", "AAPL", "Apple", AssetCategory.STOCKS, "Information Technology", "Hardware", 354.8, -0.7, -0.2, None, None, None, None, 5.1e12),
+        AssetItem("Stocks:JPM", "JPM", "JPMorgan", AssetCategory.STOCKS, "Financials", "Banks", 210.0, -1.2, -0.5, None, None, None, None, 6e11),
+        AssetItem("Indexes:US500", "US500", "S&P 500", AssetCategory.INDEXES, "America", "", 7600.0, -26.9, -0.3, None, None, None, None, 6.5e13),
+        AssetItem("Indexes:DE40", "DE40", "Germany 40", AssetCategory.INDEXES, "Europe", "", 26772.0, 109.0, 0.4, None, None, None, None, 2.9e12),
+        AssetItem("Cryptos:BTCUSD", "BTCUSD", "Bitcoin", AssetCategory.CRYPTOS, "Cryptos", "", 71425.0, -2600.0, -3.5, None, None, None, None, 1.4e12),
+    ]
+
+
+def test_sidebar_pin_shows_only_that_sector_in_its_category(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_pin_items(), "LIVE")
+        win._on_sidebar_pin_clicked("Information Technology")
+        app.processEvents()
+
+        assert win._filter_state.pinned_groups == {
+            AssetCategory.STOCKS: "Information Technology"
+        }
+        tickers = {i.ticker for i in win.canvas._items}
+        # Only IT stocks remain; Financials drops out, other classes are intact.
+        assert tickers == {"NVDA", "AAPL", "US500", "DE40", "BTCUSD"}
+        assert "Pinned:" in win.summary_label.text()
+        # The row reflects the pinned state.
+        assert win._group_pin_buttons["Information Technology"].text() == "⊙"
+    finally:
+        win.close()
+
+
+def test_one_pin_per_category_and_unpin_restores(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_pin_items(), "LIVE")
+
+        # Pin a sector in Stocks, then another in Indexes; both hold at once.
+        win._on_sidebar_pin_clicked("Information Technology")
+        win._on_sidebar_pin_clicked("Europe")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {
+            AssetCategory.STOCKS: "Information Technology",
+            AssetCategory.INDEXES: "Europe",
+        }
+        assert {i.ticker for i in win.canvas._items} == {"NVDA", "AAPL", "DE40", "BTCUSD"}
+
+        # Pinning a second Stocks sector replaces the first for that class.
+        win._on_sidebar_pin_clicked("Financials")
+        app.processEvents()
+        assert win._filter_state.pinned_groups[AssetCategory.STOCKS] == "Financials"
+        assert "JPM" in {i.ticker for i in win.canvas._items}
+
+        # Unpinning restores the full universe.
+        win._on_sidebar_pin_clicked("Financials")
+        win._on_sidebar_pin_clicked("Europe")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {}
+        assert len(win.canvas._items) == len(_pin_items())
+        assert "Pinned:" not in win.summary_label.text()
+    finally:
+        win.close()
+
+
+def test_pinned_group_keeps_a_header_so_it_can_be_unpinned(tmp_path):
+    """A pinned sector often becomes the only group in its class; the header
+    band must still be reserved or the map loses its unpin affordance."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 700)
+        win.load_snapshot_for_test(_pin_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        win._on_sidebar_pin_clicked("Information Technology")
+        app.processEvents()
+
+        stocks_groups = [g for g in win.canvas._layout.groups if g.category is AssetCategory.STOCKS]
+        assert len(stocks_groups) == 1
+        assert stocks_groups[0].title == "Information Technology"
+        assert stocks_groups[0].header_rect.h > 0
+    finally:
+        win.close()
+
+
+def test_map_header_pin_button_toggles(tmp_path):
+    """Clicking the pin square on a sector header emits the toggle."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 700)
+        win.load_snapshot_for_test(_pin_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        c = win.canvas
+
+        def click_pin_on(group_title: str) -> None:
+            """Click the header pin for a group, re-locating it after relayout."""
+            group = next(g for g in c._layout.groups if g.title == group_title)
+            hr = group.header_rect
+            header_rect = QRectF(
+                hr.x * c._zoom - c._pan_x,
+                hr.y * c._zoom - c._pan_y,
+                hr.w * c._zoom,
+                hr.h * c._zoom,
+            )
+            point = c._pin_button_rect(header_rect).center()
+            c.mousePressEvent(
+                QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    point,
+                    point,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            app.processEvents()
+
+        click_pin_on("Information Technology")
+        assert win._filter_state.pinned_groups == {
+            AssetCategory.STOCKS: "Information Technology"
+        }
+
+        # Pinning relaid the map out, so the button is re-located before clicking
+        # again — exactly what the user does after the tiles rearrange.
+        click_pin_on("Information Technology")
+        assert win._filter_state.pinned_groups == {}
     finally:
         win.close()

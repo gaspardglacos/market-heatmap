@@ -66,6 +66,31 @@ class FilterState:
     search_query: str = ""
     timeframe: Timeframe = Timeframe.D1
     size_mode: SizeMode = SizeMode.MARKET_CAP
+    # At most one pinned group (sector / region) per asset class. Pinned groups
+    # are the only thing shown for that class, so a pinned sector fills the
+    # space that class would otherwise share with its siblings.
+    pinned_groups: dict[AssetCategory, str] = field(default_factory=dict)
+
+
+def toggle_pinned_group(
+    state: FilterState, category: AssetCategory, group: str
+) -> None:
+    """Pin ``group`` for ``category``, or unpin it if it is already pinned."""
+    if state.pinned_groups.get(category) == group:
+        state.pinned_groups.pop(category, None)
+    else:
+        state.pinned_groups[category] = group
+
+
+def apply_pins(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
+    """Drop items whose class has a pin and whose group is not the pinned one."""
+    if not state.pinned_groups:
+        return items
+    return [
+        it
+        for it in items
+        if state.pinned_groups.get(it.category, it.group) == it.group
+    ]
 
 
 # Finviz heatmap color stops: -3%, -2%, -1%, 0%, +1%, +2%, +3%
@@ -143,7 +168,13 @@ def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]
     for item in items:
         if item.category not in state.enabled_categories:
             continue
-        if item.group in state.excluded_groups:
+        # A pin overrides the group exclusion: pinning a sector means "show me
+        # only this", so it should win over stale MAP FILTER checkboxes.
+        pinned = state.pinned_groups.get(item.category)
+        if pinned is not None:
+            if item.group != pinned:
+                continue
+        elif item.group in state.excluded_groups:
             continue
         if q:
             if (

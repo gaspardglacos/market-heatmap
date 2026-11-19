@@ -56,6 +56,7 @@ from scanner.models import (
     format_market_cap,
     format_pct,
     format_price,
+    toggle_pinned_group,
 )
 from scanner.session import (
     DEFAULT_CLOCK,
@@ -411,6 +412,21 @@ QPushButton#mapFilterBtn:hover {
 QPushButton#mapFilterBtn:checked {
     background-color: #1f2734;
     border: none;
+    color: #ffffff;
+}
+
+QPushButton#rowPinBtn {
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    color: #6f7a8d;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 0px;
+}
+
+QPushButton#rowPinBtn:hover {
+    background-color: #2f6fd0;
     color: #ffffff;
 }
 
@@ -772,9 +788,13 @@ def _get_price_font(pt: int) -> QFont:
 
 class TreemapCanvas(QWidget):
     zoom_changed = Signal(float)
+    # (category, group) — the window decides how to apply the pin.
+    pin_toggled = Signal(object, str)
 
     MIN_ZOOM = 1.0
     MAX_ZOOM = 10.0
+    # Pin affordance is a small square at the right edge of a group header.
+    PIN_SIZE = 13.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -790,6 +810,11 @@ class TreemapCanvas(QWidget):
         self._layout: TreemapLayout = TreemapLayout([], [], [])
         self._tile_cache: list[tuple[TileBox, QColor, str, str]] = []
         self._hovered_id: str | None = None
+        # Sector-header pin affordance: the group whose header is hovered, and
+        # the group/category whose pin was just clicked (emitted to the window).
+        self._hovered_group: tuple[AssetCategory, str] | None = None
+        self._pin_button = QRectF()
+        self._pinned_groups: dict[AssetCategory, str] = {}
         self._status_overlay: str = "Loading live market data..."
         self._session_note: str = ""
 
@@ -958,6 +983,7 @@ class TreemapCanvas(QWidget):
             float(self.width()),
             float(self.height()),
             self._size_mode,
+            pinned_groups=self._pinned_groups,
         )
         tf = self._timeframe
         cache: list[tuple[TileBox, QColor, str, str]] = []
@@ -1075,6 +1101,49 @@ class TreemapCanvas(QWidget):
                 return tb
         return None
 
+    def _group_header_at(self, pos: QPointF) -> tuple[AssetCategory, str, QRectF] | None:
+        """Return the group whose header band contains ``pos`` in view space."""
+        z = self._zoom
+        x, y = pos.x(), pos.y()
+        for gbox in self._layout.groups:
+            hr = gbox.header_rect
+            if hr.h <= 0:
+                continue
+            vx = hr.x * z - self._pan_x
+            vy = hr.y * z - self._pan_y
+            vw = hr.w * z
+            vh = hr.h * z
+            if vx <= x <= vx + vw and vy <= y <= vy + vh:
+                return gbox.category, gbox.title, QRectF(vx, vy, vw, vh)
+        return None
+
+    def _pin_button_rect(self, header: QRectF) -> QRectF:
+        """Square pin affordance at the right end of a group header."""
+        size = self.PIN_SIZE
+        return QRectF(
+            header.right() - size - 3.0,
+            header.center().y() - size / 2.0,
+            size,
+            size,
+        )
+
+    def _pin_hit_rect(self, header: QRectF) -> QRectF:
+        """Click target for the pin: the glyph plus a forgiving margin.
+
+        The visible square is only 13px; without a margin it is fiddly to hit.
+        """
+        return self._pin_button_rect(header).adjusted(-4.0, -2.0, 3.0, 2.0)
+
+    def set_pinned_groups(self, pinned: dict[AssetCategory, str]) -> None:
+        if pinned == self._pinned_groups:
+            return
+        self._pinned_groups = dict(pinned)
+        # Pinning changes whether a header band is reserved, so the geometry
+        # must be rebuilt rather than merely repainted.
+        if self._items:
+            self._recompute()
+        self.update()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_active and self._drag_last_pos is not None and self._zoom > 1.0:
             delta = event.position() - self._drag_last_pos
@@ -1106,6 +1175,31 @@ class TreemapCanvas(QWidget):
             return
         self._last_hit_pos = QPointF(pos)
 
+        # Group-header hover drives the pin affordance. Check this first: the
+        # header sits above the tiles and must not be treated as tile hover.
+        header = self._group_header_at(pos)
+        new_group = (header[0], header[1]) if header is not None else None
+        if new_group != self._hovered_group:
+            self._hovered_group = new_group
+            if new_group is not None:
+                self._pin_button = self._pin_button_rect(header[2])
+            self.update()
+        if new_group is not None:
+            over_pin = self._pin_button.contains(pos)
+            pinned = self._pinned_groups.get(new_group[0]) == new_group[1]
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                ("Unpin " if pinned else "Pin only ") + f"<b>{new_group[1]}</b>"
+                + ("" if pinned else f" in {new_group[0].value}"),
+                self,
+            )
+            if self._hovered_id is not None:
+                self._hovered_id = None
+            super().mouseMoveEvent(event)
+            return
+        self.unsetCursor()
+
         hit = self._hit_test(pos)
         new_id = hit.item.id if hit else None
         if new_id != self._hovered_id:
@@ -1131,17 +1225,30 @@ class TreemapCanvas(QWidget):
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         if self._hovered_id is not None:
             self._hovered_id = None
-            self.update()
+        if self._hovered_group is not None:
+            self._hovered_group = None
+        self.unsetCursor()
+        self.update()
         QToolTip.hideText()
         super().leaveEvent(event)
 
     # Zero click popups/charts; drag pans when zoomed in
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._zoom > 1.0:
-            self._drag_active = True
-            self._drag_moved = False
-            self._drag_last_pos = event.position()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        if event.button() == Qt.MouseButton.LeftButton:
+            # A click on a group header toggles that group's pin. Headers are
+            # above the tiles, so this is checked before drag handling.
+            header = self._group_header_at(event.position())
+            if header is not None:
+                category, title, header_rect = header
+                if self._pin_hit_rect(header_rect).contains(event.position()):
+                    self.pin_toggled.emit(category, title)
+                    event.accept()
+                    return
+            if self._zoom > 1.0:
+                self._drag_active = True
+                self._drag_moved = False
+                self._drag_last_pos = event.position()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -1204,6 +1311,7 @@ class TreemapCanvas(QWidget):
         if interacting:
              # Fast vector render for active zoom/pan (no blurs, minimal text shaping)
              self._paint_vector(painter, cw, ch, z, px, py, interacting=True)
+             self._paint_pin_accordances(painter, cw, ch)
              return
 
         # Settled state: reuse exact viewport QPixmap
@@ -1232,6 +1340,8 @@ class TreemapCanvas(QWidget):
 
         painter.drawPixmap(0, 0, self._settled_pixmap)
 
+        self._paint_pin_accordances(painter, cw, ch)
+
         if self._hovered_id is not None:
             for tb, _, _, _ in self._tile_cache:
                 if tb.item.id == self._hovered_id:
@@ -1249,6 +1359,57 @@ class TreemapCanvas(QWidget):
                     break
 
 
+
+    def _paint_pin_accordances(
+        self, painter: QPainter, cw: float, ch: float
+    ) -> None:
+        """Draw sector-header pin buttons.
+
+        Kept out of _paint_vector because that output is cached in the settled
+        pixmap, and hover state is not part of the cache key — a pin drawn there
+        would never appear until the map relaid out. Drawn live, like the tile
+        hover ring.
+        """
+        if not self._layout.groups:
+            return
+        z = self._zoom
+        px = self._pan_x
+        py = self._pan_y
+        painter.save()
+        for gbox in self._layout.groups:
+            hr = gbox.header_rect
+            if hr.h <= 0:
+                continue
+            hx = hr.x * z - px
+            hy = hr.y * z - py
+            hw = hr.w * z
+            hh = hr.h * z
+            if hx + hw < 0 or hx > cw or hy + hh < 0 or hy > ch:
+                continue
+
+            is_pinned = self._pinned_groups.get(gbox.category) == gbox.title
+            hovered = self._hovered_group == (gbox.category, gbox.title)
+            if hh < 11 or not (hovered or is_pinned):
+                continue
+
+            btn = self._pin_button_rect(QRectF(hx, hy, hw, hh))
+            if btn.width() < 5:
+                continue
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            if is_pinned:
+                painter.setBrush(QColor("#4d94f0"))
+            else:
+                painter.setBrush(QColor(255, 255, 255, 46))
+            painter.drawRoundedRect(btn, 2.0, 2.0)
+
+            painter.setPen(QColor("#ffffff") if is_pinned else QColor("#dbe4f0"))
+            glyph_pt = max(7, min(10, int(btn.height() * 0.8)))
+            painter.setFont(_get_ticker_font(glyph_pt)[0])
+            painter.drawText(
+                btn, Qt.AlignmentFlag.AlignCenter, "\u2715" if is_pinned else "+"
+            )
+        painter.restore()
 
     def _paint_vector(
         self,
@@ -1637,6 +1798,7 @@ class MainWindow(QMainWindow):
         self._group_checkboxes: dict[str, QPushButton] = {}
         self._group_name_labels: dict[str, QLabel] = {}
         self._group_count_labels: dict[str, QLabel] = {}
+        self._group_pin_buttons: dict[str, QPushButton] = {}
         self._last_update_str = "—"
         self._sidebar_pinned = True
         self._drawer_open = False
@@ -2060,6 +2222,7 @@ class MainWindow(QMainWindow):
 
         self.canvas = TreemapCanvas()
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
+        self.canvas.pin_toggled.connect(self._on_pin_toggled)
         cf_layout.addWidget(self.canvas)
         self._center_layout.addWidget(canvas_frame, 1)
         outer.addWidget(self._center_area, 1)
@@ -2669,6 +2832,16 @@ class MainWindow(QMainWindow):
                 lbl = self._group_count_labels.get(grp)
                 if lbl is not None:
                     lbl.setText(str(count))
+                # Pin state can change without the group list changing.
+                pin_btn = self._group_pin_buttons.get(grp)
+                if pin_btn is not None:
+                    category = self._pin_group_for(grp)
+                    active = (
+                        category is not None
+                        and self._filter_state.pinned_groups.get(category) == grp
+                    )
+                    pin_btn.setText("⊙" if active else "+")
+                    pin_btn.setToolTip(f"Unpin {grp}" if active else f"Show only {grp}")
             return
 
         # Clear existing widgets except trailing stretch
@@ -2679,6 +2852,7 @@ class MainWindow(QMainWindow):
         self._group_checkboxes.clear()
         self._group_name_labels.clear()
         self._group_count_labels.clear()
+        self._group_pin_buttons.clear()
 
         for grp in available_groups:
             is_checked = grp not in self._filter_state.excluded_groups
@@ -2690,7 +2864,7 @@ class MainWindow(QMainWindow):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
             row_l = QHBoxLayout(btn)
-            row_l.setContentsMargins(10, 0, 10, 0)
+            row_l.setContentsMargins(10, 0, 4, 0)
             row_l.setSpacing(6)
             name_lbl = QLabel(grp)
             name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -2700,12 +2874,48 @@ class MainWindow(QMainWindow):
             row_l.addWidget(name_lbl, 1)
             row_l.addWidget(cnt_lbl)
 
+            # Sidebar pin toggle. The map header carries the same control, but a
+            # pinned sector can be a thin sliver, so this list is the reliable
+            # way to pin — and the only reliable way to unpin.
+            pin_btn = QPushButton("+")
+            pin_btn.setObjectName("rowPinBtn")
+            pin_btn.setFixedSize(18, 18)
+            pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pin_group = self._pin_group_for(grp)
+            grouped_pin = (
+                pin_group is not None
+                and self._filter_state.pinned_groups.get(pin_group) == grp
+            )
+            pin_btn.setText("⊙" if grouped_pin else "+")
+            pin_btn.setToolTip(
+                f"Unpin {grp}" if grouped_pin else f"Show only {grp}"
+            )
+            pin_btn.clicked.connect(lambda _=False, g=grp: self._on_sidebar_pin_clicked(g))
+            row_l.addWidget(pin_btn)
+
             btn.toggled.connect(lambda ch, g=grp: self._on_group_toggled(g, ch))
             self._group_checkboxes[grp] = btn
             self._group_name_labels[grp] = name_lbl
             self._group_count_labels[grp] = cnt_lbl
+            self._group_pin_buttons[grp] = pin_btn
             self._update_group_row_style(grp, is_checked)
             self._groups_layout.insertWidget(self._groups_layout.count() - 1, btn)
+
+    def _pin_group_for(self, group: str) -> AssetCategory | None:
+        """Which asset class a group belongs to (first match in enabled order)."""
+        for item in self._all_items:
+            if item.group == group:
+                return item.category
+        return None
+
+    def _on_sidebar_pin_clicked(self, group: str) -> None:
+        category = self._pin_group_for(group)
+        if category is None:
+            return
+        toggle_pinned_group(self._filter_state, category, group)
+        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
+        self._rebuild_group_checkboxes()
+        self._apply_filters()
 
     def _merge_dollar_volumes(self, items: list[AssetItem]) -> list[AssetItem]:
         if not self._dollar_volumes:
@@ -2826,6 +3036,12 @@ class MainWindow(QMainWindow):
     def _on_startup_progress(self, opened: int, total: int) -> None:
         self.canvas.set_loading_progress(opened, total)
 
+    def _on_pin_toggled(self, category: AssetCategory, group: str) -> None:
+        toggle_pinned_group(self._filter_state, category, group)
+        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
+        self._rebuild_group_checkboxes()
+        self._apply_filters()
+
     def _apply_filters(self) -> None:
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
@@ -2834,6 +3050,7 @@ class MainWindow(QMainWindow):
         elif self._all_items and not visible:
             empty_msg = "No matching assets for the current filter."
 
+        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
         self.canvas.set_data(
             visible,
             self._filter_state.size_mode,
@@ -2849,8 +3066,17 @@ class MainWindow(QMainWindow):
         )
         flat = len(visible) - gainers - losers
         bond_note = "  |  Bonds: tighter scale" if AssetCategory.BONDS in self._filter_state.enabled_categories else ""
+        pin_note = ""
+        if self._filter_state.pinned_groups:
+            names = ", ".join(
+                f"{g} ({c.value})"
+                for c, g in sorted(
+                    self._filter_state.pinned_groups.items(), key=lambda kv: kv[0].value
+                )
+            )
+            pin_note = f"  |  Pinned: {names}"
         self.summary_label.setText(
-            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{bond_note}"
+            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{bond_note}{pin_note}"
         )
         self._update_movers(visible)
 

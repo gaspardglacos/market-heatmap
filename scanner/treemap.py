@@ -153,9 +153,12 @@ def compute_treemap(
     width: float,
     height: float,
     size_mode: SizeMode = SizeMode.MARKET_CAP,
+    pinned_groups: dict[AssetCategory, str] | None = None,
 ) -> TreemapLayout:
     if not items or width <= 1 or height <= 1:
         return TreemapLayout(categories=[], groups=[], tiles=[])
+
+    pinned_groups = pinned_groups or {}
 
     # Partition by category with balanced sqrt(count) weighting so huge $65T Indexes
     # do not crush Stocks, Cryptos, or Bonds when multiple categories are shown.
@@ -204,13 +207,21 @@ def compute_treemap(
             for g in group_names
         ]
         group_rects = squarify_rects(group_weights, content_cat)
-        show_group_headers = len(group_names) > 1
+        # Header bands are only informative when a category holds several
+        # groups — except when a group is pinned. A pinned sector's header is
+        # the only control that can unpin it, so it must always be drawn.
+        is_pinned = cat in pinned_groups
+        show_group_headers = len(group_names) > 1 or is_pinned
 
         for gname, grect in zip(group_names, group_rects):
             g_items = by_group[gname]
             g_pad = 1.5 if show_group_headers else 0.0
             inner_grp = grect.inset(g_pad, g_pad, g_pad, g_pad)
-            grp_hdr_h = 15.0 if (show_group_headers and inner_grp.h >= 44 and inner_grp.w >= 55) else 0.0
+            # A header needs room for a title and the pin affordance. Narrow
+            # slivers that are still tall enough keep a band so they stay
+            # pinnable; very short boxes drop it.
+            fits = inner_grp.h >= 44 and inner_grp.w >= 30
+            grp_hdr_h = 15.0 if (show_group_headers and fits) else 0.0
             grp_hdr_rect = Rect(inner_grp.x, inner_grp.y, inner_grp.w, grp_hdr_h)
             group_boxes.append(
                 GroupBox(category=cat, title=gname, rect=inner_grp, header_rect=grp_hdr_rect)

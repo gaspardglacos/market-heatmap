@@ -6,12 +6,15 @@ from scanner.models import (
     FilterState,
     SizeMode,
     Timeframe,
+    apply_pins,
     change_to_rgb,
+    color_stops,
     compute_top_movers,
     filter_assets,
     format_market_cap,
     format_pct,
     format_price,
+    toggle_pinned_group,
 )
 
 
@@ -197,6 +200,84 @@ def test_filter_assets_by_category_group_and_query():
         search_query="bitc",
     )
     assert [i.ticker for i in filter_assets(items, state3)] == ["BTCUSD"]
+
+
+def _pin_items():
+    return [
+        make_item("NVDA", "Nvidia", AssetCategory.STOCKS, "Information Technology", "Semis"),
+        make_item("AAPL", "Apple", AssetCategory.STOCKS, "Information Technology", "Hardware"),
+        make_item("JPM", "JPMorgan", AssetCategory.STOCKS, "Financials", "Banks"),
+        make_item("US500", "US Index 500", AssetCategory.INDEXES, "America", ""),
+        make_item("DE40", "Germany 40", AssetCategory.INDEXES, "Europe", ""),
+    ]
+
+
+def test_toggle_pinned_group_pins_and_unpins():
+    state = FilterState()
+    toggle_pinned_group(state, AssetCategory.STOCKS, "Information Technology")
+    assert state.pinned_groups == {AssetCategory.STOCKS: "Information Technology"}
+
+    # Toggling the same group again clears the pin.
+    toggle_pinned_group(state, AssetCategory.STOCKS, "Information Technology")
+    assert state.pinned_groups == {}
+
+
+def test_pinning_one_group_per_category_replaces_the_previous():
+    state = FilterState()
+    toggle_pinned_group(state, AssetCategory.STOCKS, "Information Technology")
+    toggle_pinned_group(state, AssetCategory.STOCKS, "Financials")
+    assert state.pinned_groups == {AssetCategory.STOCKS: "Financials"}
+
+
+def test_pins_are_independent_across_categories():
+    state = FilterState()
+    toggle_pinned_group(state, AssetCategory.STOCKS, "Information Technology")
+    toggle_pinned_group(state, AssetCategory.INDEXES, "Europe")
+    assert state.pinned_groups == {
+        AssetCategory.STOCKS: "Information Technology",
+        AssetCategory.INDEXES: "Europe",
+    }
+
+    items = _pin_items()
+    out = filter_assets(items, state)
+    # Only the pinned group of each pinned class survives; unpinned classes keep all.
+    assert [i.ticker for i in out] == ["NVDA", "AAPL", "DE40"]
+
+
+def test_pin_filters_within_its_category_only():
+    state = FilterState(pinned_groups={AssetCategory.STOCKS: "Information Technology"})
+    out = filter_assets(_pin_items(), state)
+    assert {i.ticker for i in out} == {"NVDA", "AAPL", "US500", "DE40"}
+
+
+def test_pin_overrides_group_exclusion():
+    # A stale MAP FILTER exclusion must not hide the group the user just pinned.
+    state = FilterState(
+        pinned_groups={AssetCategory.STOCKS: "Information Technology"},
+        excluded_groups={"Information Technology"},
+    )
+    out = filter_assets(_pin_items(), state)
+    assert {i.ticker for i in out if i.category is AssetCategory.STOCKS} == {"NVDA", "AAPL"}
+
+
+def test_apply_pins_is_a_noop_without_pins():
+    items = _pin_items()
+    assert apply_pins(items, FilterState()) == items
+
+
+def test_pin_still_respects_category_visibility_and_search():
+    state = FilterState(
+        pinned_groups={AssetCategory.STOCKS: "Information Technology"},
+        enabled_categories={AssetCategory.INDEXES},
+    )
+    # Stocks are disabled, so the pin has nothing to show.
+    assert [i.ticker for i in filter_assets(_pin_items(), state)] == ["US500", "DE40"]
+
+    state2 = FilterState(
+        pinned_groups={AssetCategory.STOCKS: "Information Technology"},
+        search_query="aapl",
+    )
+    assert [i.ticker for i in filter_assets(_pin_items(), state2)] == ["AAPL"]
 
 
 def test_formatting_helpers():
