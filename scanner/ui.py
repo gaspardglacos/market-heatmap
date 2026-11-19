@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 import threading
 import time
 
@@ -52,6 +53,13 @@ from scanner.models import (
     format_market_cap,
     format_pct,
     format_price,
+)
+from scanner.session import (
+    DEFAULT_CLOCK,
+    SessionClock,
+    SessionFreezer,
+    SessionState,
+    session_label,
 )
 from scanner.te_client import TradingEconomicsClient
 from scanner.treemap import Rect, TileBox, TreemapLayout, compute_treemap
@@ -627,6 +635,7 @@ class TreemapCanvas(QWidget):
         self._tile_cache: list[tuple[TileBox, QColor, str, str]] = []
         self._hovered_id: str | None = None
         self._status_overlay: str = "Loading live market data..."
+        self._session_note: str = ""
 
         # Startup loading state: rotating spinner + text until the first snapshot
         self._loading = True
@@ -975,7 +984,15 @@ class TreemapCanvas(QWidget):
             lines.append(f"Market Cap: <b>{format_market_cap(item.market_cap)}</b>")
         if item.dollar_volume:
             lines.append(f"Dollar Vol: <b>{format_market_cap(item.dollar_volume)}</b>")
+        if self._session_note and item.category is AssetCategory.STOCKS:
+            lines.append(
+                f"<span style='color:#f59e0b'>{self._session_note}</span>"
+            )
         return "<br>".join(lines)
+
+    def set_session_note(self, note: str) -> None:
+        """Explain frozen stock values in the tooltip; empty string clears it."""
+        self._session_note = note
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -1277,6 +1294,7 @@ class MainWindow(QMainWindow):
         start_worker: bool = True,
         settings: QSettings | None = None,
         verbose: bool = False,
+        session_clock: SessionClock | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Obscura Market Scanner — Trading Economics")
@@ -1322,6 +1340,8 @@ class MainWindow(QMainWindow):
         self._sidebar_pinned = True
         self._drawer_open = False
         self._drawer_target_open = False
+        self._session_freezer = SessionFreezer(session_clock or DEFAULT_CLOCK)
+        self._session_state: SessionState | None = None
 
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
@@ -1428,6 +1448,23 @@ class MainWindow(QMainWindow):
         self.status_label.setStyleSheet("color: #b7c4d8; font-size: 11px; font-weight: 500;")
         sp_layout.addWidget(self.status_label)
         tb_layout.addWidget(self._status_pill)
+
+        # US equity session state: stocks only, so this reads separately from feed health
+        self._session_pill = QFrame()
+        self._session_pill.setObjectName("statusPill")
+        self._session_pill.setFixedHeight(28)
+        sess_layout = QHBoxLayout(self._session_pill)
+        sess_layout.setContentsMargins(9, 2, 9, 2)
+        sess_layout.setSpacing(6)
+        self._session_dot = QLabel("●")
+        self._session_dot.setStyleSheet("color: #6b7280; font-size: 9px;")
+        sess_layout.addWidget(self._session_dot)
+        self.session_label = QLabel("US —")
+        self.session_label.setStyleSheet(
+            "color: #b7c4d8; font-size: 11px; font-weight: 500;"
+        )
+        sess_layout.addWidget(self.session_label)
+        tb_layout.addWidget(self._session_pill)
 
         self.zoom_btn = QPushButton("1.0x")
         self.zoom_btn.setIcon(_make_svg_icon(SVG_ZOOM_RESET, size=13))
@@ -1760,6 +1797,14 @@ class MainWindow(QMainWindow):
 
         bb_layout.addWidget(QSizeGrip(self))
         outer.addWidget(bottombar)
+
+        # Flip the session badge at the bell even if snapshots stall (e.g. closed
+        # market, quiet feed). 30s is well inside any meaningful boundary.
+        self._session_timer = QTimer(self)
+        self._session_timer.setInterval(30_000)
+        self._session_timer.timeout.connect(self._refresh_session_state)
+        self._session_timer.start()
+        self._refresh_session_state()
 
     def _toggle_sidebar(self, checked: bool) -> None:
         self._set_sidebar_pinned(checked)
@@ -2223,6 +2268,7 @@ class MainWindow(QMainWindow):
         # Merge incoming items for enabled categories so hiding a category temporarily
         # preserves the others cleanly while keeping fresh updates.
         if items:
+            items = self._session_freezer.apply(items, datetime.now(timezone.utc))
             by_cat: dict[AssetCategory, list[AssetItem]] = {}
             for it in items:
                 by_cat.setdefault(it.category, []).append(it)
@@ -2233,8 +2279,35 @@ class MainWindow(QMainWindow):
         self._last_update_str = time.strftime("%H:%M:%S")
         self._status_dot.setStyleSheet("color: #30cc5a; font-size: 9px;")
         self.status_label.setText(f"{status} · {self._last_update_str}")
+        self._refresh_session_state()
         self._rebuild_group_checkboxes()
         self._apply_filters()
+
+    def _refresh_session_state(self) -> None:
+        """Update the US session badge; only repaint on change."""
+        now = datetime.now(timezone.utc)
+        clock = self._session_freezer.clock
+        state = clock.state_at(now)
+        if state is self._session_state:
+            return
+        self._session_state = state
+        dot = {
+            SessionState.OPEN: "#30cc5a",
+            SessionState.PRE: "#f59e0b",
+            SessionState.POST: "#f59e0b",
+            SessionState.CLOSED: "#6b7280",
+        }[state]
+        self._session_dot.setStyleSheet(f"color: {dot}; font-size: 9px;")
+        text = session_label(state, clock, now)
+        self.session_label.setText(text)
+        self._session_pill.setToolTip(
+            f"{state.value} — stocks show the last completed US session while closed. "
+            "Indexes, Cryptos and Bonds are unaffected."
+        )
+        frozen = state is not SessionState.OPEN
+        self.canvas.set_session_note(
+            "Last completed US session — not live" if frozen else ""
+        )
 
     def _on_status(self, status: str) -> None:
         is_warn = any(k in status.lower() for k in ("error", "rate", "cool", "warn"))
@@ -2361,6 +2434,7 @@ def run_app(
     refresh_minutes: float = 45.0,
     recycle_hours: float = 6.0,
     verbose: bool = False,
+    session_clock: SessionClock | None = None,
 ) -> int:
     app = QApplication.instance() or QApplication([])
     win = MainWindow(
@@ -2370,6 +2444,7 @@ def run_app(
         recycle_hours=recycle_hours,
         start_worker=True,
         verbose=verbose,
+        session_clock=session_clock,
     )
     app.aboutToQuit.connect(win.close)
     win.show()

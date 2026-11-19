@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
+from datetime import time
 
+from scanner.session import SessionClock
 from scanner.ui import run_app
 
 
@@ -44,7 +46,31 @@ def main() -> None:
         default="obscura",
         help="Path to obscura executable (default: obscura)",
     )
+    parser.add_argument(
+        "--market-open",
+        default="09:30",
+        help="US regular session open, Eastern time (default: 09:30)",
+    )
+    parser.add_argument(
+        "--market-close",
+        default="16:00",
+        help="US regular session close, Eastern time (default: 16:00)",
+    )
     args = parser.parse_args()
+
+    def _parse_clock(value: str, flag: str) -> time:
+        try:
+            hour, _, minute = value.partition(":")
+            return time(int(hour), int(minute))
+        except (ValueError, TypeError):
+            raise SystemExit(f"{flag} must be HH:MM, got {value!r}") from None
+
+    session_clock = SessionClock(
+        open_time=_parse_clock(args.market_open, "--market-open"),
+        close_time=_parse_clock(args.market_close, "--market-close"),
+    )
+    if session_clock.open_time >= session_clock.close_time:
+        raise SystemExit("--market-open must be earlier than --market-close")
 
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     sys.exit(
@@ -54,6 +80,7 @@ def main() -> None:
             refresh_minutes=args.refresh_minutes,
             recycle_hours=args.recycle_hours,
             verbose=args.verbose,
+            session_clock=session_clock,
         )
     )
 

@@ -1,0 +1,228 @@
+"""Stock market session clock and close-state freezing.
+
+Pure logic: no Qt, no network, no I/O. Everything here is a function of an
+explicit ``datetime``, which keeps it unit-testable without mocking the clock.
+
+Scope: US regular trading hours (NYSE / Nasdaq) applied to the Stocks category
+only. Other asset classes are deliberately unaffected.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
+from enum import Enum
+from zoneinfo import ZoneInfo
+
+from scanner.models import AssetCategory, AssetItem
+
+
+class SessionState(str, Enum):
+    PRE = "Pre-market"
+    OPEN = "Open"
+    POST = "After hours"
+    CLOSED = "Closed"
+
+
+US_EASTERN = ZoneInfo("America/New_York")
+
+# NYSE/Nasdaq full-day closures. Generated from the exchange rules (nth-weekday,
+# Easter offset for Good Friday, and the weekend-observance shift), not guessed.
+# Extend by adding a year; nothing else needs to change.
+MARKET_HOLIDAYS: frozenset[date] = frozenset(
+    {
+        # 2025
+        date(2025, 1, 1),
+        date(2025, 1, 20),
+        date(2025, 2, 17),
+        date(2025, 4, 18),
+        date(2025, 5, 26),
+        date(2025, 6, 19),
+        date(2025, 7, 4),
+        date(2025, 9, 1),
+        date(2025, 11, 27),
+        date(2025, 12, 25),
+        # 2026
+        date(2026, 1, 1),
+        date(2026, 1, 19),
+        date(2026, 2, 16),
+        date(2026, 4, 3),
+        date(2026, 5, 25),
+        date(2026, 6, 19),
+        date(2026, 7, 3),
+        date(2026, 9, 7),
+        date(2026, 11, 26),
+        date(2026, 12, 25),
+        # 2027
+        date(2027, 1, 1),
+        date(2027, 1, 18),
+        date(2027, 2, 15),
+        date(2027, 3, 26),
+        date(2027, 5, 31),
+        date(2027, 6, 18),
+        date(2027, 7, 5),
+        date(2027, 9, 6),
+        date(2027, 11, 25),
+        date(2027, 12, 24),
+        # 2028 — Jan 1 falls on a Saturday, so the exchange closes Fri Dec 31 2027
+        date(2027, 12, 31),
+        date(2028, 1, 17),
+        date(2028, 2, 21),
+        date(2028, 4, 14),
+        date(2028, 5, 29),
+        date(2028, 6, 19),
+        date(2028, 7, 4),
+        date(2028, 9, 4),
+        date(2028, 11, 23),
+        date(2028, 12, 25),
+    }
+)
+
+
+@dataclass(frozen=True)
+class SessionClock:
+    """Regular US equity trading hours, in Eastern local time."""
+
+    open_time: time = time(9, 30)
+    close_time: time = time(16, 0)
+
+    def _local(self, moment: datetime) -> datetime:
+        if moment.tzinfo is None:
+            # Naive input is interpreted as Eastern wall-clock time, not UTC.
+            return moment.replace(tzinfo=US_EASTERN)
+        return moment.astimezone(US_EASTERN)
+
+    def is_trading_day(self, day: date) -> bool:
+        return day.weekday() < 5 and day not in MARKET_HOLIDAYS
+
+    def state_at(self, moment: datetime) -> SessionState:
+        local = self._local(moment)
+        if not self.is_trading_day(local.date()):
+            return SessionState.CLOSED
+        clock = local.time()
+        if clock < self.open_time:
+            return SessionState.PRE
+        if clock >= self.close_time:
+            return SessionState.POST
+        return SessionState.OPEN
+
+    def is_open(self, moment: datetime) -> bool:
+        return self.state_at(moment) is SessionState.OPEN
+
+    def last_close_at(self, moment: datetime) -> datetime:
+        """Most recent regular-session close at or before ``moment``.
+
+        Walks back over weekends and holidays, so a Sunday resolves to the
+        preceding Friday and a holiday Monday resolves to its Friday.
+        """
+        local = self._local(moment)
+        day = local.date()
+        if self.is_trading_day(day):
+            today_close = datetime.combine(day, self.close_time, tzinfo=US_EASTERN)
+            if local >= today_close:
+                return today_close
+        # Step back one day at a time to the previous trading day's close.
+        candidate = day - timedelta(days=1)
+        while not self.is_trading_day(candidate):
+            candidate -= timedelta(days=1)
+        return datetime.combine(candidate, self.close_time, tzinfo=US_EASTERN)
+
+    def next_open_at(self, moment: datetime) -> datetime:
+        """Next regular-session open after ``moment``."""
+        local = self._local(moment)
+        day = local.date()
+        if self.is_trading_day(day):
+            today_open = datetime.combine(day, self.open_time, tzinfo=US_EASTERN)
+            if local < today_open:
+                return today_open
+        candidate = day + timedelta(days=1)
+        while not self.is_trading_day(candidate):
+            candidate += timedelta(days=1)
+        return datetime.combine(candidate, self.open_time, tzinfo=US_EASTERN)
+
+
+DEFAULT_CLOCK = SessionClock()
+
+
+def session_label(state: SessionState, clock: SessionClock, moment: datetime) -> str:
+    """Short human label for the status bar / tooltip."""
+    if state is SessionState.OPEN:
+        return "US open"
+    if state is SessionState.PRE:
+        return "US pre-market"
+    if state is SessionState.POST:
+        return "US after hours"
+    local = clock._local(moment)
+    last_close = clock.last_close_at(moment)
+    if not clock.is_trading_day(local.date()):
+        return f"US closed · last close {last_close:%a %d %b}"
+    return f"US closed · last close {last_close:%d %b}"
+
+
+@dataclass(frozen=True)
+class FrozenQuote:
+    """A stock's last observed price/pct while the market was open."""
+
+    price: float | None
+    change: float | None
+    pct_1d: float | None
+    captured_at: datetime
+
+
+class SessionFreezer:
+    """Remembers stock quotes captured during regular hours.
+
+    While the session is open every stock's live values are stored, so once the
+    bell rings the app keeps showing the completed session's figure instead of
+    whatever TE drifts to overnight. State lives in memory only.
+    """
+
+    def __init__(self, clock: SessionClock = DEFAULT_CLOCK) -> None:
+        self.clock = clock
+        self._frozen: dict[str, FrozenQuote] = {}
+
+    def _freeze(self, items: list[AssetItem], moment: datetime) -> None:
+        stamp = self.clock._local(moment)
+        for item in items:
+            if item.category is not AssetCategory.STOCKS:
+                continue
+            if item.price is None and item.pct_1d is None:
+                continue
+            self._frozen[item.id] = FrozenQuote(
+                price=item.price,
+                change=item.change,
+                pct_1d=item.pct_1d,
+                captured_at=stamp,
+            )
+
+    def apply(self, items: list[AssetItem], moment: datetime) -> list[AssetItem]:
+        """Freeze while open, then serve frozen values while closed."""
+        if self.clock.is_open(moment):
+            self._freeze(items, moment)
+            return items
+
+        out: list[AssetItem] = []
+        for item in items:
+            if item.category is not AssetCategory.STOCKS:
+                out.append(item)
+                continue
+            frozen = self._frozen.get(item.id)
+            if frozen is None:
+                # Never observed during this session; report what TE has.
+                out.append(item)
+                continue
+            out.append(
+                replace(
+                    item,
+                    price=frozen.price if frozen.price is not None else item.price,
+                    change=frozen.change if frozen.change is not None else item.change,
+                    pct_1d=frozen.pct_1d if frozen.pct_1d is not None else item.pct_1d,
+                )
+            )
+        return out
+
+    def frozen_at(self, item_id: str) -> FrozenQuote | None:
+        return self._frozen.get(item_id)
+
+    def clear(self) -> None:
+        self._frozen.clear()

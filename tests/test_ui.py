@@ -4,12 +4,15 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from datetime import time
+
 import pytest
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from scanner.models import AssetCategory, AssetItem, SizeMode, Timeframe
+from scanner.session import SessionClock, SessionState
 from scanner.ui import MainWindow, _remaining_wait
 
 
@@ -525,3 +528,54 @@ def test_launch_always_selects_all_four_asset_classes(tmp_path):
         assert all(cb.isChecked() for cb in win.category_checks.values())
     finally:
         win.close()
+
+
+def test_session_badge_and_frozen_stock_prices(tmp_path):
+    """Stocks keep showing the last completed session while the US market is shut."""
+    app = _app()
+    closed = SessionClock(open_time=time(0, 0), close_time=time(0, 1))
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path), session_clock=closed)
+    try:
+        assert win._session_state is not SessionState.OPEN
+        assert "US" in win.session_label.text()
+
+        live = [
+            AssetItem("Stocks:AAPL", "AAPL", "Apple", AssetCategory.STOCKS, "Technology", "", 200.0, 2.0, 1.0),
+            AssetItem("Cryptos:BTCUSD", "BTCUSD", "Bitcoin", AssetCategory.CRYPTOS, "Cryptos", "", 100.0, 1.0, 1.0),
+        ]
+        win.load_snapshot_for_test(live, "LIVE")
+        # Nothing was ever captured during regular hours, so values pass through.
+        assert _by_ticker(win, "AAPL").price == 200.0
+
+        # Pretend the session was open, capture, then close again.
+        win._session_freezer.clock = SessionClock(open_time=time(0, 0), close_time=time(23, 59))
+        win._session_state = None
+        win.load_snapshot_for_test(
+            [AssetItem("Stocks:AAPL", "AAPL", "Apple", AssetCategory.STOCKS, "Technology", "", 250.0, 5.0, 2.0)],
+            "LIVE",
+        )
+        win._session_freezer.clock = closed
+        win._session_state = None
+        win.load_snapshot_for_test(
+            [
+                AssetItem("Stocks:AAPL", "AAPL", "Apple", AssetCategory.STOCKS, "Technology", "", 999.0, 9.0, 9.9),
+                AssetItem("Cryptos:BTCUSD", "BTCUSD", "Bitcoin", AssetCategory.CRYPTOS, "Cryptos", "", 777.0, 7.0, 7.0),
+            ],
+            "LIVE",
+        )
+        assert _by_ticker(win, "AAPL").price == 250.0  # frozen
+        assert _by_ticker(win, "AAPL").pct_1d == 2.0
+        assert _by_ticker(win, "BTCUSD").price == 777.0  # untouched
+
+        assert "not live" in win.canvas._session_note
+        assert "not live" in win.canvas._format_tooltip(_by_ticker(win, "AAPL"))
+        assert "not live" not in win.canvas._format_tooltip(_by_ticker(win, "BTCUSD"))
+    finally:
+        win.close()
+
+
+def _by_ticker(win: MainWindow, ticker: str) -> AssetItem:
+    for item in win._all_items:
+        if item.ticker == ticker:
+            return item
+    raise AssertionError(f"{ticker} not in snapshot")
