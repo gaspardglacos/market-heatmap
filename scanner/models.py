@@ -78,6 +78,8 @@ class FilterState:
     # can repeat across asset classes.
     watchlist: set[str] = field(default_factory=set)
     watch_only: bool = False
+    # Absolute percent beyond which a tile is highlighted. None means off.
+    alert_threshold: float | None = None
 
 
 def toggle_pinned_group(

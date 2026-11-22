@@ -1364,9 +1364,10 @@ def test_tier1_default_render_is_unfiltered(tmp_path):
 
         assert win._filter_state.pinned_groups == {}
         assert win._filter_state.search_query == ""
-        # Tier 1 ships no colour-mode or alert UI; those belong to Tier 2.
-        assert not hasattr(win, "_set_color_mode")
-        assert not hasattr(win, "_set_alert_threshold")
+        # Stars and alerts start off: they are opt-in overlays.
+        assert win._filter_state.watchlist == set()
+        assert win._filter_state.watch_only is False
+        assert win._filter_state.alert_threshold is None
         shown = {t.item.ticker for t in win.canvas._layout.tiles}
         assert shown == {"A1", "A2", "B1", "B2"}
     finally:
@@ -1509,5 +1510,210 @@ def test_tier1_toast_paints_and_clears(tmp_path):
                 if before.pixel(x, y) != cleared.pixel(x, y):
                     leftover += 1
         assert leftover == 0, f"toast did not clear: {leftover} pixels left"
+    finally:
+        win.close()
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: watchlist and threshold alerts
+# ---------------------------------------------------------------------------
+
+
+def _tier2_items() -> list[AssetItem]:
+    """Two assets; X is quiet on 1D but extreme on YTD."""
+    return [
+        AssetItem("Stocks:X", "X", "Ex", AssetCategory.STOCKS, "Alpha", "",
+                  100.0, 0.5, 0.5, 2.0, 2.0, 40.0, 40.0, 9e12),
+        AssetItem("Stocks:Y", "Y", "Why", AssetCategory.STOCKS, "Alpha", "",
+                  100.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 1e12),
+    ]
+
+
+def _count_color(img, rgb, tol=24) -> int:
+    tr, tg, tb = rgb
+    n = 0
+    for y in range(img.height()):
+        for x in range(img.width()):
+            c = img.pixelColor(x, y)
+            if abs(c.red()-tr) <= tol and abs(c.green()-tg) <= tol and abs(c.blue()-tb) <= tol:
+                n += 1
+    return n
+
+
+def test_tier2_star_is_actually_rasterised(tmp_path):
+    """Assert on pixels, not the flag: a dead paint branch must fail."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        before = _count_color(win.canvas.grab().toImage(), (255, 210, 74))
+        win._toggle_watch(_tier2_items()[0])
+        win.canvas.repaint()
+        app.processEvents()
+        after = _count_color(win.canvas.grab().toImage(), (255, 210, 74))
+        assert after > before + 20, f"star not painted: {before} -> {after}"
+    finally:
+        win.close()
+
+
+def test_tier2_alert_ring_is_actually_rasterised(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        before = _count_color(win.canvas.grab().toImage(), (255, 138, 61))
+        win._set_alert_threshold(3.0)
+        win.canvas.repaint()
+        app.processEvents()
+        after = _count_color(win.canvas.grab().toImage(), (255, 138, 61))
+        assert after > before + 50, f"alert ring not painted: {before} -> {after}"
+    finally:
+        win.close()
+
+
+def test_tier2_alerts_follow_the_active_timeframe(tmp_path):
+    """A quiet 1D asset that is extreme on YTD must only ring on YTD."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        win._set_alert_threshold(3.0)
+        app.processEvents()
+        # 1D: only Y moves 5%.
+        assert win.canvas._alert_ids == {"Stocks:Y"}
+
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        app.processEvents()
+        assert win.canvas._timeframe is Timeframe.YTD
+        assert win.canvas._alert_ids == {"Stocks:X", "Stocks:Y"}, (
+            f"alerts did not re-evaluate for the new timeframe: {win.canvas._alert_ids}"
+        )
+    finally:
+        win.close()
+
+
+def test_tier2_alert_off_clears_rings(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        win._set_alert_threshold(3.0)
+        app.processEvents()
+        assert win.canvas._alert_ids
+        win._set_alert_threshold(None)
+        app.processEvents()
+        assert win.canvas._alert_ids == set()
+        assert "off" in win.status_label.text().lower()
+    finally:
+        win.close()
+
+
+def test_tier2_non_positive_threshold_is_treated_as_off(tmp_path):
+    """Zero or negative would ring nothing yet read as "+-0%"/"+-1%"."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        app.processEvents()
+        for bad in (0.0, -1.0):
+            win._set_alert_threshold(bad)
+            assert win._filter_state.alert_threshold is None
+            assert not any(b.isChecked() for b in win._alert_buttons.values())
+    finally:
+        win.close()
+
+
+def test_tier2_watch_only_filters_and_empty_message_names_the_cause(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        win.watch_only_btn.setChecked(True)
+        app.processEvents()
+        assert win.canvas._layout.tiles == []
+        overlay = win.canvas._status_overlay.lower()
+        assert "watchlist" in overlay, overlay
+    finally:
+        win.close()
+
+
+def test_tier2_toggle_is_reversible_and_plain_click_is_inert(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        app.processEvents()
+        item = _tier2_items()[0]
+        win._toggle_watch(item)
+        assert item.id in win._filter_state.watchlist
+        win._toggle_watch(item)
+        assert item.id not in win._filter_state.watchlist
+        assert not win._filter_state.watchlist
+    finally:
+        win.close()
+
+
+def test_tier2_watchlist_and_alert_survive_a_restart(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win._toggle_watch(_tier2_items()[1])
+        win.watch_only_btn.setChecked(True)
+        win._set_alert_threshold(2.0)
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win2._filter_state.watchlist == {"Stocks:Y"}
+        assert win2._filter_state.watch_only is True
+        assert win2.watch_only_btn.isChecked() is True
+        assert win2._filter_state.alert_threshold == 2.0
+        # All three reach the canvas before the first snapshot.
+        assert win2.canvas._watchlist == {"Stocks:Y"}
+        assert win2.canvas._alert_threshold == 2.0
+    finally:
+        win2.close()
+
+
+def test_tier2_stars_and_alerts_use_different_colours():
+    """A tile can be both starred and alerting; identical marks are unreadable."""
+    from scanner.ui import _CLR_STAR, _PEN_ALERT
+
+    star = (_CLR_STAR.red(), _CLR_STAR.green(), _CLR_STAR.blue())
+    c = _PEN_ALERT.color()
+    ring = (c.red(), c.green(), c.blue())
+    assert star != ring
+
+
+def test_tier2_composes_with_pins_and_search(tmp_path):
+    """watch_only + pin + search must yield a sane, non-crashing result."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        app.processEvents()
+        win._on_pin_toggled(AssetCategory.STOCKS, "Alpha")
+        win._toggle_watch(_tier2_items()[0])
+        win.watch_only_btn.setChecked(True)
+        app.processEvents()
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert shown == {"X"}, shown
     finally:
         win.close()

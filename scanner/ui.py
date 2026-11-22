@@ -754,6 +754,9 @@ _CLR_SHADOW = QColor(0, 0, 0, 150)
 _PEN_BORDER = QPen(QColor("#080a10"), 1.0)
 _PEN_HOVER = QPen(QColor("#ffffff"), 2.0)
 _CLR_STAR = QColor("#ffd24a")
+# Deliberately a different hue from the star: a tile can be both starred and
+# alerting, and two identical yellow marks would be unreadable.
+_PEN_ALERT = QPen(QColor("#ff8a3d"), 2.0)
 _UI_FONT: str | None = None
 
 
@@ -825,6 +828,9 @@ class TreemapCanvas(QWidget):
         self._pin_button = QRectF()
         self._pinned_groups: dict[AssetCategory, str] = {}
         self._watchlist: set[str] = set()
+        # Absolute percent beyond which a tile is ringed. None means off.
+        self._alert_threshold: float | None = None
+        self._alert_ids: set[str] = set()
         self._status_overlay: str = "Loading live market data..."
         self._session_note: str = ""
         # Transient on-canvas message, for feedback when the status bar is hidden.
@@ -1002,6 +1008,8 @@ class TreemapCanvas(QWidget):
             pinned_groups=self._pinned_groups,
         )
         tf = self._timeframe
+        threshold = self._alert_threshold
+        alert_ids: set[str] = set()
         cache: list[tuple[TileBox, QColor, str, str]] = []
         for tb in self._layout.tiles:
             item = tb.item
@@ -1013,7 +1021,12 @@ class TreemapCanvas(QWidget):
                 price_txt = format_price(item.price) + unit
             else:
                 price_txt = ""
+            # Flags follow the ACTIVE timeframe, so switching 1D -> YTD
+            # re-evaluates them rather than leaving stale rings behind.
+            if threshold is not None and pct is not None and abs(pct) >= threshold:
+                alert_ids.add(item.id)
             cache.append((tb, QColor(cr, cg, cb), pct_txt, price_txt))
+        self._alert_ids = alert_ids
         self._tile_cache = cache
         self._layout_version += 1
         self._settled_pixmap = None
@@ -1167,6 +1180,15 @@ class TreemapCanvas(QWidget):
         self._watchlist = set(ids)
         # Stars are drawn per tile, so the cache has to be rebuilt to refresh
         # them; a plain repaint would keep the stale settled pixmap.
+        if self._items:
+            self._recompute()
+        self.update()
+
+    def set_alert_threshold(self, threshold: float | None) -> None:
+        """Ring tiles whose move for the active timeframe exceeds ``threshold``."""
+        if threshold == self._alert_threshold:
+            return
+        self._alert_threshold = threshold
         if self._items:
             self._recompute()
         self.update()
@@ -1602,6 +1624,21 @@ class TreemapCanvas(QWidget):
                     "\u2605",
                 )
 
+            # Alert ring: an inset outline for moves beyond the threshold.
+            if tb.item.id in self._alert_ids and tw >= 6 and th >= 6:
+                painter.setPen(_PEN_ALERT)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                inset = 1.5
+                painter.drawRect(
+                    QRectF(
+                        tx + inset,
+                        ty + inset,
+                        max(0.0, tw - inset * 2),
+                        max(0.0, th - inset * 2),
+                    )
+                )
+                painter.setBrush(Qt.BrushStyle.SolidPattern)
+
             if tw >= 24 and th >= 14:
                 self._draw_tile_text_fast(
                     painter,
@@ -1944,6 +1981,8 @@ class MainWindow(QMainWindow):
         # very first render already matches the saved view.
         self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
         self.canvas.set_watchlist(self._filter_state.watchlist)
+        if self._filter_state.alert_threshold is not None:
+            self.canvas.set_alert_threshold(self._filter_state.alert_threshold)
 
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
@@ -2316,6 +2355,36 @@ class MainWindow(QMainWindow):
         self.watch_only_btn.setToolTip("Show only starred assets (Ctrl+click a tile to star)")
         self.watch_only_btn.toggled.connect(self._on_watch_only_toggled)
         sb_layout.addWidget(self.watch_only_btn)
+
+        # ALERTS section. Rings tiles whose move exceeds the chosen percent, so
+        # outliers stay findable once the map is dense.
+        alert_hdr_row = QHBoxLayout()
+        alert_hdr = QLabel("ALERTS")
+        alert_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        alert_hdr_row.addWidget(alert_hdr)
+        alert_hdr_row.addStretch(1)
+        self.alert_off_btn = QPushButton("Off")
+        self.alert_off_btn.setObjectName("linkBtn")
+        self.alert_off_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.alert_off_btn.setToolTip("Turn alerts off")
+        self.alert_off_btn.clicked.connect(lambda: self._set_alert_threshold(None))
+        alert_hdr_row.addWidget(self.alert_off_btn)
+        sb_layout.addLayout(alert_hdr_row)
+
+        alert_row = QHBoxLayout()
+        alert_row.setSpacing(6)
+        self._alert_buttons: dict[float, QPushButton] = {}
+        for pct in (1.0, 2.0, 3.0, 5.0):
+            b = QPushButton(f"±{int(pct)}%")
+            b.setObjectName("sizePillBtn")
+            b.setCheckable(True)
+            b.setFixedHeight(28)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(f"Ring tiles moving more than {int(pct)}% at the active timeframe")
+            b.clicked.connect(lambda _=False, p=pct: self._set_alert_threshold(p))
+            alert_row.addWidget(b, 1)
+            self._alert_buttons[pct] = b
+        sb_layout.addLayout(alert_row)
 
         # SECTORS / GROUPS list (Finviz MAP FILTER style)
         grp_hdr_row = QHBoxLayout()
@@ -2853,6 +2922,20 @@ class MainWindow(QMainWindow):
         self._filter_state.watch_only = checked
         self._apply_filters()
 
+    def _set_alert_threshold(self, threshold: float | None) -> None:
+        # A threshold of zero or less would ring nothing, or read back as
+        # "Alerting on moves of ±-1%"; treat it as off.
+        if threshold is not None and threshold <= 0:
+            threshold = None
+        self._filter_state.alert_threshold = threshold
+        for pct, btn in self._alert_buttons.items():
+            btn.setChecked(threshold == pct)
+        self.canvas.set_alert_threshold(threshold)
+        self._report(
+            "Alerts off" if threshold is None
+            else f"Alerting on moves of ±{threshold:g}%"
+        )
+
     def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
         """Re-render the scale strip and its end labels for the active timeframe."""
         scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
@@ -2987,6 +3070,10 @@ class MainWindow(QMainWindow):
             self.watch_only_btn.setChecked(watch_only)
             self.watch_only_btn.blockSignals(False)
 
+        thr = _settings_float(s.value("v1/alert_threshold"))
+        if thr is not None and thr > 0:
+            self._set_alert_threshold(thr)
+
         return restored_categories
 
     def _save_settings(self) -> None:
@@ -3019,6 +3106,7 @@ class MainWindow(QMainWindow):
         s.setValue("v1/search_query", self._filter_state.search_query)
         s.setValue("v1/watchlist", sorted(self._filter_state.watchlist))
         s.setValue("v1/watch_only", bool(self._filter_state.watch_only))
+        s.setValue("v1/alert_threshold", float(self._filter_state.alert_threshold or 0.0))
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
