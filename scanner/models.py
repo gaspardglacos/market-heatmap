@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 
 
 class AssetCategory(str, Enum):
@@ -23,6 +24,20 @@ class SizeMode(str, Enum):
     MARKET_CAP = "Market Cap"
     EQUAL = "Equal"
     DOLLAR_VOLUME = "Dollar Volume"
+
+
+class ColorMode(str, Enum):
+    """What the tile fill encodes.
+
+    PERCENT is the original behaviour: the asset's own move for the timeframe.
+    RELATIVE_SECTOR colours by how far the asset sits from its sector average,
+    so a flat stock in a sinking sector reads green. The number printed on the
+    tile is ALWAYS the asset's real move, whichever mode is active, because
+    showing the relative figure made a +14.82% YTD stock read "0.00%".
+    """
+
+    PERCENT = "Percent"
+    RELATIVE_SECTOR = "Vs Sector"
 
 
 @dataclass(frozen=True)
@@ -80,6 +95,7 @@ class FilterState:
     watch_only: bool = False
     # Absolute percent beyond which a tile is highlighted. None means off.
     alert_threshold: float | None = None
+    color_mode: ColorMode = ColorMode.PERCENT
 
 
 def toggle_pinned_group(
@@ -143,9 +159,21 @@ def change_to_rgb(
     pct: float | None,
     category: AssetCategory = AssetCategory.STOCKS,
     timeframe: Timeframe = Timeframe.D1,
+    scale: float | None = None,
 ) -> tuple[int, int, int]:
-    """Map a percentage move onto the Finviz red -> charcoal -> green gradient."""
+    """Map a percentage move onto the Finviz red -> charcoal -> green gradient.
+
+    ``scale`` overrides the timeframe's saturation window, in the same units as
+    ``pct``. Relative-to-sector colouring uses it because those values sit in a
+    much narrower band than a raw price move and would otherwise render almost
+    uniformly flat.
+    """
     if pct is None:
+        return (50, 54, 66)
+    # inf/nan reach here from bad feed values ("Infinity", or a near-zero
+    # prev-close division). Treat them as unknown rather than letting nan
+    # propagate into the colour ramp.
+    if not math.isfinite(pct):
         return (50, 54, 66)
 
     # Bonds move in tighter bands on 1D; scale up so yield shifts remain visually legible
@@ -155,9 +183,13 @@ def change_to_rgb(
     elif category == AssetCategory.BONDS:
         scaled = pct * 1.5
 
-    # Normalize the timeframe's full saturation window onto the ±3 stop range
-    # (identity for 1D, so 1D rendering is unchanged).
-    scaled *= 3.0 / TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
+    if scale is not None and scale > 0:
+        # Fill the +-3 stop range with the supplied window.
+        scaled *= 3.0 / scale
+    else:
+        # Normalize the timeframe's full saturation window onto the ±3 stop
+        # range (identity for 1D, so 1D rendering is unchanged).
+        scaled *= 3.0 / TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
 
     clamped = max(-3.0, min(3.0, scaled))
     for i in range(len(_COLOR_STOPS) - 1):

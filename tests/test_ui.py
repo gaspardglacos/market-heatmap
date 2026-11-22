@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 from scanner.models import (
     AssetCategory,
     AssetItem,
+    ColorMode,
     SizeMode,
     Timeframe,
     change_to_rgb,
@@ -1715,5 +1716,196 @@ def test_tier2_composes_with_pins_and_search(tmp_path):
         app.processEvents()
         shown = {t.item.ticker for t in win.canvas._layout.tiles}
         assert shown == {"X"}, shown
+    finally:
+        win.close()
+
+
+def _tier2_sector_items() -> list[AssetItem]:
+    """A sector clustered near 20 with a 6pp laggard, so relative mode shows."""
+    def mk(t, ytd, cap):
+        return AssetItem(
+            f"Stocks:{t}", t, t, AssetCategory.STOCKS, "Tech", "",
+            100.0, ytd, ytd, ytd, ytd, ytd, ytd, cap,
+        )
+
+    return [mk("A", 19.0, 9e12), mk("B", 20.0, 5e12),
+            mk("C", 21.0, 4e12), mk("LAG", 12.0, 1e12)]
+
+
+def test_tier2_color_mode_changes_fill_but_not_the_printed_number(tmp_path):
+    """Regression: showing the RELATIVE figure made a +14.82% YTD stock read
+    0.00%. The label must always be the asset's real move."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.show()
+        app.processEvents()
+
+        percent = {tb.item.ticker: (c.red(), c.green(), c.blue())
+                   for tb, c, _, _ in win.canvas._tile_cache}
+        labels_before = {tb.item.ticker: t for tb, _, t, _ in win.canvas._tile_cache}
+
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+        relative = {tb.item.ticker: (c.red(), c.green(), c.blue())
+                    for tb, c, _, _ in win.canvas._tile_cache}
+        labels_after = {tb.item.ticker: t for tb, _, t, _ in win.canvas._tile_cache}
+
+        # The numbers are identical in both modes.
+        assert labels_before == labels_after
+        assert labels_after["LAG"] == "+12.00%"
+        # But the fills differ.
+        assert percent != relative
+    finally:
+        win.close()
+
+
+def test_tier2_relative_mode_saturates_a_real_laggard(tmp_path):
+    """A 6pp laggard must read strongly, not nearly neutral."""
+    from scanner.ui import RELATIVE_COLOR_FLOOR
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.show()
+        app.processEvents()
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+
+        cols = {tb.item.ticker: (c.red(), c.green(), c.blue())
+                for tb, c, _, _ in win.canvas._tile_cache}
+        assert cols["LAG"][0] >= 200, f"laggard not saturated: {cols['LAG']}"
+        # In-sector spread must still be distinguishable.
+        assert cols["C"][1] > cols["A"][1], f"{cols['A']} vs {cols['C']}"
+        assert RELATIVE_COLOR_FLOOR > 0
+    finally:
+        win.close()
+
+
+def test_tier2_sector_baseline_ignores_the_filter(tmp_path):
+    """Vs Sector compares against the sector, not the filtered slice."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.show()
+        app.processEvents()
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+
+        unfiltered = {tb.item.ticker: (c.red(), c.green(), c.blue())
+                      for tb, c, _, _ in win.canvas._tile_cache}
+        # Show only the laggard. A filtered baseline would make it exactly
+        # neutral and hide the very signal the mode exists to show.
+        win.search_input.setText("LAG")
+        app.processEvents()
+        filtered = {tb.item.ticker: (c.red(), c.green(), c.blue())
+                    for tb, c, _, _ in win.canvas._tile_cache}
+        assert filtered["LAG"] == unfiltered["LAG"], (
+            f"baseline followed the filter: {unfiltered['LAG']} -> {filtered['LAG']}"
+        )
+    finally:
+        win.close()
+
+
+def test_tier2_relative_mode_is_neutral_when_no_data_exists(tmp_path):
+    """No percentages must read as unknown, not as a fabricated move."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        items = [
+            AssetItem(f"Stocks:{t}", t, t, AssetCategory.STOCKS, "Tech", "",
+                      100.0, None, None, None, None, None, None, 1e12)
+            for t in ("X", "Y")
+        ]
+        win.load_snapshot_for_test(items, "LIVE")
+        win.show()
+        app.processEvents()
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+        assert win.canvas._sector_averages() == {}
+        for tb, c, _, _ in win.canvas._tile_cache:
+            assert (c.red(), c.green(), c.blue()) == (50, 54, 66)
+    finally:
+        win.close()
+
+
+def test_tier2_legend_describes_the_active_scale(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.show()
+        app.processEvents()
+
+        win._set_alert_threshold(None)
+        win._set_color_mode(ColorMode.PERCENT)
+        app.processEvents()
+        assert win._legend_hi.text() == "+25%"  # YTD window
+
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+        assert win._legend_hi.text().endswith("pp")
+        assert "sector" in win._legend.toolTip().lower()
+    finally:
+        win.close()
+
+
+def test_tier2_color_mode_survives_a_restart(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win2._filter_state.color_mode is ColorMode.RELATIVE_SECTOR
+        assert win2.canvas.color_mode is ColorMode.RELATIVE_SECTOR
+        assert win2.color_sector_btn.isChecked()
+    finally:
+        win2.close()
+
+
+def test_tier2_bogus_stored_color_mode_falls_back(tmp_path):
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/color_mode", "NONSENSE")
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win._filter_state.color_mode is ColorMode.PERCENT
+        assert win.color_pct_btn.isChecked()
+    finally:
+        win.close()
+
+
+def test_tier2_percent_mode_is_unchanged_by_the_new_option(tmp_path):
+    """The default colouring must be bit-for-bit the pre-Tier-2 behaviour."""
+    from scanner.models import change_to_rgb
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        assert win.canvas.color_mode is ColorMode.PERCENT
+        for tb, c, _, _ in win.canvas._tile_cache:
+            expected = change_to_rgb(
+                tb.item.pct_for(win.canvas._timeframe), tb.item.category,
+                win.canvas._timeframe,
+            )
+            assert (c.red(), c.green(), c.blue()) == expected
     finally:
         win.close()

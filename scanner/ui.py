@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
 from scanner.models import (
     AssetCategory,
     AssetItem,
+    ColorMode,
     FilterState,
     SizeMode,
     Timeframe,
@@ -757,6 +758,10 @@ _CLR_STAR = QColor("#ffd24a")
 # Deliberately a different hue from the star: a tile can be both starred and
 # alerting, and two identical yellow marks would be unreadable.
 _PEN_ALERT = QPen(QColor("#ff8a3d"), 2.0)
+# Smallest colour window used in relative-to-sector mode, in percentage points.
+# Without a floor, a tightly clustered sector would map a 0.05pp difference onto
+# full saturation and the map would look like noise.
+RELATIVE_COLOR_FLOOR = 1.0
 _UI_FONT: str | None = None
 
 
@@ -831,6 +836,12 @@ class TreemapCanvas(QWidget):
         # Absolute percent beyond which a tile is ringed. None means off.
         self._alert_threshold: float | None = None
         self._alert_ids: set[str] = set()
+        self._color_mode: ColorMode = ColorMode.PERCENT
+        # Last derived colour window, exposed so the legend can label it.
+        self._last_relative_scale: float | None = None
+        # Unfiltered list used for relative-mode sector baselines. None means
+        # fall back to whatever is currently visible.
+        self._universe: list[AssetItem] | None = None
         self._status_overlay: str = "Loading live market data..."
         self._session_note: str = ""
         # Transient on-canvas message, for feedback when the status bar is hidden.
@@ -1009,12 +1020,41 @@ class TreemapCanvas(QWidget):
         )
         tf = self._timeframe
         threshold = self._alert_threshold
+        color_mode = self._color_mode
+        averages = (
+            self._sector_averages()
+            if color_mode is ColorMode.RELATIVE_SECTOR
+            else {}
+        )
+        # Relative values are percentage POINTS against a sector average, a far
+        # narrower band than a raw price move. Using the timeframe window (up to
+        # +-35%) left a 6pp laggard barely red and the rest of the sector
+        # visually identical, so the window is derived from the spread actually
+        # present, with a floor so a quiet market cannot amplify noise.
+        scale: float | None = None
+        if color_mode is ColorMode.RELATIVE_SECTOR:
+            spread = 0.0
+            for tb in self._layout.tiles:
+                rel = self._relative_pct(
+                    tb.item, tb.item.pct_for(tf), averages
+                )
+                if rel is not None:
+                    spread = max(spread, abs(rel))
+            scale = max(RELATIVE_COLOR_FLOOR, spread)
+        self._last_relative_scale = scale if color_mode is ColorMode.RELATIVE_SECTOR else None
+
         alert_ids: set[str] = set()
         cache: list[tuple[TileBox, QColor, str, str]] = []
         for tb in self._layout.tiles:
             item = tb.item
             pct = item.pct_for(tf)
-            cr, cg, cb = change_to_rgb(pct, item.category, tf)
+            fill_pct = pct
+            if color_mode is ColorMode.RELATIVE_SECTOR:
+                fill_pct = self._relative_pct(item, pct, averages)
+            cr, cg, cb = change_to_rgb(
+                fill_pct, item.category, tf, scale=scale
+            )
+            # ALWAYS the real move, whatever the colour encodes.
             pct_txt = format_pct(pct)
             if item.price is not None:
                 unit = "%" if item.category == AssetCategory.BONDS else ""
@@ -1192,6 +1232,61 @@ class TreemapCanvas(QWidget):
         if self._items:
             self._recompute()
         self.update()
+
+    @property
+    def color_mode(self) -> ColorMode:
+        return self._color_mode
+
+    def set_color_mode(self, mode: ColorMode) -> None:
+        if mode is self._color_mode:
+            return
+        self._color_mode = mode
+        if self._items:
+            self._recompute()
+        self.update()
+
+    def set_universe(self, items: list[AssetItem]) -> None:
+        """Full unfiltered list, used as the sector baseline in relative mode."""
+        self._universe = items
+        if self._color_mode is ColorMode.RELATIVE_SECTOR and self._items:
+            self._recompute()
+            self.update()
+
+    def _sector_averages(self) -> dict[tuple[AssetCategory, str], float]:
+        """Mean move per (category, group) for the active timeframe.
+
+        Computed from the UNFILTERED universe. Using the visible subset made
+        the baseline collapse under filters: with "watchlist only" every starred
+        asset became its own one-asset sector, so every tile rendered neutral
+        and the mode conveyed nothing. A sector average means "this sector",
+        not "the part of it you can currently see".
+        """
+        tf = self._timeframe
+        source = self._universe if self._universe is not None else self._items
+        totals: dict[tuple[AssetCategory, str], float] = {}
+        counts: dict[tuple[AssetCategory, str], int] = {}
+        for item in source:
+            pct = item.pct_for(tf)
+            if pct is None:
+                continue
+            key = (item.category, item.group)
+            totals[key] = totals.get(key, 0.0) + pct
+            counts[key] = counts.get(key, 0) + 1
+        return {k: totals[k] / counts[k] for k in totals if counts.get(k)}
+
+    @staticmethod
+    def _relative_pct(
+        item: AssetItem,
+        pct: float | None,
+        averages: dict[tuple[AssetCategory, str], float],
+    ) -> float | None:
+        """Percentage POINTS away from the sector average, or None if unknown."""
+        if pct is None:
+            return None
+        avg = averages.get((item.category, item.group))
+        if avg is None:
+            return None
+        return pct - avg
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_active and self._drag_last_pos is not None and self._zoom > 1.0:
@@ -1983,6 +2078,7 @@ class MainWindow(QMainWindow):
         self.canvas.set_watchlist(self._filter_state.watchlist)
         if self._filter_state.alert_threshold is not None:
             self.canvas.set_alert_threshold(self._filter_state.alert_threshold)
+        self.canvas.set_color_mode(self._filter_state.color_mode)
 
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
@@ -2339,6 +2435,37 @@ class MainWindow(QMainWindow):
         self.size_dv_btn.setToolTip("Size boxes by daily Dollar Volume (Price × Shares Traded)")
         self.size_dv_btn.clicked.connect(lambda: self._set_size_mode(SizeMode.DOLLAR_VOLUME))
         sb_layout.addWidget(self.size_dv_btn)
+
+        # COLOR BY section. Independent of SIZE BY: size asks "how big", this
+        # asks "what does the colour mean".
+        color_hdr = QLabel("COLOR BY")
+        color_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        sb_layout.addWidget(color_hdr)
+
+        color_row = QHBoxLayout()
+        color_row.setSpacing(8)
+        self.color_pct_btn = QPushButton(" Percent")
+        self.color_pct_btn.setObjectName("sizePillBtn")
+        self.color_pct_btn.setCheckable(True)
+        self.color_pct_btn.setChecked(True)
+        self.color_pct_btn.setFixedHeight(32)
+        self.color_pct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.color_pct_btn.setToolTip("Colour by the asset's own move")
+        self.color_sector_btn = QPushButton(" Vs Sector")
+        self.color_sector_btn.setObjectName("sizePillBtn")
+        self.color_sector_btn.setCheckable(True)
+        self.color_sector_btn.setFixedHeight(32)
+        self.color_sector_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.color_sector_btn.setToolTip(
+            "Colour by move versus the sector average (tiles still show the real move)"
+        )
+        self.color_pct_btn.clicked.connect(lambda: self._set_color_mode(ColorMode.PERCENT))
+        self.color_sector_btn.clicked.connect(
+            lambda: self._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        )
+        color_row.addWidget(self.color_pct_btn, 1)
+        color_row.addWidget(self.color_sector_btn, 1)
+        sb_layout.addLayout(color_row)
 
         # WATCHLIST section. Ctrl+click a tile to star it; starring alone never
         # changes the map, so the feature is invisible until this is enabled.
@@ -2922,8 +3049,17 @@ class MainWindow(QMainWindow):
         self._filter_state.watch_only = checked
         self._apply_filters()
 
+    def _set_color_mode(self, mode: ColorMode) -> None:
+        self._filter_state.color_mode = mode
+        self.color_pct_btn.setChecked(mode is ColorMode.PERCENT)
+        self.color_sector_btn.setChecked(mode is ColorMode.RELATIVE_SECTOR)
+        self.canvas.set_color_mode(mode)
+        # The legend describes the scale, which differs between modes.
+        self._refresh_legend_labels(self._filter_state.timeframe)
+        self._apply_filters()
+
     def _set_alert_threshold(self, threshold: float | None) -> None:
-        # A threshold of zero or less would ring nothing, or read back as
+        # A threshold of zero or less would ring nothing while reporting
         # "Alerting on moves of ±-1%"; treat it as off.
         if threshold is not None and threshold <= 0:
             threshold = None
@@ -2937,11 +3073,29 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
-        """Re-render the scale strip and its end labels for the active timeframe."""
-        scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
-        self._legend_lo.setText(f"{-int(scale)}%")
-        self._legend_mid.setText("0")
-        self._legend_hi.setText(f"+{int(scale)}%")
+        """Re-render the scale strip and its end labels for the active timeframe.
+
+        In relative mode the scale measures percentage POINTS against a sector
+        average, not raw percent, so the labels have to say so — otherwise the
+        legend advertises a ±3% window while tiles are coloured on a
+        sector-relative one.
+        """
+        if self.canvas.color_mode is ColorMode.RELATIVE_SECTOR:
+            window = self.canvas._last_relative_scale or RELATIVE_COLOR_FLOOR
+            self._legend_lo.setText(f"{-window:.1f}pp")
+            self._legend_mid.setText("avg")
+            self._legend_hi.setText(f"+{window:.1f}pp")
+            self._legend.setToolTip(
+                "Colour scale — percentage points vs sector average"
+            )
+        else:
+            scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
+            self._legend_lo.setText(f"{-int(scale)}%")
+            self._legend_mid.setText("0")
+            self._legend_hi.setText(f"+{int(scale)}%")
+            self._legend.setToolTip(
+                "Color scale — move percent at the active timeframe"
+            )
 
         stops = color_stops()
         span = stops[-1][0] - stops[0][0]
@@ -3070,6 +3224,13 @@ class MainWindow(QMainWindow):
             self.watch_only_btn.setChecked(watch_only)
             self.watch_only_btn.blockSignals(False)
 
+        cm_raw = s.value("v1/color_mode")
+        if isinstance(cm_raw, str):
+            try:
+                self._set_color_mode(ColorMode(cm_raw))
+            except ValueError:
+                pass
+
         thr = _settings_float(s.value("v1/alert_threshold"))
         if thr is not None and thr > 0:
             self._set_alert_threshold(thr)
@@ -3107,6 +3268,7 @@ class MainWindow(QMainWindow):
         s.setValue("v1/watchlist", sorted(self._filter_state.watchlist))
         s.setValue("v1/watch_only", bool(self._filter_state.watch_only))
         s.setValue("v1/alert_threshold", float(self._filter_state.alert_threshold or 0.0))
+        s.setValue("v1/color_mode", self._filter_state.color_mode.value)
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
@@ -3459,6 +3621,9 @@ class MainWindow(QMainWindow):
             empty_msg = "No matching assets for the current filter."
 
         self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
+        # Relative colouring needs the whole market for its sector baselines,
+        # not just the visible subset.
+        self.canvas.set_universe(self._all_items)
         self.canvas.set_data(
             visible,
             self._filter_state.size_mode,
