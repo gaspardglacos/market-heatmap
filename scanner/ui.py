@@ -140,6 +140,7 @@ SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4
 SVG_CAT_CRYPTOS = '<polygon points="12 2 20 7 20 17 12 22 4 17 4 7"/><polyline points="12 22 12 12 20 7"/><line x1="12" y1="12" x2="4" y2="7"/>'
 SVG_CAT_BONDS = '<path d="M12 3l8 4.5v5c0 4.8-3.4 8-8 9.5-4.6-1.5-8-4.7-8-9.5v-5z"/><line x1="9" y1="14" x2="15" y2="8"/>'
 SVG_CAT_CURRENCIES = '<path d="M17 3l4 4-4 4"/><path d="M3 11V9a2 2 0 0 1 2-2h16"/><path d="M7 21l-4-4 4-4"/><path d="M21 13v2a2 2 0 0 1-2 2H3"/>'
+SVG_CAT_COMMODITIES = '<path d="M12 3c2.5 3 6 5.5 6 10a6 6 0 0 1-12 0c0-2.2 1-4.1 2.4-5.6.2 1.6 1 2.5 2 3-.6-2.5-.1-5.1 1.6-7.4z"/>'
 
 CATEGORY_SVGS: dict[AssetCategory, str] = {
     AssetCategory.STOCKS: SVG_CAT_STOCKS,
@@ -147,6 +148,7 @@ CATEGORY_SVGS: dict[AssetCategory, str] = {
     AssetCategory.CRYPTOS: SVG_CAT_CRYPTOS,
     AssetCategory.BONDS: SVG_CAT_BONDS,
     AssetCategory.CURRENCIES: SVG_CAT_CURRENCIES,
+    AssetCategory.COMMODITIES: SVG_CAT_COMMODITIES,
 }
 
 
@@ -1602,14 +1604,19 @@ class TreemapCanvas(QWidget):
         event.accept()
 
     def _format_tooltip(self, item: AssetItem) -> str:
-        unit = "%" if item.category == AssetCategory.BONDS else ""
-        price_str = format_price(item.price, item.category, item.ticker) + unit
         if item.category == AssetCategory.BONDS:
+            unit = "%" if item.price is not None else ""
             price_lbl = "Yield"
         elif item.category == AssetCategory.CURRENCIES:
+            unit = ""
             price_lbl = "Rate"
-        else:
+        elif item.unit and item.price is not None:
+            unit = f" {item.unit}"
             price_lbl = "Price"
+        else:
+            unit = ""
+            price_lbl = "Price"
+        price_str = format_price(item.price, item.category, item.ticker) + unit
         lines = [
             f"<b>{item.ticker}</b> — {item.name}",
             f"<span style='color:#9aa6bd'>{item.category.value} · {item.group}"
@@ -3482,8 +3489,8 @@ class MainWindow(QMainWindow):
         """Apply persisted window/UI state; corrupt values fall back to defaults.
 
         Category visibility is deliberately NOT restored: every launch starts
-        with all asset classes selected so Stocks, Indexes, Cryptos, Bonds and
-        Currencies all load together on the first poll. A stale saved subset
+        with all asset classes selected so Stocks, Indexes, Cryptos, Bonds,
+        Currencies and Commodities all load together on the first poll. A stale saved subset
         would silently keep the worker from ever opening the other tabs.
 
         Returns the enabled-category set to hand to the worker."""
@@ -3809,10 +3816,18 @@ class MainWindow(QMainWindow):
             self._groups_layout.insertWidget(self._groups_layout.count() - 1, btn)
 
     def _pin_group_for(self, group: str) -> AssetCategory | None:
-        """Which asset class a group belongs to (first match in enabled order)."""
-        for item in self._all_items:
-            if item.group == group:
-                return item.category
+        """Which asset class a group belongs to (deterministic canonical order)."""
+        enabled = self._filter_state.enabled_categories
+        for cat in AssetCategory:
+            if cat in enabled and self._filter_state.pinned_groups.get(cat) == group:
+                return cat
+        present = {item.category for item in self._all_items if item.group == group}
+        for cat in AssetCategory:
+            if cat in enabled and cat in present:
+                return cat
+        for cat in AssetCategory:
+            if cat in present:
+                return cat
         return None
 
     def _on_sidebar_pin_clicked(self, group: str) -> None:
@@ -3876,7 +3891,7 @@ class MainWindow(QMainWindow):
         self.session_label.setText(text)
         self.session_label.setToolTip(
             f"{state.value} — stocks show the last completed US session while closed. "
-            "Indexes, Cryptos, Bonds and Currencies are unaffected."
+            "Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
         )
         frozen = state is not SessionState.OPEN
         self.canvas.set_session_note(
@@ -4009,7 +4024,7 @@ class MainWindow(QMainWindow):
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
         if not self._filter_state.enabled_categories:
-            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, Bonds, or Currencies in the sidebar."
+            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, Bonds, Currencies, or Commodities in the sidebar."
         elif not visible and self._filter_state.watch_only:
             empty_msg = (
                 "Watchlist is empty — Ctrl+click a tile to star it, "

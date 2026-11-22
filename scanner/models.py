@@ -11,6 +11,7 @@ class AssetCategory(str, Enum):
     CRYPTOS = "Cryptos"
     BONDS = "Bonds"
     CURRENCIES = "Currencies"
+    COMMODITIES = "Commodities"
 
 
 class Timeframe(str, Enum):
@@ -62,6 +63,10 @@ class AssetItem:
     # "/united-states/government-bond-yield". Empty when the source page
     # exposed no link, in which case no page can be opened for it.
     url: str = ""
+    # Display quote unit (e.g. "USD/t.oz", "USD/Bbl" for commodities). Stored
+    # separately from subgroup so searching "USD" or "EUR" does not pollute
+    # currency filters with dollar-denominated commodities.
+    unit: str = ""
 
     def pct_for(self, timeframe: Timeframe) -> float | None:
         if timeframe == Timeframe.D1:

@@ -65,7 +65,7 @@ def test_poll_result_extracts_all_tabs_concurrently():
     assert len(result.items) == expected_total
     assert result.status.startswith(f"LIVE · {expected_total} assets")
     assert all(h.ok and h.item_count == 3 for h in result.health.values())
-    # Sequential 5 x 0.08s would be >= 0.40s; gathered must land far below
+    # Sequential N x 0.08s would be >= 0.48s; gathered must land far below
     assert elapsed < 0.25
 
 
@@ -150,9 +150,9 @@ def test_missing_tabs_open_concurrently_instead_of_serially():
     n_cats = len(AssetCategory)
     assert len(result.items) == n_cats
     assert all(h.ok for h in result.health.values())
-    # Overlapping waits: ~0.5*(n-1) stagger + 0.6s wait ≈ 2.6s for 5 tabs.
-    # Sequential opens (stagger + full wait per tab) would take >= 5.0s.
-    assert elapsed < 3.6
+    # Overlapping waits: ~0.5*(n-1) stagger + 0.6s wait ≈ 3.1s for 6 tabs.
+    # Sequential opens (stagger + full wait per tab) would take >= 6.0s.
+    assert elapsed < 4.2
 
 
 def test_rate_limit_during_open_triggers_backoff():

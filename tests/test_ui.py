@@ -2411,6 +2411,108 @@ def test_currencies_category_renders_all_28_pairs_with_fx_formatting_and_pinning
         win.close()
 
 
+def test_commodities_category_renders_units_pinning_and_energy_disambiguation(tmp_path):
+    from scanner.te_client import parse_commodities_records
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert AssetCategory.COMMODITIES in win.category_checks
+        assert AssetCategory.COMMODITIES in win._category_dots
+        assert win.category_checks[AssetCategory.COMMODITIES].isChecked()
+        assert "Commodities" in win.session_label.toolTip()
+
+        raw_tables = [
+            {
+                "group": "Energy",
+                "rows": [
+                    {"symbol": "CL1:COM", "name": "Crude Oil", "unit": "USD/Bbl", "price": "83.41", "chg": "0.97", "pct": "1.18%", "weekly": "-5.82%", "monthly": "-14.14%", "ytd": "45.26%", "yoy": "43.66%", "url": "/commodity/crude-oil"},
+                    {"symbol": "NG1:COM", "name": "Natural gas", "unit": "USD/MMBtu", "price": "3.411", "chg": "0.143", "pct": "4.38%", "weekly": "5.60%", "monthly": "22.26%", "ytd": "-7.46%", "yoy": "-28.08%", "url": "/commodity/natural-gas"},
+                ],
+            },
+            {
+                "group": "Metals",
+                "rows": [
+                    {"symbol": "XAUUSD:CUR", "name": "Gold", "unit": "USD/t.oz", "price": "3535.00", "chg": "91.07", "pct": "-2.51%", "weekly": "-8.93%", "monthly": "-14.64%", "ytd": "-18.17%", "yoy": "-12.97%", "url": "/commodity/gold"},
+                    {"symbol": "XAGUSD:CUR", "name": "Silver", "unit": "USD/t.oz", "price": "41.191", "chg": "1.656", "pct": "-3.86%", "weekly": "-15.45%", "monthly": "-28.93%", "ytd": "-42.20%", "yoy": "-17.63%", "url": "/commodity/silver"},
+                ],
+            },
+        ]
+        comm_items = parse_commodities_records(raw_tables)
+        stock_energy = AssetItem(
+            "Stocks:XOM", "XOM", "Exxon Mobil", AssetCategory.STOCKS, "Energy",
+            "Oil & Gas", 120.0, 1.0, 0.85, 1.0, 2.0, 5.0, 10.0, 5e11, url="/xom:us",
+        )
+
+        win.resize(1400, 860)
+        win.load_snapshot_for_test(_sample_items() + [stock_energy] + comm_items, "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+
+        comm_tiles = {
+            tb.item.ticker: (tb, price_txt)
+            for tb, _, _, price_txt in win.canvas._tile_cache
+            if tb.item.category is AssetCategory.COMMODITIES
+        }
+        assert set(comm_tiles.keys()) == {"WTI", "NATGAS", "GOLD", "SILVER"}
+        assert comm_tiles["GOLD"][1] == "3,535.00"
+        assert comm_tiles["NATGAS"][1] == "3.411"
+
+        # Tooltip shows price with unit inline and avoids duplicating unit in group line
+        tip = win.canvas._format_tooltip(comm_tiles["GOLD"][0].item)
+        assert "Price: <b>3,535.00 USD/t.oz</b>" in tip
+        assert "Commodities · Metals</span>" in tip
+        assert "Double-click to open on Trading Economics" in tip
+
+        # Both Stocks:Energy and Commodities:Energy & Fuels coexist cleanly in
+        # MAP FILTER so each can be pinned/filtered independently while both are enabled.
+        assert "Energy" in win._group_checkboxes
+        assert "Energy & Fuels" in win._group_checkboxes
+
+        win._on_sidebar_pin_clicked("Energy & Fuels")
+        app.processEvents()
+        assert win._filter_state.pinned_groups.get(AssetCategory.COMMODITIES) == "Energy & Fuels"
+        assert AssetCategory.STOCKS not in win._filter_state.pinned_groups
+        pinned_comm = {
+            tb.item.ticker
+            for tb, _, _, _ in win.canvas._tile_cache
+            if tb.item.category is AssetCategory.COMMODITIES
+        }
+        assert pinned_comm == {"WTI", "NATGAS"}
+
+        # Searching "USD" must not pull in USD-priced commodities
+        win.search_input.setText("USD")
+        app.processEvents()
+        assert not any(
+            tb.item.category is AssetCategory.COMMODITIES
+            for tb, _, _, _ in win.canvas._tile_cache
+        )
+        win.search_input.clear()
+
+        # Vs Sector works cleanly alongside Stocks:Energy and Commodities:Energy & Fuels
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+        avgs = win.canvas._sector_averages()
+        assert (AssetCategory.STOCKS, "Energy") in avgs
+        assert (AssetCategory.COMMODITIES, "Energy & Fuels") in avgs
+
+        # QSettings roundtrip preserves Commodities pin alongside Stocks pin
+        win._on_sidebar_pin_clicked("Energy")
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win2._filter_state.pinned_groups == {
+            AssetCategory.STOCKS: "Energy",
+            AssetCategory.COMMODITIES: "Energy & Fuels",
+        }
+    finally:
+        win2.close()
+
+
 def test_audit_regressions_vs_sector_narrow_topbar_and_quiet_restore(tmp_path):
     """Regressions from independent audit:
     1. Vs Sector at narrow widths must not overflow or overlap topbar siblings.

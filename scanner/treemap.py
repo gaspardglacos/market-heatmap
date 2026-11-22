@@ -168,12 +168,58 @@ FX_LIQUIDITY_WEIGHTS: dict[str, float] = {
     "NZDCHF": 0.75,
 }
 
+# Compressed relative market-prominence weights for global commodities so
+# benchmark contracts (Gold, WTI, Brent, Silver, NatGas, Copper, Grains) stand
+# out in Market Cap / Dollar Volume sizing without crushing niche commodities.
+COMMODITY_WEIGHTS: dict[str, float] = {
+    "GOLD": 5.5,
+    "WTI": 5.2,
+    "BRENT": 4.6,
+    "SILVER": 4.0,
+    "NATGAS": 3.8,
+    "COPPER": 3.8,
+    "CORN": 3.2,
+    "WHEAT": 3.2,
+    "SOY": 3.2,
+    "GASOLINE": 2.8,
+    "HEATOIL": 2.6,
+    "EU GAS": 2.6,
+    "PLAT": 2.6,
+    "ALUM": 2.6,
+    "COFFEE": 2.6,
+    "SUGAR": 2.5,
+    "COCOA": 2.5,
+    "COTTON": 2.4,
+    "COAL": 2.4,
+    "IRON ORE": 2.4,
+    "LITHIUM": 2.4,
+    "NICKEL": 2.3,
+    "ZINC": 2.2,
+    "URANIUM": 2.2,
+    "STEEL": 2.2,
+    "PALLAD": 2.2,
+    "CATTLE": 2.2,
+    "HOGS": 2.0,
+    "UK GAS": 2.0,
+    "LUMBER": 1.8,
+    "FEEDER": 1.8,
+    "PALM OIL": 1.8,
+    "TIN": 1.7,
+    "LEAD": 1.6,
+    "COBALT": 1.6,
+    "OJ": 1.6,
+    "RICE": 1.6,
+    "RUBBER": 1.6,
+}
+
 
 def _item_weight(item: AssetItem, size_mode: SizeMode, fallback_val: float) -> float:
     if size_mode == SizeMode.EQUAL:
         return 1.0
     if item.category == AssetCategory.CURRENCIES:
         return FX_LIQUIDITY_WEIGHTS.get(item.ticker.upper(), 1.0)
+    if item.category == AssetCategory.COMMODITIES:
+        return COMMODITY_WEIGHTS.get(item.ticker.upper(), 1.0)
     if size_mode == SizeMode.DOLLAR_VOLUME:
         if item.dollar_volume is not None and item.dollar_volume > 0:
             return float(item.dollar_volume)

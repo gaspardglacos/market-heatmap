@@ -5,9 +5,11 @@ import asyncio
 from scanner.models import AssetCategory
 from scanner.te_client import (
     CategoryTab,
+    EXCLUDED_COMMODITY_GROUPS,
     MAJOR_FOREX_PAIRS,
     TradingEconomicsClient,
     parse_bonds_records,
+    parse_commodities_records,
     parse_currencies_records,
     parse_number,
     parse_treemap_records,
@@ -157,7 +159,7 @@ def test_close_disabled_tabs_closes_unchecked_categories_immediately():
     asyncio.run(client.close_disabled_tabs({AssetCategory.STOCKS}))
 
     assert list(client.tabs.keys()) == [AssetCategory.STOCKS]
-    assert set(closed) == {"Indexes", "Cryptos", "Bonds", "Currencies"}
+    assert set(closed) == {"Indexes", "Cryptos", "Bonds", "Currencies", "Commodities"}
 
 
 
@@ -276,3 +278,162 @@ def test_parse_currencies_guards_corrupt_pct_and_overflow():
         assert it.price is not None and math.isfinite(it.price)
         if it.change is not None:
             assert math.isfinite(it.change)
+
+
+def test_parse_commodities_parses_physical_groups_signs_chg_and_skips_index_electricity():
+    raw_tables = [
+        {
+            "group": "Energy",
+            "rows": [
+                {
+                    "symbol": "CL1:COM",
+                    "name": "Crude Oil",
+                    "unit": "USD/Bbl",
+                    "price": "83.410",
+                    "chg": "0.970",
+                    "pct": "1.18%",
+                    "weekly": "-5.82%",
+                    "monthly": "-14.14%",
+                    "ytd": "45.26%",
+                    "yoy": "43.66%",
+                    "url": "/commodity/crude-oil",
+                },
+                {
+                    "symbol": "HO1:COM",
+                    "name": "Heating Oil",
+                    "unit": "USD/Gal",
+                    "price": "3.9216",
+                    "chg": "0.0298",
+                    "pct": "-0.75%",
+                    "weekly": "-7.91%",
+                    "monthly": "-17.67%",
+                    "ytd": "84.85%",
+                    "yoy": "59.65%",
+                    "url": "/commodity/heating-oil",
+                },
+                # Duplicate symbol must be ignored
+                {
+                    "symbol": "CL1:COM",
+                    "name": "Crude Oil",
+                    "unit": "USD/Bbl",
+                    "price": "83.410",
+                    "chg": "0.970",
+                    "pct": "1.18%",
+                    "url": "/commodity/crude-oil",
+                },
+            ],
+        },
+        {
+            "group": "Metals",
+            "rows": [
+                {
+                    "symbol": "XAUUSD:CUR",
+                    "name": "Gold",
+                    "unit": "USD/t.oz",
+                    "price": "3535.00",
+                    "chg": "91.07",
+                    "pct": "-2.51%",
+                    "weekly": "-8.93%",
+                    "monthly": "-14.64%",
+                    "ytd": "-18.17%",
+                    "yoy": "-12.97%",
+                    "url": "/commodity/gold",
+                },
+                # Corrupt price / non-finite values guarded cleanly
+                {
+                    "symbol": "BAD:COM",
+                    "name": "Corrupt",
+                    "unit": "USD/T",
+                    "price": "NaN",
+                    "chg": "1.0",
+                    "pct": "1.0%",
+                },
+            ],
+        },
+        {
+            "group": "Index",
+            "rows": [
+                {
+                    "symbol": "CRYTR:IND",
+                    "name": "CRB Index",
+                    "unit": "Index Points",
+                    "price": "479.40",
+                    "chg": "2.28",
+                    "pct": "-0.47%",
+                    "url": "/commodity/crb",
+                }
+            ],
+        },
+        {
+            "group": "Electricity",
+            "rows": [
+                {
+                    "symbol": "ESPELEPRI:COM",
+                    "name": "Spain",
+                    "unit": "EUR/MWh",
+                    "price": "141.71",
+                    "chg": "109.03",
+                    "pct": "333.63%",
+                    "url": "/spain/electricity-price",
+                }
+            ],
+        },
+    ]
+
+    assert EXCLUDED_COMMODITY_GROUPS == frozenset({"index", "electricity"})
+    items = parse_commodities_records(raw_tables)
+    assert len(items) == 3
+    by_ticker = {it.ticker: it for it in items}
+    assert set(by_ticker.keys()) == {"WTI", "HEATOIL", "GOLD"}
+
+    wti = by_ticker["WTI"]
+    assert wti.category is AssetCategory.COMMODITIES
+    assert wti.group == "Energy & Fuels"
+    assert wti.subgroup == ""
+    assert wti.unit == "USD/Bbl"
+    assert wti.price == 83.41
+    assert wti.change == 0.97
+    assert wti.pct_1d == 1.18
+    assert wti.market_cap is None
+    assert wti.url == "/commodity/crude-oil"
+
+    # Unsigned TE Chg magnitude carries negative sign when %Chg < 0
+    assert by_ticker["GOLD"].change == -91.07
+    assert by_ticker["HEATOIL"].change == -0.0298
+    assert by_ticker["GOLD"].unit == "USD/t.oz"
+
+
+def test_parse_commodities_edge_cases_and_fallback_tickers():
+    import math
+    from scanner.models import FilterState, filter_assets
+
+    raw_tables = [
+        {
+            "group": "   ",  # whitespace-only falls back to "Commodities"
+            "rows": [
+                # Missing chg derived from price and pct_1d
+                {"symbol": "RARE:COM", "name": "Iron - Ore X", "unit": "USD/T", "price": "105.0", "chg": "", "pct": "5.0%"},
+                # Case-insensitive duplicate symbol must be dropped
+                {"symbol": "rare:com", "name": "Iron - Ore X Dup", "unit": "USD/T", "price": "105.0", "chg": "", "pct": "5.0%"},
+                # Corrupt pct_1d <= -100% with no chg -> change is None (no sign flip)
+                {"symbol": "CRASH:COM", "name": "Long Unmapped Commodity", "unit": "EUR/T", "price": "10.0", "chg": "", "pct": "-150%"},
+                # Zero/negative/inf prices dropped
+                {"symbol": "ZERO:COM", "name": "Zero", "price": "0", "pct": "0%"},
+                {"symbol": "INF:COM", "name": "Inf", "price": "inf", "pct": "1%"},
+                # Missing symbol uses lowercase name key; short name keeps clean uppercase ticker
+                {"symbol": "", "name": "Bauxite", "unit": "USD/T", "price": "50.0", "chg": "0", "pct": "0.00%"},
+            ],
+        }
+    ]
+    items = parse_commodities_records(raw_tables)
+    assert len(items) == 3
+    assert all(it.group == "Commodities" for it in items)
+    by_t = {it.ticker: it for it in items}
+    assert set(by_t.keys()) == {"RARE", "CRASH", "BAUXITE"}
+    assert abs((by_t["RARE"].change or 0.0) - 5.0) < 1e-6
+    assert by_t["CRASH"].change is None
+    assert all(it.price is not None and math.isfinite(it.price) for it in items)
+
+    # Searching "USD" must NOT match commodities solely because their unit is USD/T
+    filtered = filter_assets(items, FilterState(search_query="USD"))
+    assert filtered == []

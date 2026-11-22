@@ -112,3 +112,25 @@ def test_currencies_weighted_by_liquidity_in_cap_mode_and_equal_in_equal_mode():
     eq_layout = compute_treemap(items, 1000, 600, SizeMode.EQUAL)
     eq_majors = [_area(t.rect) for t in eq_layout.tiles if t.item.group == "USD Majors"]
     assert max(eq_majors) - min(eq_majors) < 1e-2
+
+
+def test_commodities_weighted_by_prominence_and_equal_in_equal_mode():
+    items = [
+        _item("GOLD", AssetCategory.COMMODITIES, "Metals", None),
+        _item("SILVER", AssetCategory.COMMODITIES, "Metals", None),
+        _item("SILICON", AssetCategory.COMMODITIES, "Metals", None),
+        _item("WTI", AssetCategory.COMMODITIES, "Energy", None),
+        _item("NAPHTHA", AssetCategory.COMMODITIES, "Energy", None),
+    ]
+    cap_layout = compute_treemap(items, 1000, 600, SizeMode.MARKET_CAP)
+    cap_areas = {t.item.ticker: _area(t.rect) for t in cap_layout.tiles}
+    assert cap_areas["GOLD"] > cap_areas["SILICON"]
+    assert cap_areas["WTI"] > cap_areas["NAPHTHA"]
+
+    dv_layout = compute_treemap(items, 1000, 600, SizeMode.DOLLAR_VOLUME)
+    dv_areas = {t.item.ticker: _area(t.rect) for t in dv_layout.tiles}
+    assert dv_areas["GOLD"] > dv_areas["SILICON"]
+
+    eq_layout = compute_treemap(items, 1000, 600, SizeMode.EQUAL)
+    eq_metals = [_area(t.rect) for t in eq_layout.tiles if t.item.group == "Metals"]
+    assert max(eq_metals) - min(eq_metals) < 1e-2

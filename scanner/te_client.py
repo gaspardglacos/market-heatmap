@@ -28,6 +28,7 @@ CATEGORY_URLS: dict[AssetCategory, str] = {
     AssetCategory.CRYPTOS: "https://tradingeconomics.com/crypto/treemap",
     AssetCategory.BONDS: "https://tradingeconomics.com/bonds",
     AssetCategory.CURRENCIES: "https://tradingeconomics.com/currencies",
+    AssetCategory.COMMODITIES: "https://tradingeconomics.com/commodities",
 }
 
 # Canonical G8 currencies in interbank base/quote priority order, producing
@@ -63,6 +64,116 @@ _CURRENCY_NAMES: dict[str, str] = {
 # market-cap-sized map while telling you nothing, and they distort the Cryptos
 # sector average that Vs Sector mode compares against.
 EXCLUDED_CRYPTO_TICKERS: frozenset[str] = frozenset({"USDT", "USDC"})
+
+# Non-physical tables on Trading Economics /commodities: composite commodity
+# indexes (already covered conceptually by Indexes) and wholesale day-ahead
+# electricity auctions (country names with 100-300%+ daily auction spikes).
+EXCLUDED_COMMODITY_GROUPS: frozenset[str] = frozenset({"index", "electricity"})
+
+# Disambiguate commodity group names that collide with Stock sectors in
+# MAP FILTER / excluded_groups (e.g. Stocks already owns "Energy").
+_COMMODITY_GROUP_NAMES: dict[str, str] = {
+    "energy": "Energy & Fuels",
+}
+
+# Short, scannable heatmap labels keyed by lowercased TE commodity name.
+_COMMODITY_TICKERS: dict[str, str] = {
+    # Energy
+    "crude oil": "WTI",
+    "brent": "BRENT",
+    "natural gas": "NATGAS",
+    "gasoline": "GASOLINE",
+    "heating oil": "HEATOIL",
+    "coal": "COAL",
+    "eu gas": "EU GAS",
+    "uk gas": "UK GAS",
+    "ethanol": "ETHANOL",
+    "naphtha": "NAPHTHA",
+    "propane": "PROPANE",
+    "uranium": "URANIUM",
+    "methanol": "METHANOL",
+    "coking coal": "COK COAL",
+    "lng jkm": "LNG JKM",
+    "german gas": "DE GAS",
+    "urals oil": "URALS",
+    # Metals
+    "gold": "GOLD",
+    "silver": "SILVER",
+    "copper": "COPPER",
+    "steel": "STEEL",
+    "lithium": "LITHIUM",
+    "iron ore cny": "IRON CNY",
+    "platinum": "PLAT",
+    "scrap aluminum": "SCRAP AL",
+    "iron ore": "IRON ORE",
+    "silicon": "SILICON",
+    "scrap steel": "SCRAP ST",
+    "titanium": "TITANIUM",
+    "hrc steel": "HRC",
+    "aluminum alloy": "AL ALLOY",
+    "cobalt hydroxide": "CO HYD",
+    # Agricultural
+    "soybeans": "SOY",
+    "wheat": "WHEAT",
+    "lumber": "LUMBER",
+    "palm oil": "PALM OIL",
+    "cheese": "CHEESE",
+    "milk": "MILK",
+    "rubber": "RUBBER",
+    "orange juice": "OJ",
+    "coffee": "COFFEE",
+    "cotton": "COTTON",
+    "rice": "RICE",
+    "canola": "CANOLA",
+    "oat": "OAT",
+    "wool": "WOOL",
+    "sugar": "SUGAR",
+    "cocoa": "COCOA",
+    "tea": "TEA",
+    "sunflower oil": "SUN OIL",
+    "rapeseed": "RAPESEED",
+    "barley": "BARLEY",
+    "butter": "BUTTER",
+    "corn": "CORN",
+    # Industrial
+    "bitumen": "BITUMEN",
+    "cobalt": "COBALT",
+    "lead": "LEAD",
+    "aluminum": "ALUM",
+    "tin": "TIN",
+    "zinc": "ZINC",
+    "nickel": "NICKEL",
+    "molybdenum": "MOLY",
+    "palladium": "PALLAD",
+    "rhodium": "RHODIUM",
+    "phosphorus": "PHOSPH",
+    "polyethylene": "POLYETH",
+    "polyvinyl": "PVC",
+    "polypropylene": "POLYPRO",
+    "synthetic rubber": "SYN RUB",
+    "soda ash": "SODA ASH",
+    "neodymium": "NEODYM",
+    "styrene": "STYRENE",
+    "sulfur": "SULFUR",
+    "tellurium": "TELLUR",
+    "urea": "UREA",
+    "di-ammonium": "DAP",
+    "magnesium": "MAGNES",
+    "gallium": "GALLIUM",
+    "germanium": "GERMAN",
+    "manganese": "MANGAN",
+    "indium": "INDIUM",
+    "kraft pulp": "PULP",
+    # Livestock
+    "feeder cattle": "FEEDER",
+    "live cattle": "CATTLE",
+    "lean hogs": "HOGS",
+    "beef": "BEEF",
+    "poultry": "POULTRY",
+    "eggs us": "EGGS US",
+    "eggs ch": "EGGS CN",
+    "salmon": "SALMON",
+}
 
 BLOCKED_AD_TRACKER_PATTERNS = [
     "*googlesyndication*",
@@ -468,6 +579,92 @@ def parse_currencies_records(raw_tables: list[dict[str, Any]]) -> list[AssetItem
     return items
 
 
+def _commodity_ticker(name: str, symbol: str) -> str:
+    mapped = _COMMODITY_TICKERS.get(name.strip().lower())
+    if mapped:
+        return mapped
+    clean = re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 ]", "", name)).strip()
+    if clean and len(clean) <= 8:
+        return clean.upper()
+    sym_code = symbol.split(":")[0].strip().upper()
+    if sym_code and len(sym_code) <= 8:
+        return sym_code
+    return (clean or sym_code or name)[:8].strip().upper()
+
+
+def parse_commodities_records(raw_tables: list[dict[str, Any]]) -> list[AssetItem]:
+    """Parse Trading Economics /commodities tables into physical commodity items.
+
+    Skips composite Index baskets and volatile wholesale Electricity tables so
+    the map highlights physical Energy & Fuels, Metals, Industrial, Agricultural,
+    and Livestock commodities with clean units and signed daily changes.
+    """
+    items: list[AssetItem] = []
+    seen_symbols: set[str] = set()
+    seen_names: set[str] = set()
+
+    for tbl in raw_tables:
+        raw_group = str(tbl.get("group") or "").strip() or "Commodities"
+        if raw_group.lower() in EXCLUDED_COMMODITY_GROUPS:
+            continue
+        group = _COMMODITY_GROUP_NAMES.get(raw_group.lower(), raw_group)
+        for row in tbl.get("rows") or []:
+            symbol = str(row.get("symbol") or "").strip()
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            sym_key = symbol.upper()
+            name_key = name.lower()
+            if (sym_key and sym_key in seen_symbols) or name_key in seen_names:
+                continue
+
+            price = _finite(parse_number(row.get("price")))
+            if price is None or price <= 0:
+                continue
+            pct_1d = _finite(parse_number(row.get("pct")))
+            raw_chg = _finite(parse_number(row.get("chg")))
+            # Trading Economics renders Chg as an unsigned magnitude on
+            # /commodities; apply the sign from %Chg just like /currencies.
+            if raw_chg is not None and pct_1d is not None:
+                if pct_1d < 0:
+                    chg: float | None = -abs(raw_chg)
+                elif pct_1d > 0:
+                    chg = abs(raw_chg)
+                else:
+                    chg = raw_chg
+            elif pct_1d is not None and (1.0 + pct_1d / 100.0) > 1e-6:
+                prev = price / (1.0 + pct_1d / 100.0)
+                chg = _finite(price - prev)
+            else:
+                chg = raw_chg
+
+            if sym_key:
+                seen_symbols.add(sym_key)
+            seen_names.add(name_key)
+            key = sym_key or name_key
+            items.append(
+                AssetItem(
+                    id=f"{AssetCategory.COMMODITIES.value}:{key}",
+                    ticker=_commodity_ticker(name, symbol),
+                    name=name,
+                    category=AssetCategory.COMMODITIES,
+                    group=group,
+                    subgroup="",
+                    price=price,
+                    change=chg,
+                    pct_1d=pct_1d,
+                    pct_1w=_finite(parse_number(row.get("weekly"))),
+                    pct_1m=_finite(parse_number(row.get("monthly"))),
+                    pct_ytd=_finite(parse_number(row.get("ytd"))),
+                    pct_yoy=_finite(parse_number(row.get("yoy"))),
+                    market_cap=None,
+                    url=str(row.get("url") or "").strip(),
+                    unit=str(row.get("unit") or "").strip(),
+                )
+            )
+    return items
+
+
 TREEMAP_EXTRACT_JS = r"""
 (() => {
   const gs = Array.from(document.querySelectorAll('svg g'));
@@ -591,6 +788,82 @@ CURRENCIES_EXTRACT_JS = r"""
     }
     if (rows.length > 0) {
       out.push({ rows });
+    }
+  }
+  return out;
+})()
+"""
+
+COMMODITIES_EXTRACT_JS = r"""
+(() => {
+  const tables = Array.from(document.querySelectorAll('table'));
+  const out = [];
+  for (const tbl of tables) {
+    const colMap = {};
+    const hdrEntries = [];
+    let col = 0;
+    const hdrRow = tbl.querySelector('thead tr');
+    const ths = Array.from(hdrRow ? hdrRow.querySelectorAll('th') : tbl.querySelectorAll('thead th'));
+    for (const th of ths) {
+      const rawText = th.innerText.trim();
+      const label = rawText.toLowerCase();
+      hdrEntries.push({ col, text: rawText });
+      if (label && !(label in colMap)) {
+        colMap[label] = col;
+      }
+      const span = parseInt(th.getAttribute('colspan') || '1', 10);
+      col += (Number.isFinite(span) && span > 0) ? span : 1;
+    }
+    const idxPrice = ('price' in colMap) ? colMap['price'] : -1;
+    if (idxPrice < 0) continue;
+    const grpHdr = hdrEntries.find(e => e.col < idxPrice && e.text.length > 0);
+    const group = grpHdr ? grpHdr.text : 'Commodities';
+    const idxChg = ('chg' in colMap) ? colMap['chg'] : (('day' in colMap) ? colMap['day'] : -1);
+    const idxPct = ('%chg' in colMap) ? colMap['%chg'] : (('%' in colMap) ? colMap['%'] : -1);
+    const idxWeekly = ('weekly' in colMap) ? colMap['weekly'] : -1;
+    const idxMonthly = ('monthly' in colMap) ? colMap['monthly'] : -1;
+    const idxYtd = ('ytd' in colMap) ? colMap['ytd'] : -1;
+    const idxYoy = ('yoy' in colMap) ? colMap['yoy'] : -1;
+    const rows = [];
+    for (const tr of tbl.querySelectorAll('tbody tr')) {
+      const cells = [];
+      for (const td of tr.querySelectorAll('td')) {
+        const span = parseInt(td.getAttribute('colspan') || '1', 10);
+        const count = (Number.isFinite(span) && span > 0) ? span : 1;
+        for (let k = 0; k < count; k++) cells.push(td);
+      }
+      if (cells.length <= idxPrice) continue;
+      const nameTd = idxPrice > 0 ? cells[idxPrice - 1] : cells[0];
+      const anchor = nameTd ? nameTd.querySelector('a') : null;
+      const lines = (nameTd ? nameTd.innerText : '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      const anchorLines = (anchor ? anchor.innerText : '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      const name = (anchorLines[0] || '') || (lines[0] || '');
+      const unit = (lines.length > 1 && lines[lines.length - 1] !== name)
+        ? lines[lines.length - 1]
+        : '';
+      const cell = (i) => (i >= 0 && i < cells.length ? cells[i].innerText.trim() : '');
+      rows.push({
+        symbol: tr.getAttribute('data-symbol') || '',
+        name,
+        unit,
+        price: cell(idxPrice),
+        chg: cell(idxChg),
+        pct: cell(idxPct),
+        weekly: cell(idxWeekly),
+        monthly: cell(idxMonthly),
+        ytd: cell(idxYtd),
+        yoy: cell(idxYoy),
+        url: anchor ? (anchor.getAttribute('href') || '') : ''
+      });
+    }
+    if (rows.length > 0) {
+      out.push({ group, rows });
     }
   }
   return out;
@@ -843,7 +1116,8 @@ class TradingEconomicsClient:
             # run concurrently, so this patience costs max(one page), not the sum.
             ready_js = (
                 "document.querySelectorAll('table tbody tr[data-symbol]').length > 0"
-                if category in (AssetCategory.BONDS, AssetCategory.CURRENCIES)
+                if category
+                in (AssetCategory.BONDS, AssetCategory.CURRENCIES, AssetCategory.COMMODITIES)
                 else "document.querySelectorAll('svg g').length > 5"
             )
             deadline = time.perf_counter() + 15.0
@@ -881,6 +1155,8 @@ class TradingEconomicsClient:
             js = BONDS_EXTRACT_JS
         elif tab.category == AssetCategory.CURRENCIES:
             js = CURRENCIES_EXTRACT_JS
+        elif tab.category == AssetCategory.COMMODITIES:
+            js = COMMODITIES_EXTRACT_JS
         else:
             js = TREEMAP_EXTRACT_JS
         ev = await asyncio.wait_for(
@@ -898,6 +1174,8 @@ class TradingEconomicsClient:
             return parse_bonds_records(val)
         if tab.category == AssetCategory.CURRENCIES:
             return parse_currencies_records(val)
+        if tab.category == AssetCategory.COMMODITIES:
+            return parse_commodities_records(val)
         return parse_treemap_records(val, tab.category)
 
     def _trigger_backoff(self) -> float:
