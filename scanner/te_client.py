@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from scanner.models import AssetCategory, AssetItem
+from scanner.models import AssetCategory, AssetItem, G8_CURRENCIES, G8_CURRENCY_NAMES
 
 try:
     import websockets
@@ -31,33 +31,13 @@ CATEGORY_URLS: dict[AssetCategory, str] = {
     AssetCategory.COMMODITIES: "https://tradingeconomics.com/commodities",
 }
 
-# Canonical G8 currencies in interbank base/quote priority order, producing
-# all 28 major forex pairs (7 USD majors + 21 crosses).
-G8_CURRENCIES: tuple[str, ...] = (
-    "EUR",
-    "GBP",
-    "AUD",
-    "NZD",
-    "USD",
-    "CAD",
-    "CHF",
-    "JPY",
-)
+# All 28 G8 major forex pairs (7 USD majors + 21 crosses) in canonical order.
 MAJOR_FOREX_PAIRS: tuple[tuple[str, str], ...] = tuple(
     (G8_CURRENCIES[i], G8_CURRENCIES[j])
     for i in range(len(G8_CURRENCIES))
     for j in range(i + 1, len(G8_CURRENCIES))
 )
-_CURRENCY_NAMES: dict[str, str] = {
-    "EUR": "Euro",
-    "GBP": "British Pound",
-    "AUD": "Australian Dollar",
-    "NZD": "New Zealand Dollar",
-    "USD": "US Dollar",
-    "CAD": "Canadian Dollar",
-    "CHF": "Swiss Franc",
-    "JPY": "Japanese Yen",
-}
+_CURRENCY_NAMES: dict[str, str] = G8_CURRENCY_NAMES
 
 # Stablecoins tracked against a fixed peg rather than a market. Their "move" is
 # peg noise in the hundredths of a percent, so they occupy a large slice of the

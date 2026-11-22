@@ -14,6 +14,31 @@ class AssetCategory(str, Enum):
     COMMODITIES = "Commodities"
 
 
+# Canonical G8 currencies in interbank base/quote priority order.
+G8_CURRENCIES: tuple[str, ...] = (
+    "EUR",
+    "GBP",
+    "AUD",
+    "NZD",
+    "USD",
+    "CAD",
+    "CHF",
+    "JPY",
+)
+G8_CURRENCY_NAMES: dict[str, str] = {
+    "EUR": "Euro",
+    "GBP": "British Pound",
+    "AUD": "Australian Dollar",
+    "NZD": "New Zealand Dollar",
+    "USD": "US Dollar",
+    "CAD": "Canadian Dollar",
+    "CHF": "Swiss Franc",
+    "JPY": "Japanese Yen",
+}
+_G8_SET: frozenset[str] = frozenset(G8_CURRENCIES)
+_G8_RANK: dict[str, int] = {ccy: idx for idx, ccy in enumerate(G8_CURRENCIES)}
+
+
 class Timeframe(str, Enum):
     D1 = "1D"
     W1 = "1W"
@@ -102,6 +127,9 @@ class FilterState:
     # Absolute percent beyond which a tile is highlighted. None means off.
     alert_threshold: float | None = None
     color_mode: ColorMode = ColorMode.PERCENT
+    # Active G8 currency selected in the FX Strength Meter (e.g. "JPY"), restricting
+    # the view strictly to Currencies pairs containing that currency. Transient only.
+    fx_currency: str | None = None
 
 
 def toggle_pinned_group(
@@ -218,10 +246,17 @@ def change_to_rgb(
 
 def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
     q = state.search_query.strip().lower()
+    fx_ccy = (state.fx_currency or "").strip().upper()
     result: list[AssetItem] = []
     for item in items:
         if item.category not in state.enabled_categories:
             continue
+        if fx_ccy:
+            if item.category is not AssetCategory.CURRENCIES:
+                continue
+            code = item.ticker.strip().upper()
+            if len(code) != 6 or (code[:3] != fx_ccy and code[3:] != fx_ccy):
+                continue
         if state.watch_only and item.id not in state.watchlist:
             continue
         # A pin overrides the group exclusion: pinning a sector means "show me
@@ -259,6 +294,61 @@ def compute_top_movers(
     gainers = [it for _, _, it in sorted(scored, key=lambda s: (-s[0], s[1]))[:n]]
     losers = [it for _, _, it in sorted(scored, key=lambda s: (s[0], s[1]))[:n]]
     return gainers, losers
+
+
+def compute_fx_strength(
+    items: list[AssetItem], timeframe: Timeframe
+) -> list[tuple[str, float]]:
+    """Compute live G8 currency relative strength for ``timeframe`` (strongest first).
+
+    Derived purely from the ``Currencies`` pairs already in memory: for each
+    G8 pair ``BASE/QUOTE`` with percentage move ``p``, ``BASE`` records ``+p``
+    and ``QUOTE`` records the exact inverse return ``(1 / (1 + p/100) - 1) * 100``.
+    Each currency's score is the mean of its directional returns against all
+    available G8 peers. Ties break deterministically by canonical G8 order.
+    """
+    totals: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for item in items:
+        if item.category is not AssetCategory.CURRENCIES:
+            continue
+        code = item.ticker.strip().upper()
+        if len(code) != 6 or not code.isalpha():
+            continue
+        base, quote = code[:3], code[3:]
+        if base == quote or base not in _G8_SET or quote not in _G8_SET:
+            continue
+        pair_key = (base, quote) if base < quote else (quote, base)
+        if pair_key in seen_pairs:
+            continue
+        pct = item.pct_for(timeframe)
+        if pct is None or not math.isfinite(pct):
+            continue
+        factor = 1.0 + pct / 100.0
+        if factor <= 1e-6:
+            continue
+        inv_pct = (1.0 / factor - 1.0) * 100.0
+        if not math.isfinite(inv_pct):
+            continue
+
+        seen_pairs.add(pair_key)
+        totals[base] = totals.get(base, 0.0) + pct
+        counts[base] = counts.get(base, 0) + 1
+        totals[quote] = totals.get(quote, 0.0) + inv_pct
+        counts[quote] = counts.get(quote, 0) + 1
+
+    ranked: list[tuple[str, float]] = []
+    for ccy, total in totals.items():
+        cnt = counts.get(ccy, 0)
+        if cnt <= 0:
+            continue
+        avg = total / cnt
+        if math.isfinite(avg):
+            ranked.append((ccy, avg))
+    ranked.sort(key=lambda entry: (-entry[1], _G8_RANK[entry[0]]))
+    return ranked
 
 
 def format_pct(val: float | None) -> str:

@@ -2513,6 +2513,159 @@ def test_commodities_category_renders_units_pinning_and_energy_disambiguation(tm
         win2.close()
 
 
+def test_fx_strength_meter_ranks_filters_updates_and_respects_chrome_modes(tmp_path):
+    from scanner.te_client import parse_currencies_records
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1400, 860)
+        win.load_snapshot_for_test(_sample_items(), "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+
+        # Hidden when no Currencies data is loaded
+        assert not win._fx_strip.isVisible()
+
+        raw_fx = [
+            {
+                "rows": [
+                    {"symbol": "EURUSD:CUR", "pair": "EURUSD", "price": "1.1000", "chg": "0.0022", "pct": "0.20%", "weekly": "2.80%", "ytd": "11.71%", "url": "/euro-area/currency"},
+                    {"symbol": "GBPUSD:CUR", "pair": "GBPUSD", "price": "1.3000", "chg": "0.0026", "pct": "-0.20%", "weekly": "0.10%", "ytd": "2.10%", "url": "/united-kingdom/currency"},
+                    {"symbol": "AUDUSD:CUR", "pair": "AUDUSD", "price": "0.6600", "chg": "0.0079", "pct": "-1.20%", "weekly": "-0.60%", "ytd": "-11.70%", "url": "/australia/currency"},
+                    {"symbol": "NZDUSD:CUR", "pair": "NZDUSD", "price": "0.5500", "chg": "0.0022", "pct": "-0.40%", "weekly": "-0.20%", "ytd": "-6.40%", "url": "/new-zealand/currency"},
+                    {"symbol": "USDCAD:CUR", "pair": "USDCAD", "price": "1.4000", "chg": "0.0014", "pct": "0.10%", "weekly": "0.10%", "ytd": "4.20%", "url": "/canada/currency"},
+                    {"symbol": "USDCHF:CUR", "pair": "USDCHF", "price": "0.8400", "chg": "0.0050", "pct": "-0.60%", "weekly": "0.30%", "ytd": "-5.10%", "url": "/switzerland/currency"},
+                    {"symbol": "USDJPY:CUR", "pair": "USDJPY", "price": "155.00", "chg": "2.325", "pct": "-1.50%", "weekly": "2.10%", "ytd": "8.50%", "url": "/japan/currency"},
+                ]
+            }
+        ]
+        fx_items = parse_currencies_records(raw_fx)
+        win.load_snapshot_for_test(_sample_items() + fx_items, "LIVE")
+        for _ in range(3):
+            app.processEvents()
+
+        assert win._fx_strip.isVisible()
+        assert win._fx_title_lbl.text() == "FX · 1D"
+        visible_pills = [p for p in win._fx_pills if p.isVisible()]
+        assert len(visible_pills) == 8
+        assert visible_pills[0].currency == "JPY"
+        assert visible_pills[1].currency == "CHF"
+        assert visible_pills[-1].currency == "AUD"
+        assert "Strongest" in visible_pills[0].toolTip()
+        assert "Weakest" in visible_pills[-1].toolTip()
+
+        # Clicking USD isolates ONLY the 7 USD forex pairs (must NOT pull in BTCUSD/ETHUSD
+        # cryptos or pollute search_input!), while keeping all 8 G8 pills ranked.
+        usd_pill = next(p for p in visible_pills if p.currency == "USD")
+        usd_pill.click()
+        app.processEvents()
+        assert win.search_input.text() == ""
+        assert win._filter_state.fx_currency == "USD"
+        assert usd_pill.isChecked()
+        assert "FX: USD" in win.summary_label.text()
+        shown_all = [tb.item for tb, _, _, _ in win.canvas._tile_cache]
+        assert len(shown_all) == 7
+        assert all(it.category is AssetCategory.CURRENCIES and "USD" in it.ticker for it in shown_all)
+
+        # Clicking EUR switches directly without pulling in European indexes/bonds
+        eur_pill = next(p for p in visible_pills if p.currency == "EUR")
+        eur_pill.click()
+        app.processEvents()
+        assert win._filter_state.fx_currency == "EUR"
+        assert eur_pill.isChecked() and not usd_pill.isChecked()
+        shown_eur = [tb.item for tb, _, _, _ in win.canvas._tile_cache]
+        assert len(shown_eur) == 7
+        assert all(it.category is AssetCategory.CURRENCIES and "EUR" in it.ticker for it in shown_eur)
+
+        # Esc clears active FX currency filter
+        win._escape()
+        app.processEvents()
+        assert win._filter_state.fx_currency is None
+        assert not eur_pill.isChecked()
+
+        # Clicking JPY then clicking JPY again toggles off cleanly
+        visible_pills[0].click()
+        app.processEvents()
+        assert win._filter_state.fx_currency == "JPY"
+        visible_pills[0].click()
+        app.processEvents()
+        assert win._filter_state.fx_currency is None
+
+        # Switching timeframe to 1W re-ranks dynamically (EUR strongest, JPY weakest)
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.W1.value))
+        app.processEvents()
+        assert win._fx_title_lbl.text() == "FX · 1W"
+        assert win._fx_pills[0].currency == "EUR"
+        assert win._fx_pills[-1].currency == "JPY"
+
+        # Standard half-1080p pinned width (960px -> bar_w=712px) on 2-digit YTD swings:
+        # strip stays visible and every pill fits without overflowing strip bounds.
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.resize(960, 760)
+        for _ in range(3):
+            app.processEvents()
+        assert win._fx_strip.isVisible()
+        strip_w = win._fx_strip.width()
+        for p in win._fx_pills:
+            right = p.mapTo(win._fx_strip, p.rect().topRight()).x()
+            assert right <= strip_w + 1
+
+        # Hides cleanly in F11 fullscreen (even if a live snapshot arrives mid-fullscreen)
+        win._enter_map_fullscreen()
+        app.processEvents()
+        assert not win._fx_strip.isVisible()
+        win.load_snapshot_for_test(_sample_items() + fx_items, "LIVE")
+        app.processEvents()
+        assert not win._fx_strip.isVisible()
+        win._exit_map_fullscreen()
+        app.processEvents()
+        assert win._fx_strip.isVisible()
+
+        # Narrow corner widths hide the strip cleanly instead of clipping pills
+        win.resize(520, 700)
+        for _ in range(3):
+            app.processEvents()
+        assert not win._fx_strip.isVisible()
+
+        # Restore wide width -> reappears; Watchlist only with 0 FX starred hides strip
+        win.resize(1400, 860)
+        for _ in range(3):
+            app.processEvents()
+        assert win._fx_strip.isVisible()
+        win.watch_only_btn.setChecked(True)
+        app.processEvents()
+        assert not win._fx_strip.isVisible()
+        win.watch_only_btn.setChecked(False)
+        app.processEvents()
+        assert win._fx_strip.isVisible()
+
+        # Unchecking Currencies clears any active FX pill filter and hides the strip
+        win._fx_pills[0].click()
+        app.processEvents()
+        assert win._filter_state.fx_currency is not None
+        win.category_checks[AssetCategory.CURRENCIES].setChecked(False)
+        app.processEvents()
+        assert win._filter_state.fx_currency is None
+        assert not win._fx_strip.isVisible()
+
+        # Re-enabling Currencies and closing with a pill active must NOT persist sticky search
+        win.category_checks[AssetCategory.CURRENCIES].setChecked(True)
+        app.processEvents()
+        win._fx_pills[0].click()
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win2.search_input.text() == ""
+        assert win2._filter_state.fx_currency is None
+    finally:
+        win2.close()
+
+
 def test_audit_regressions_vs_sector_narrow_topbar_and_quiet_restore(tmp_path):
     """Regressions from independent audit:
     1. Vs Sector at narrow widths must not overflow or overlap topbar siblings.

@@ -39,6 +39,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -49,12 +51,15 @@ from scanner.models import (
     AssetItem,
     ColorMode,
     FilterState,
+    G8_CURRENCIES,
+    G8_CURRENCY_NAMES,
     SizeMode,
     Timeframe,
     TIMEFRAME_COLOR_SCALE,
     asset_page_url,
     change_to_rgb,
     color_stops,
+    compute_fx_strength,
     compute_top_movers,
     filter_assets,
     format_market_cap,
@@ -170,6 +175,118 @@ class _ChevronComboBox(QComboBox):
         painter.end()
 
 
+class _FxStrengthPill(QPushButton):
+    """Compact ranked G8 currency strength pill with a proportional meter bar."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.currency: str = ""
+        self._score: float = 0.0
+        self._pct_text: str = "—"
+        self._ratio: float = 0.0
+        self._bar_color: QColor = QColor("#5b6270")
+        self.setObjectName("fxStrengthPill")
+        self.setCheckable(True)
+        self.setFixedHeight(24)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_strength(
+        self, currency: str, score: float, ratio: float, bar_color: QColor
+    ) -> None:
+        self.currency = currency
+        self._score = score if math.isfinite(score) else 0.0
+        self._pct_text = format_pct(score) if math.isfinite(score) else "—"
+        self._ratio = max(0.0, min(1.0, ratio)) if math.isfinite(ratio) else 0.0
+        self._bar_color = bar_color
+        self.setText(f"{currency} {self._pct_text}")
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        opt.text = ""
+        self.style().drawControl(
+            QStyle.ControlElement.CE_PushButtonBevel, opt, painter, self
+        )
+
+        w = float(self.width())
+        h = float(self.height())
+        enabled = self.isEnabled()
+        checked = self.isChecked()
+        if self.currency and w >= 24.0:
+            # Step down 8pt -> 7pt if needed so 2-digit YTD/YoY percentages fit
+            # uniformly across all 8 pills without ragged half-dropped numbers.
+            text_h = h - 4.0
+            gap = 3.5
+            avail_w = w - 6.0
+            chosen = None
+            for pt in (8, 7):
+                ccy_font, ccy_fm = _get_ticker_font(pt)
+                pct_font = _get_pct_font(pt)
+                pct_fm = _FM_PCT.get(pt)
+                if pct_fm is None:
+                    pct_fm = QFontMetrics(pct_font)
+                    _FM_PCT[pt] = pct_fm
+                ccy_w = ccy_fm.horizontalAdvance(self.currency)
+                pct_w = pct_fm.horizontalAdvance(self._pct_text)
+                if ccy_w + gap + pct_w <= avail_w:
+                    chosen = (ccy_font, ccy_w, pct_font, pct_w)
+                    break
+
+            if chosen is not None:
+                ccy_font, ccy_w, pct_font, pct_w = chosen
+                total_w = ccy_w + gap + pct_w
+                x0 = (w - total_w) / 2.0
+                painter.setFont(ccy_font)
+                painter.setPen(QColor("#eef2f8") if enabled else QColor("#5c6372"))
+                painter.drawText(
+                    QRectF(x0, 0.0, ccy_w + 1.0, text_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    self.currency,
+                )
+                if not enabled:
+                    pct_color = QColor("#5c6372")
+                elif self._score > 0.005:
+                    pct_color = QColor("#66e489" if checked else "#54db7a")
+                elif self._score < -0.005:
+                    pct_color = QColor("#ff8488" if checked else "#f2686c")
+                else:
+                    pct_color = QColor("#b8c0cf" if checked else "#8e95a3")
+                painter.setFont(pct_font)
+                painter.setPen(pct_color)
+                painter.drawText(
+                    QRectF(x0 + ccy_w + gap, 0.0, pct_w + 1.0, text_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    self._pct_text,
+                )
+            else:
+                ccy_font, _ = _get_ticker_font(7)
+                painter.setFont(ccy_font)
+                painter.setPen(QColor("#eef2f8") if enabled else QColor("#5c6372"))
+                painter.drawText(
+                    QRectF(2.0, 0.0, w - 4.0, text_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    self.currency,
+                )
+
+        # Proportional bottom strength bar
+        bar_track_w = max(0.0, w - 8.0)
+        if bar_track_w >= 6.0:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#2c313d"))
+            painter.drawRoundedRect(QRectF(4.0, h - 3.5, bar_track_w, 2.0), 1.0, 1.0)
+            if self._ratio > 0.0 and enabled:
+                fill_w = max(3.0, bar_track_w * self._ratio)
+                painter.setBrush(self._bar_color)
+                painter.drawRoundedRect(QRectF(4.0, h - 3.5, fill_w, 2.0), 1.0, 1.0)
+
+        painter.end()
+
+
 DARK_STYLESHEET = """
 /* ============================================================
    Finviz-faithful modern graphite dark theme.
@@ -208,6 +325,44 @@ QFrame#titlebar {
     background-color: #1c1f26;
     border: none;
     border-radius: 0px;
+}
+
+QFrame#fxStrengthStrip {
+    background-color: #1c1f26;
+    border: none;
+    border-top: 1px solid #262b36;
+}
+
+QPushButton#fxStrengthPill {
+    background-color: #232833;
+    border: 1px solid #2f3543;
+    border-radius: 4px;
+    padding: 0px 4px;
+}
+
+QPushButton#fxStrengthPill:hover {
+    background-color: #2b313f;
+    border: 1px solid #454d5e;
+}
+
+QPushButton#fxStrengthPill:pressed {
+    background-color: #1f242e;
+    border: 1px solid #3291ee;
+}
+
+QPushButton#fxStrengthPill:checked {
+    background-color: #22354e;
+    border: 1px solid #3291ee;
+}
+
+QPushButton#fxStrengthPill:checked:hover {
+    background-color: #283f5c;
+    border: 1px solid #4ca1f5;
+}
+
+QPushButton#fxStrengthPill:disabled {
+    background-color: #1e222a;
+    border: 1px solid #262b35;
 }
 
 QFrame#titleSeparator {
@@ -888,6 +1043,7 @@ _FONT_TICKER: dict[int, QFont] = {}
 _FONT_PCT: dict[int, QFont] = {}
 _FONT_PRICE: dict[int, QFont] = {}
 _FM_TICKER: dict[int, QFontMetrics] = {}
+_FM_PCT: dict[int, QFontMetrics] = {}
 
 _CLR_BG = QColor("#1c1f26")
 _CLR_CAT_BG = QColor("#1c1f26")
@@ -2242,6 +2398,8 @@ class MainWindow(QMainWindow):
         self._dollar_volumes: dict[str, float] = {}
         self._filter_state = FilterState()
         self._mover_tickers: dict[str, list[str]] = {"gain": [], "lose": []}
+        self._fx_ranking: list[tuple[str, float]] = []
+        self._fx_has_data: bool = False
         self._group_checkboxes: dict[str, QPushButton] = {}
         self._group_name_labels: dict[str, QLabel] = {}
         self._group_count_labels: dict[str, QLabel] = {}
@@ -2866,6 +3024,39 @@ class MainWindow(QMainWindow):
         topbar.installEventFilter(self)
         right_layout.addWidget(topbar)
 
+        # Compact 8-Currency FX Strength Meter strip (shown when Currencies are live)
+        fx_strip = QFrame(self._right_col)
+        fx_strip.setObjectName("fxStrengthStrip")
+        fx_strip.setFixedHeight(32)
+        fx_strip.setMouseTracking(True)
+        fx_strip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._fx_strip = fx_strip
+        fx_layout = QHBoxLayout(fx_strip)
+        fx_layout.setContentsMargins(6, 3, 6, 4)
+        fx_layout.setSpacing(4)
+
+        self._fx_title_lbl = QLabel("FX · 1D")
+        self._fx_title_lbl.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;"
+            " padding-right: 2px;"
+        )
+        self._fx_title_lbl.setToolTip(
+            "Live G8 currency relative strength (strongest → weakest).\n"
+            "Click any currency to isolate its 7 forex pairs on the heatmap."
+        )
+        fx_layout.addWidget(self._fx_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._fx_pills: list[_FxStrengthPill] = []
+        for i in range(len(G8_CURRENCIES)):
+            pill = _FxStrengthPill(fx_strip)
+            pill.setVisible(False)
+            pill.clicked.connect(lambda _=False, idx=i: self._on_fx_pill_clicked(idx))
+            fx_layout.addWidget(pill, 1)
+            self._fx_pills.append(pill)
+
+        fx_strip.hide()
+        right_layout.addWidget(fx_strip)
+
         # Borderless treemap container sitting flush on #1c1f26
         canvas_frame = QFrame(self._right_col)
         canvas_frame.setObjectName("canvasFrame")
@@ -2950,6 +3141,7 @@ class MainWindow(QMainWindow):
             self._sb_footer,
             self._right_col,
             self._topbar,
+            self._fx_strip,
             self._canvas_frame,
             self.canvas,
             self._bottombar,
@@ -3327,11 +3519,15 @@ class MainWindow(QMainWindow):
             self.search_input.selectAll()
 
     def _escape(self) -> None:
-        """Esc leaves fullscreen only; otherwise it clears the search box."""
+        """Esc leaves fullscreen first; otherwise clears FX currency filter or search."""
         if getattr(self, "_map_fullscreen", False):
             self._exit_map_fullscreen()
-        elif self.search_input.text():
-            self.search_input.clear()
+        elif self._filter_state.fx_currency or self.search_input.text():
+            self._filter_state.fx_currency = None
+            if self.search_input.text():
+                self.search_input.clear()
+            else:
+                self._apply_filters()
 
     def _enter_map_fullscreen(self) -> None:
         if getattr(self, "_map_fullscreen", False):
@@ -3345,6 +3541,7 @@ class MainWindow(QMainWindow):
         # Hide the chrome. The canvas widget itself is never re-parented, so
         # zoom/pan state and the paint cache survive the round trip.
         self._topbar.hide()
+        self._fx_strip.hide()
         self._bottombar.hide()
         self._set_sidebar_pinned(False)
         self.collapsed_rail.hide()
@@ -3666,6 +3863,8 @@ class MainWindow(QMainWindow):
     def _on_category_toggled(self) -> None:
         enabled = {cat for cat, cb in self.category_checks.items() if cb.isChecked()}
         self._filter_state.enabled_categories = enabled
+        if AssetCategory.CURRENCIES not in enabled and self._filter_state.fx_currency:
+            self._filter_state.fx_currency = None
         if self._worker is not None:
             self._worker.set_enabled_categories(enabled)
         self._rebuild_group_checkboxes()
@@ -3922,6 +4121,85 @@ class MainWindow(QMainWindow):
         if ticker:
             self.search_input.setText(ticker)
 
+    def _on_fx_pill_clicked(self, idx: int) -> None:
+        try:
+            ccy = self._fx_pills[idx].currency
+        except IndexError:
+            return
+        if not ccy:
+            return
+        if self._filter_state.fx_currency == ccy:
+            self._filter_state.fx_currency = None
+        else:
+            self._filter_state.fx_currency = ccy
+        self._apply_filters()
+
+    def _has_active_fx_universe(self) -> bool:
+        """True when Currencies is enabled and at least one FX pair can appear."""
+        if AssetCategory.CURRENCIES not in self._filter_state.enabled_categories:
+            return False
+        pinned = self._filter_state.pinned_groups.get(AssetCategory.CURRENCIES)
+        for item in self._all_items:
+            if item.category is not AssetCategory.CURRENCIES:
+                continue
+            if self._filter_state.watch_only and item.id not in self._filter_state.watchlist:
+                continue
+            if pinned is not None:
+                if item.group != pinned:
+                    continue
+            elif item.group in self._filter_state.excluded_groups:
+                continue
+            return True
+        return False
+
+    def _update_fx_strength(self) -> None:
+        tf = self._filter_state.timeframe
+        if self._has_active_fx_universe():
+            ranking = compute_fx_strength(self._all_items, tf)
+        else:
+            ranking = []
+        self._fx_ranking = ranking
+        self._fx_has_data = bool(ranking)
+        self._fx_title_lbl.setText(f"FX · {tf.value}")
+
+        max_abs = max((abs(score) for _, score in ranking), default=0.0)
+        is_flat = max_abs <= 1e-6
+        active_ccy = (self._filter_state.fx_currency or "").strip().upper()
+        n = len(ranking)
+
+        for idx, pill in enumerate(self._fx_pills):
+            if idx < n:
+                ccy, score = ranking[idx]
+                ratio = (abs(score) / max_abs) if not is_flat else 0.0
+                r, g, b = change_to_rgb(score, AssetCategory.CURRENCIES, tf)
+                pill.set_strength(ccy, score, ratio, QColor(r, g, b))
+                pill.blockSignals(True)
+                pill.setChecked(active_ccy == ccy)
+                pill.blockSignals(False)
+                full_name = G8_CURRENCY_NAMES.get(ccy, ccy)
+                if is_flat:
+                    rank_lbl = "Flat (0.00%)"
+                elif idx == 0:
+                    rank_lbl = f"Strongest (#1 of {n})"
+                elif idx == n - 1:
+                    rank_lbl = f"Weakest (#{n} of {n})"
+                else:
+                    rank_lbl = f"#{idx + 1} of {n}"
+                pill.setToolTip(
+                    f"{full_name} ({ccy}) — {rank_lbl}\n"
+                    f"Avg {tf.value} vs G8 peers: {format_pct(score)}\n"
+                    f"Click to isolate {ccy} forex pairs (click again to clear)"
+                )
+                pill.setVisible(True)
+            else:
+                pill.currency = ""
+                pill.blockSignals(True)
+                pill.setChecked(False)
+                pill.blockSignals(False)
+                pill.setVisible(False)
+
+        self._update_responsive_chrome()
+
     def _update_movers(self, visible: list[AssetItem]) -> None:
         gainers, losers = compute_top_movers(visible, self._filter_state.timeframe, n=5)
         for kind, movers in (("gain", gainers), ("lose", losers)):
@@ -4021,6 +4299,10 @@ class MainWindow(QMainWindow):
         if self._drop_dead_pins():
             self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
             self._rebuild_group_checkboxes()
+        # Clear an active FX pill filter if Currencies is now hidden by MAP FILTER
+        # or Watchlist only, so non-FX tiles aren't left unexpectedly blank.
+        if self._filter_state.fx_currency and not self._has_active_fx_universe():
+            self._filter_state.fx_currency = None
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
         if not self._filter_state.enabled_categories:
@@ -4075,10 +4357,16 @@ class MainWindow(QMainWindow):
                 )
             )
             pin_note = f"  |  Pinned: {names}"
+        fx_note = (
+            f"  |  FX: {self._filter_state.fx_currency}"
+            if self._filter_state.fx_currency
+            else ""
+        )
         self.summary_label.setText(
-            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{scale_note}{pin_note}"
+            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{scale_note}{pin_note}{fx_note}"
         )
         self._update_movers(visible)
+        self._update_fx_strength()
 
     def load_snapshot_for_test(self, items: list[AssetItem], status: str = "SNAPSHOT") -> None:
         self._on_snapshot(items, status)
@@ -4114,6 +4402,11 @@ class MainWindow(QMainWindow):
 
         self._legend.setVisible(bar_w >= 295)
         self.summary_label.setVisible(bar_w >= 430)
+        self._fx_strip.setVisible(
+            self._fx_has_data
+            and not getattr(self, "_map_fullscreen", False)
+            and bar_w >= 680
+        )
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)

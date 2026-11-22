@@ -10,6 +10,7 @@ from scanner.models import (
     asset_page_url,
     change_to_rgb,
     color_stops,
+    compute_fx_strength,
     compute_top_movers,
     filter_assets,
     format_market_cap,
@@ -364,3 +365,112 @@ def test_currency_color_scaling_and_price_formatting():
     g, l = compute_top_movers(bad, Timeframe.D1, n=5)
     assert [it.ticker for it in g] == ["OK"]
     assert [it.ticker for it in l] == ["OK"]
+
+
+def test_compute_fx_strength_ranks_g8_accurately_across_timeframes():
+    from scanner.te_client import parse_currencies_records
+
+    # Non-FX items produce an empty ranking
+    assert compute_fx_strength([make_item("AAPL")], Timeframe.D1) == []
+
+    raw_tables = [
+        {
+            "rows": [
+                # On 1D: JPY surges (USDJPY -2.0%), CHF rallies (USDCHF -1.0%), AUD sinks (AUDUSD -1.5%)
+                # On 1W: EUR surges (+3.0%), JPY drops (USDJPY +2.5%)
+                {"symbol": "EURUSD:CUR", "pair": "EURUSD", "price": "1.10", "chg": "0.0", "pct": "0.20%", "weekly": "3.00%"},
+                {"symbol": "GBPUSD:CUR", "pair": "GBPUSD", "price": "1.30", "chg": "0.0", "pct": "-0.10%", "weekly": "0.00%"},
+                {"symbol": "AUDUSD:CUR", "pair": "AUDUSD", "price": "0.66", "chg": "0.0", "pct": "-1.50%", "weekly": "-0.50%"},
+                {"symbol": "NZDUSD:CUR", "pair": "NZDUSD", "price": "0.55", "chg": "0.0", "pct": "-0.50%", "weekly": "-0.20%"},
+                {"symbol": "USDCAD:CUR", "pair": "USDCAD", "price": "1.40", "chg": "0.0", "pct": "0.30%", "weekly": "0.10%"},
+                {"symbol": "USDCHF:CUR", "pair": "USDCHF", "price": "0.84", "chg": "0.0", "pct": "-1.00%", "weekly": "0.20%"},
+                {"symbol": "USDJPY:CUR", "pair": "USDJPY", "price": "150.0", "chg": "0.0", "pct": "-2.00%", "weekly": "2.50%"},
+            ]
+        }
+    ]
+    fx_items = parse_currencies_records(raw_tables)
+
+    d1 = compute_fx_strength(fx_items, Timeframe.D1)
+    assert len(d1) == 8
+    assert [c for c, _ in d1][:2] == ["JPY", "CHF"]
+    assert d1[-1][0] == "AUD"
+    assert d1[0][1] > 1.5 and d1[-1][1] < -1.0
+    # Monotonically descending strongest -> weakest
+    scores = [s for _, s in d1]
+    assert scores == sorted(scores, reverse=True)
+
+    w1 = compute_fx_strength(fx_items, Timeframe.W1)
+    assert len(w1) == 8
+    assert w1[0][0] == "EUR"
+    assert w1[-1][0] == "JPY"
+
+
+def test_compute_fx_strength_guards_corrupt_duplicates_and_non_g8():
+    items = [
+        # Duplicate EURUSD + reversed duplicate USDEUR: first valid (+1%) wins, neither double-counts
+        make_item("EURUSD", category=AssetCategory.CURRENCIES, pct_1d=1.0),
+        make_item("EURUSD", category=AssetCategory.CURRENCIES, pct_1d=99.0),
+        make_item("USDEUR", category=AssetCategory.CURRENCIES, pct_1d=-0.9901),
+        # Self-pair and malformed tickers ignored
+        make_item("EUREUR", category=AssetCategory.CURRENCIES, pct_1d=2.0),
+        make_item("EUR/USD", category=AssetCategory.CURRENCIES, pct_1d=2.0),
+        make_item("DXY", category=AssetCategory.CURRENCIES, pct_1d=2.0),
+        # Corrupt non-finite or <= -100% pairs ignored safely
+        make_item("GBPUSD", category=AssetCategory.CURRENCIES, pct_1d=float("inf")),
+        make_item("AUDUSD", category=AssetCategory.CURRENCIES, pct_1d=-100.0),
+        make_item("NZDUSD", category=AssetCategory.CURRENCIES, pct_1d=float("nan")),
+        # Non-G8 exotic ignored
+        make_item("USDMXN", category=AssetCategory.CURRENCIES, pct_1d=5.0),
+    ]
+    ranked = compute_fx_strength(items, Timeframe.D1)
+    assert [c for c, _ in ranked] == ["EUR", "USD"]
+    assert abs(ranked[0][1] - 1.0) < 1e-9
+    # Exact inverse return for USD vs EUR: (1 / 1.01 - 1) * 100
+    assert abs(ranked[1][1] - ((1.0 / 1.01 - 1.0) * 100.0)) < 1e-9
+
+    # Reversed duplicate must not skew equal-weight clique (EUR == GBP at +1%)
+    clique = [
+        make_item("EURUSD", category=AssetCategory.CURRENCIES, pct_1d=2.0),
+        make_item("USDEUR", category=AssetCategory.CURRENCIES, pct_1d=-1.9608),
+        make_item("EURGBP", category=AssetCategory.CURRENCIES, pct_1d=0.0),
+        make_item("GBPUSD", category=AssetCategory.CURRENCIES, pct_1d=2.0),
+    ]
+    clique_r = dict(compute_fx_strength(clique, Timeframe.D1))
+    assert abs(clique_r["EUR"] - clique_r["GBP"]) < 1e-9
+
+    # Extreme finite sum overflowing to inf must not leak inf into result
+    overflow = [
+        make_item("EURUSD", category=AssetCategory.CURRENCIES, pct_1d=1e308),
+        make_item("EURGBP", category=AssetCategory.CURRENCIES, pct_1d=1e308),
+    ]
+    for _, score in compute_fx_strength(overflow, Timeframe.D1):
+        assert score == score and abs(score) < float("inf")
+
+    # All-flat tie breaks cleanly in canonical G8 order
+    from scanner.models import G8_CURRENCIES
+    from scanner.te_client import parse_currencies_records
+
+    flat_rows = [
+        {"symbol": f"{p}:CUR", "pair": p, "price": "1.0", "chg": "0", "pct": "0.00%"}
+        for p in ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY")
+    ]
+    flat_ranked = compute_fx_strength(parse_currencies_records([{"rows": flat_rows}]), Timeframe.D1)
+    assert [c for c, _ in flat_ranked] == list(G8_CURRENCIES)
+
+    # Partial missing leg (6 majors -> 7 ranked currencies, JPY cleanly omitted)
+    partial_rows = [r for r in flat_rows if r["pair"] != "USDJPY"]
+    partial_ranked = compute_fx_strength(parse_currencies_records([{"rows": partial_rows}]), Timeframe.D1)
+    assert len(partial_ranked) == 7 and "JPY" not in dict(partial_ranked)
+
+    # FilterState.fx_currency isolates only matching Currencies pairs (zero cross-category leaks)
+    mixed = parse_currencies_records([{"rows": flat_rows}]) + [
+        make_item("BTCUSD", "Bitcoin", AssetCategory.CRYPTOS, "Cryptos"),
+        make_item("DE40", "DAX", AssetCategory.INDEXES, "Europe"),
+        make_item("NBIX", "Neurocrine", AssetCategory.STOCKS, "Health Care"),
+    ]
+    eur_only = filter_assets(mixed, FilterState(fx_currency="EUR"))
+    assert len(eur_only) == 7
+    assert all(it.category is AssetCategory.CURRENCIES and "EUR" in it.ticker for it in eur_only)
+    usd_only = filter_assets(mixed, FilterState(fx_currency="USD"))
+    assert len(usd_only) == 7
+    assert all(it.category is AssetCategory.CURRENCIES and "USD" in it.ticker for it in usd_only)
