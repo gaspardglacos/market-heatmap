@@ -2052,3 +2052,84 @@ def test_tier2_legend_matches_the_scale_actually_in_use(tmp_path):
         assert win._legend_lo.text() == f"-{scale:.1f}pp"
     finally:
         win.close()
+
+
+def _tile_black_ratio(img, canvas, box) -> float:
+    """Fraction of sampled pixels inside a tile that are near-black."""
+    from PySide6.QtGui import QColor
+
+    z = canvas._zoom
+    r = box.rect
+    x0 = int(r.x * z + 3); y0 = int(r.y * z + 3)
+    x1 = int((r.x + r.w) * z - 3); y1 = int((r.y + r.h) * z - 3)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    dark = total = 0
+    for y in range(max(0, y0), min(img.height(), y1), 4):
+        for x in range(max(0, x0), min(img.width(), x1), 4):
+            c = QColor(img.pixel(x, y))
+            total += 1
+            if c.red() < 20 and c.green() < 20 and c.blue() < 20:
+                dark += 1
+    return dark / max(1, total)
+
+
+def test_tier2_alert_ring_does_not_blacken_later_tiles(tmp_path):
+    """BLOCKER regression: the ring "restored" the brush with SolidPattern,
+    which is a solid BLACK brush, so every tile painted after the first
+    alerting tile was filled black. 32-39 of 40 tiles went black at 1-3%.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        # A is large and alerting, so it is painted FIRST and poisons the rest.
+        items = [
+            AssetItem("Stocks:A", "A", "A", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, -9.0, -9.0, None, None, None, None, 10e12),
+            AssetItem("Stocks:B", "B", "B", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, 1.0, 1.0, None, None, None, None, 5e12),
+            AssetItem("Stocks:C", "C", "C", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, 1.5, 1.5, None, None, None, None, 4e12),
+            AssetItem("Stocks:D", "D", "D", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, 2.0, 2.0, None, None, None, None, 3e12),
+        ]
+        win.load_snapshot_for_test(items, "LIVE")
+        win.show()
+        app.processEvents()
+
+        win._set_alert_threshold(3.0)
+        win.canvas.repaint()
+        app.processEvents()
+        assert "Stocks:A" in win.canvas._alert_ids
+
+        img = win.canvas.grab().toImage()
+        for tb in win.canvas._layout.tiles:
+            ratio = _tile_black_ratio(img, win.canvas, tb)
+            assert ratio < 0.15, (
+                f"tile {tb.item.ticker} is {ratio:.0%} black after enabling alerts"
+            )
+    finally:
+        win.close()
+
+
+def test_tier2_star_and_ring_leave_the_fill_intact(tmp_path):
+    """A tile that is both starred and alerting must keep its real fill."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        win._toggle_watch(_tier2_items()[1])  # Y, which alerts at 5%
+        win._set_alert_threshold(3.0)
+        win.canvas.repaint()
+        app.processEvents()
+
+        img = win.canvas.grab().toImage()
+        for tb in win.canvas._layout.tiles:
+            ratio = _tile_black_ratio(img, win.canvas, tb)
+            assert ratio < 0.15, f"tile {tb.item.ticker} is {ratio:.0%} black"
+    finally:
+        win.close()

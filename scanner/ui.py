@@ -1732,6 +1732,7 @@ class TreemapCanvas(QWidget):
 
             # Alert ring: an inset outline for moves beyond the threshold.
             if tb.item.id in self._alert_ids and tw >= 6 and th >= 6:
+                painter.save()
                 painter.setPen(_PEN_ALERT)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 inset = 1.5
@@ -1743,7 +1744,7 @@ class TreemapCanvas(QWidget):
                         max(0.0, th - inset * 2),
                     )
                 )
-                painter.setBrush(Qt.BrushStyle.SolidPattern)
+                painter.restore()
 
             if tw >= 24 and th >= 14:
                 self._draw_tile_text_fast(
@@ -2550,6 +2551,12 @@ class MainWindow(QMainWindow):
         self._groups_layout.setSpacing(2)
         self._groups_layout.addStretch(1)
         scroll.setWidget(self._groups_container)
+        # The list is the tallest flexible element, so it silently absorbed the
+        # entire shortfall once the new sections were added (290px -> 104px at
+        # 1600x907). A floor keeps it usable while still letting it grow on tall
+        # windows; the sidebar's own scroll area handles the rest.
+        scroll.setMinimumHeight(150)
+        scroll.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         sb_layout.addWidget(scroll, 1)
 
         # Bottom timeframe dropdown (matches Finviz "1-Day Performance" select)
