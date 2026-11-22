@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import threading
 import time
@@ -900,6 +901,7 @@ class TreemapCanvas(QWidget):
         size_mode: SizeMode,
         timeframe: Timeframe,
         empty_message: str | None = None,
+        has_source_data: bool = False,
     ) -> None:
         self._items = items
         self._size_mode = size_mode
@@ -909,7 +911,10 @@ class TreemapCanvas(QWidget):
         # Only real data ends the loading screen. Restoring saved settings
         # (size mode / timeframe) repaints an empty canvas during __init__,
         # which must not kill the startup spinner or its progress bar.
-        if items:
+        # ``has_source_data`` separates "the feed is empty" from "a filter hid
+        # everything": the latter must end loading too, or a persisted
+        # watch_only with an empty watchlist leaves the spinner turning forever.
+        if items or has_source_data:
             if self._loading:
                 self.set_loading(False)
             self._loading_progress = None
@@ -1038,7 +1043,7 @@ class TreemapCanvas(QWidget):
                 rel = self._relative_pct(
                     tb.item, tb.item.pct_for(tf), averages
                 )
-                if rel is not None:
+                if rel is not None and math.isfinite(rel):
                     spread = max(spread, abs(rel))
             scale = max(RELATIVE_COLOR_FLOOR, spread)
         self._last_relative_scale = scale if color_mode is ColorMode.RELATIVE_SECTOR else None
@@ -1267,7 +1272,10 @@ class TreemapCanvas(QWidget):
         counts: dict[tuple[AssetCategory, str], int] = {}
         for item in source:
             pct = item.pct_for(tf)
-            if pct is None:
+            # Non-finite values must be excluded, not averaged in: a single inf
+            # or nan makes the mean non-finite, which then renders EVERY healthy
+            # tile in that sector as unknown grey.
+            if pct is None or not math.isfinite(pct):
                 continue
             key = (item.category, item.group)
             totals[key] = totals.get(key, 0.0) + pct
@@ -1379,6 +1387,10 @@ class TreemapCanvas(QWidget):
     # Zero click popups/charts; drag pans when zoomed in
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            # Reset per press, not only inside the zoom>1 branch: a drag at
+            # zoom>1 followed by reset_zoom used to leave this stuck True, which
+            # silently disabled double-click-to-open for the rest of the session.
+            self._drag_moved = False
             # A click on a group header toggles that group's pin. Headers are
             # above the tiles, so this is checked before drag handling.
             header = self._group_header_at(event.position())
@@ -1398,7 +1410,6 @@ class TreemapCanvas(QWidget):
                     return
             if self._zoom > 1.0:
                 self._drag_active = True
-                self._drag_moved = False
                 self._drag_last_pos = event.position()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
         event.accept()
@@ -3054,8 +3065,6 @@ class MainWindow(QMainWindow):
         self.color_pct_btn.setChecked(mode is ColorMode.PERCENT)
         self.color_sector_btn.setChecked(mode is ColorMode.RELATIVE_SECTOR)
         self.canvas.set_color_mode(mode)
-        # The legend describes the scale, which differs between modes.
-        self._refresh_legend_labels(self._filter_state.timeframe)
         self._apply_filters()
 
     def _set_alert_threshold(self, threshold: float | None) -> None:
@@ -3629,7 +3638,12 @@ class MainWindow(QMainWindow):
             self._filter_state.size_mode,
             self._filter_state.timeframe,
             empty_message=empty_msg,
+            has_source_data=bool(self._all_items),
         )
+        # After set_data, because the derived relative window is only known once
+        # the canvas has recomputed. Labelling before this made the legend always
+        # describe the previous render.
+        self._refresh_legend_labels(self._filter_state.timeframe)
 
         gainers = sum(
             1 for i in visible if (i.pct_for(self._filter_state.timeframe) or 0.0) > 0.0

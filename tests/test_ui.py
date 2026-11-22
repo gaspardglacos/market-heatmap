@@ -1909,3 +1909,146 @@ def test_tier2_percent_mode_is_unchanged_by_the_new_option(tmp_path):
             assert (c.red(), c.green(), c.blue()) == expected
     finally:
         win.close()
+
+
+def test_tier2_loading_ends_when_a_filter_hides_everything(tmp_path):
+    """A persisted watch_only with an empty watchlist used to leave the startup
+    spinner turning forever, because set_data only cleared _loading when the
+    filtered list was non-empty."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/watch_only", "true")
+    s.setValue("v1/watchlist", [])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        assert win.canvas._layout.tiles == []
+        assert win.canvas._loading is False, "spinner never ended"
+        assert "watchlist" in win.canvas._status_overlay.lower()
+    finally:
+        win.close()
+
+
+def test_tier2_restoring_settings_does_not_end_loading_early(tmp_path):
+    """The startup spinner must survive the empty repaints during __init__."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        # No snapshot yet: still loading, because no source data has arrived.
+        assert win.canvas._loading is True
+    finally:
+        win.close()
+
+
+def test_tier2_double_click_survives_drag_then_reset_zoom(tmp_path):
+    """Regression: _drag_moved was only reset inside the zoom>1 branch of
+    mousePressEvent, so dragging at zoom>1 then resetting zoom left it stuck
+    True and silently disabled double-click-to-open for the rest of the session.
+    """
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        c = win.canvas
+
+        # Simulate a drag at zoom > 1.
+        c.zoom_toward(2.0)
+        app.processEvents()
+        c._drag_active = True
+        c._drag_last_pos = QPointF(100, 100)
+        c._drag_moved = True
+        c.mouseReleaseEvent(QMouseEvent(
+            QEvent.Type.MouseButtonRelease, QPointF(120, 120),
+            c.mapToGlobal(QPointF(120, 120).toPoint()),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ))
+        c.reset_zoom()
+        app.processEvents()
+
+        opened: list[str] = []
+        c.asset_activated.connect(lambda it: opened.append(it.ticker))
+        tb = c._layout.tiles[0]
+        pos = QPointF(tb.rect.x + tb.rect.w / 2, tb.rect.y + tb.rect.h / 2)
+        c.mousePressEvent(QMouseEvent(
+            QEvent.Type.MouseButtonPress, pos, c.mapToGlobal(pos.toPoint()),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ))
+        c.mouseDoubleClickEvent(QMouseEvent(
+            QEvent.Type.MouseButtonDblClick, pos, c.mapToGlobal(pos.toPoint()),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        ))
+        assert opened, "double-click stopped opening pages after a drag + reset"
+    finally:
+        win.close()
+
+
+def test_tier2_non_finite_pct_cannot_poison_the_sector_baseline(tmp_path):
+    """One inf made the sector mean non-finite, which rendered every healthy
+    tile in that sector as unknown grey."""
+    import math
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        items = [
+            AssetItem("Stocks:BAD", "BAD", "Bad", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, math.inf, math.inf, None, None, None, None, 9e12),
+            AssetItem("Stocks:OK1", "OK1", "Ok1", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, 1.0, 1.0, None, None, None, None, 5e12),
+            AssetItem("Stocks:OK2", "OK2", "Ok2", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, 2.0, 2.0, None, None, None, None, 4e12),
+        ]
+        win.load_snapshot_for_test(items, "LIVE")
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        win.show()
+        app.processEvents()
+
+        avg = win.canvas._sector_averages()[(AssetCategory.STOCKS, "Alpha")]
+        assert abs(avg - 1.5) < 1e-9, f"average was poisoned: {avg}"
+        assert math.isfinite(win.canvas._last_relative_scale)
+        assert "inf" not in (win._legend_lo.text() + win._legend_hi.text())
+        # Healthy tiles must not fall back to the unknown-grey colour.
+        for tb, c, _, _ in win.canvas._tile_cache:
+            if tb.item.ticker in ("OK1", "OK2"):
+                assert (c.red(), c.green(), c.blue()) != (50, 54, 66)
+    finally:
+        win.close()
+
+
+def test_tier2_legend_matches_the_scale_actually_in_use(tmp_path):
+    """The legend used to be refreshed BEFORE the canvas recomputed, so it
+    always described the previous render."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
+        win.show()
+        app.processEvents()
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+
+        scale = win.canvas._last_relative_scale
+        assert scale is not None
+        assert win._legend_hi.text() == f"+{scale:.1f}pp", (
+            f"legend {win._legend_hi.text()} != scale {scale}"
+        )
+        assert win._legend_lo.text() == f"-{scale:.1f}pp"
+    finally:
+        win.close()
