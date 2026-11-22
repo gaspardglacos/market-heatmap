@@ -1358,3 +1358,105 @@ def test_tier1_adds_no_new_ui_surface(tmp_path):
         assert shown == {"A1", "A2", "B1", "B2"}
     finally:
         win.close()
+
+
+def test_tier1_partial_snapshot_keeps_a_valid_pin(tmp_path):
+    """A category absent from ONE snapshot must not be read as a dead group.
+
+    A feed can fail or still be opening on the first poll. Treating that
+    absence as "every group in it is dead" deleted a valid pin and then
+    persisted the loss, which is the same invisible blackout in reverse.
+    """
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", ["Indexes=Europe"])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        stocks_only = [
+            AssetItem("Stocks:A1", "A1", "A", AssetCategory.STOCKS, "Alpha", "",
+                      100.0, 1.0, 1.0, None, None, None, None, 5e12),
+        ]
+        win.load_snapshot_for_test(stocks_only, "LIVE")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {AssetCategory.INDEXES: "Europe"}, (
+            "valid pin was deleted because its category was missing"
+        )
+
+        # The satellite feed arrives: the pin still applies.
+        full = stocks_only + [
+            AssetItem("Indexes:DE40", "DE40", "D", AssetCategory.INDEXES, "Europe", "",
+                      1.0, 1.0, 1.0, None, None, None, None, 1e12),
+        ]
+        win.load_snapshot_for_test(full, "LIVE")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {AssetCategory.INDEXES: "Europe"}
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert "DE40" in shown, shown
+    finally:
+        win.close()
+
+
+def test_tier1_genuinely_dead_group_is_still_dropped(tmp_path):
+    """The self-heal must not become so lenient that it stops working."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", ["Stocks=Ghost"])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {}
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert shown == {"A1", "A2", "B1", "B2"}
+    finally:
+        win.close()
+
+
+def test_tier1_whitespace_group_name_round_trips_exactly(tmp_path):
+    """A group named "  Tech  " must not be stripped into a different name.
+
+    Stripping made the restored pin fail to match, so it survived the save and
+    then silently evaporated on the next restart.
+    """
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", ["Stocks=  Tech  "])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "  Tech  "}
+
+        items = [
+            AssetItem("Stocks:T1", "T1", "T", AssetCategory.STOCKS, "  Tech  ", "",
+                      100.0, 1.0, 1.0, None, None, None, None, 5e12),
+            AssetItem("Stocks:B1", "B1", "B", AssetCategory.STOCKS, "Other", "",
+                      100.0, 1.0, 1.0, None, None, None, None, 4e12),
+        ]
+        win.load_snapshot_for_test(items, "LIVE")
+        app.processEvents()
+        # The pin held rather than being healed away.
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "  Tech  "}
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert shown == {"T1"}, shown
+    finally:
+        win.close()
+
+
+def test_tier1_blank_group_is_still_rejected_verbatim_check(tmp_path):
+    """Whitespace-only groups are rejected, real ones are preserved."""
+    app = _app()
+    for raw, expected in (
+        (["Stocks="], {}),
+        (["Stocks=   "], {}),
+        (["Stocks=Alpha"], {AssetCategory.STOCKS: "Alpha"}),
+    ):
+        s = _fresh_settings(tmp_path)
+        s.setValue("v1/pinned_groups", raw)
+        s.sync()
+        win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+        try:
+            assert win._filter_state.pinned_groups == expected, (raw, win._filter_state.pinned_groups)
+        finally:
+            win.close()

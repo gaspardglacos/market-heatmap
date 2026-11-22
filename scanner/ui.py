@@ -2890,8 +2890,11 @@ class MainWindow(QMainWindow):
             for entry in pins_raw:
                 text = str(entry or "")
                 cat_txt, sep, group = text.partition("=")
-                group = group.strip()
-                if not sep or not group:
+                # Reject a blank group, but store the name VERBATIM: stripping
+                # it would stop a group whose real name has surrounding spaces
+                # from matching, so the pin would survive the save and then
+                # silently evaporate on the next restart.
+                if not sep or not group.strip():
                     continue
                 try:
                     pins[AssetCategory(cat_txt)] = group
@@ -3239,6 +3242,13 @@ class MainWindow(QMainWindow):
         row and map header that could unpin it are both built from live groups,
         so neither would exist. Without this the stale pin is also re-saved on
         every close, making the blackout permanent and invisible.
+
+        A category is only judged when this snapshot actually carries items for
+        it. A live category can be missing from a snapshot for mundane reasons —
+        a feed that failed or was still opening on the first poll — and treating
+        that absence as "every group in it is dead" would delete a perfectly
+        valid pin, then persist the loss on close. Absence of evidence is not
+        evidence of absence.
         """
         if not self._filter_state.pinned_groups or not self._all_items:
             return False
@@ -3248,7 +3258,7 @@ class MainWindow(QMainWindow):
         stale = [
             cat
             for cat, group in self._filter_state.pinned_groups.items()
-            if group not in live.get(cat, set())
+            if cat in live and group not in live[cat]
         ]
         for cat in stale:
             self._filter_state.pinned_groups.pop(cat, None)
