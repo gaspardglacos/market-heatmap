@@ -194,6 +194,9 @@ class MainWindow(QMainWindow):
         self._session_freezer = SessionFreezer(session_clock or DEFAULT_CLOCK)
         self._session_state: SessionState | None = None
 
+        self._worker: ScannerWorker | None = None
+        self._vol_worker: VolumeWorker | None = None
+
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
         # Restored pins must reach the canvas before the first snapshot, so the
@@ -204,8 +207,6 @@ class MainWindow(QMainWindow):
             self.canvas.set_alert_threshold(self._filter_state.alert_threshold)
         self.canvas.set_color_mode(self._filter_state.color_mode)
 
-        self._worker: ScannerWorker | None = None
-        self._vol_worker: VolumeWorker | None = None
         if start_worker:
             self._worker = ScannerWorker(
                 obscura_bin=obscura_bin,
@@ -214,18 +215,23 @@ class MainWindow(QMainWindow):
                 recycle_hours=recycle_hours,
             )
             self._worker.snapshot_ready.connect(self._on_snapshot)
+            self._worker.heartbeat_ready.connect(self._on_heartbeat)
             self._worker.status_changed.connect(self._on_status)
             self._worker.category_health_ready.connect(self._on_category_health)
             self._worker.startup_progress.connect(self._on_startup_progress)
             if verbose:
                 self._worker.status_changed.connect(self._verbose_status)
                 self._worker.snapshot_ready.connect(self._verbose_snapshot)
+                self._worker.heartbeat_ready.connect(self._verbose_status)
             if restored_categories is not None:
                 self._worker.set_enabled_categories(restored_categories)
             self._worker.start()
 
-            self._vol_worker = VolumeWorker(refresh_seconds=120.0)
+            self._vol_worker = VolumeWorker(refresh_seconds=300.0)
             self._vol_worker.volumes_ready.connect(self._on_volumes_ready)
+            self._vol_worker.set_active(
+                self._filter_state.size_mode == SizeMode.DOLLAR_VOLUME
+            )
             self._vol_worker.start()
 
     def _build_ui(self, poll_interval: float) -> None:
@@ -1407,6 +1413,8 @@ class MainWindow(QMainWindow):
         self.size_cap_btn.setChecked(mode == SizeMode.MARKET_CAP)
         self.size_eq_btn.setChecked(mode == SizeMode.EQUAL)
         self.size_dv_btn.setChecked(mode == SizeMode.DOLLAR_VOLUME)
+        if self._vol_worker is not None:
+            self._vol_worker.set_active(mode == SizeMode.DOLLAR_VOLUME)
         self._apply_filters()
 
     def _on_watch_only_toggled(self, checked: bool) -> None:
@@ -1862,8 +1870,14 @@ class MainWindow(QMainWindow):
     def _on_volumes_ready(self, vols: dict[str, float]) -> None:
         self._dollar_volumes.update(vols)
         self._all_items = self._merge_dollar_volumes(self._all_items)
-        if self._filter_state.size_mode == SizeMode.DOLLAR_VOLUME or self._all_items:
+        if self._filter_state.size_mode == SizeMode.DOLLAR_VOLUME:
             self._apply_filters()
+
+    def _on_heartbeat(self, status: str) -> None:
+        """Fast path when a poll tick confirmed zero price/pct changes across all feeds."""
+        self._last_update_str = time.strftime("%H:%M:%S")
+        self.status_label.setText(f"{status} · {self._last_update_str}")
+        self._refresh_session_state()
 
     def _on_snapshot(self, items: list[AssetItem], status: str) -> None:
         # Merge incoming items for enabled categories so hiding a category temporarily

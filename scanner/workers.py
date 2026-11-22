@@ -14,23 +14,49 @@ from scanner.volume_client import fetch_dollar_volumes
 
 
 class VolumeWorker(QThread):
-    """Background worker refreshing dollar volume via yfinance without blocking live price polling."""
+    """On-demand background worker refreshing dollar volume via yfinance.
+
+    Stays idle (zero network requests / zero bytes) unless activated by Dollar
+    Volume sizing mode, and uses exponential backoff on errors/empty replies so
+    rate limits or offline runs never trigger a 5-second retry storm.
+    """
 
     volumes_ready = Signal(dict)
 
-    def __init__(self, refresh_seconds: float = 120.0) -> None:
+    def __init__(self, refresh_seconds: float = 300.0) -> None:
         super().__init__()
         self._lock = threading.Lock()
-        self._refresh_seconds = max(30.0, refresh_seconds)
+        self._refresh_seconds = max(60.0, refresh_seconds)
         self._items: list[AssetItem] = []
         self._stop = False
+        self._active = False
         self._wake = threading.Event()
         self._has_initial = False
+        self._next_fetch_at = 0.0
+        self._fail_streak = 0
+
+    def set_active(self, active: bool) -> None:
+        with self._lock:
+            was_active = self._active
+            self._active = active
+            should_wake = (
+                active
+                and not was_active
+                and bool(self._items)
+                and time.perf_counter() >= self._next_fetch_at
+            )
+        if should_wake:
+            self._wake.set()
 
     def submit_items(self, items: list[AssetItem]) -> None:
         with self._lock:
             self._items = list(items)
-            should_wake = not self._has_initial and bool(items)
+            should_wake = (
+                self._active
+                and not self._has_initial
+                and bool(items)
+                and time.perf_counter() >= self._next_fetch_at
+            )
         if should_wake:
             self._wake.set()
 
@@ -41,21 +67,42 @@ class VolumeWorker(QThread):
 
     def run(self) -> None:
         while True:
-            self._wake.wait(timeout=self._refresh_seconds)
+            with self._lock:
+                if self._stop:
+                    return
+                active = self._active
+                wait_s = (
+                    max(0.0, self._next_fetch_at - time.perf_counter())
+                    if active and self._next_fetch_at > 0.0
+                    else self._refresh_seconds
+                )
+            self._wake.wait(timeout=wait_s if active else 3600.0)
             self._wake.clear()
             with self._lock:
                 if self._stop:
                     return
+                if not self._active or time.perf_counter() < self._next_fetch_at:
+                    continue
                 items = list(self._items)
             if not items:
                 continue
+            vols: dict[str, float] = {}
             try:
                 vols = fetch_dollar_volumes(items)
-                if vols:
-                    self._has_initial = True
-                    self.volumes_ready.emit(vols)
             except Exception:
-                pass
+                vols = {}
+            now = time.perf_counter()
+            if vols:
+                with self._lock:
+                    self._has_initial = True
+                    self._fail_streak = 0
+                    self._next_fetch_at = now + self._refresh_seconds
+                self.volumes_ready.emit(vols)
+            else:
+                with self._lock:
+                    self._fail_streak += 1
+                    backoff = min(900.0, 120.0 * (2 ** (self._fail_streak - 1)))
+                    self._next_fetch_at = now + backoff
 
 
 def _remaining_wait(cycle_start: float, interval: float, now: float) -> float:
@@ -65,6 +112,7 @@ def _remaining_wait(cycle_start: float, interval: float, now: float) -> float:
 
 class ScannerWorker(QThread):
     snapshot_ready = Signal(list, str)
+    heartbeat_ready = Signal(str)
     status_changed = Signal(str)
     category_health_ready = Signal(dict)
     startup_progress = Signal(int, int)
@@ -109,6 +157,12 @@ class ScannerWorker(QThread):
 
     def _emit_startup_progress(self, opened: int, total: int) -> None:
         self.startup_progress.emit(opened, total)
+
+    def _emit_partial_snapshot(
+        self, items: list[AssetItem], status: str, health: dict
+    ) -> None:
+        self.snapshot_ready.emit(items, status)
+        self.category_health_ready.emit(health)
 
     def stop(self) -> None:
         with self._lock:
@@ -165,10 +219,15 @@ class ScannerWorker(QThread):
                 cycle_start = time.perf_counter()
                 if cats:
                     result = await self._client.poll_categories(
-                        cats, on_progress=self._emit_startup_progress
+                        cats,
+                        on_progress=self._emit_startup_progress,
+                        on_partial=self._emit_partial_snapshot,
                     )
                     if result.items:
-                        self.snapshot_ready.emit(result.items, result.status)
+                        if result.changed:
+                            self.snapshot_ready.emit(result.items, result.status)
+                        else:
+                            self.heartbeat_ready.emit(result.status)
                     else:
                         self.status_changed.emit(result.status)
                     self.category_health_ready.emit(result.health)

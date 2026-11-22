@@ -205,3 +205,91 @@ def test_progress_callback_reports_tab_readiness():
     # One milestone per tab, in completion order: 1..N of N
     assert [o for o, _ in events] == list(range(1, n_cats + 1))
     assert all(t == n_cats for _, t in events)
+
+
+def test_delta_extraction_handles_unchanged_and_treemap_price_updates():
+    client = TradingEconomicsClient()
+    tab = _mk_tab(AssetCategory.STOCKS, 0)
+    responses = [
+        # 1st call: full payload
+        {
+            "result": {
+                "result": {
+                    "value": {
+                        "full": [
+                            {
+                                "group": "Technology",
+                                "subgroup": "Semis",
+                                "ticker": "NVDA",
+                                "name": "Nvidia",
+                                "value": 5e12,
+                                "price": 110.0,
+                                "change": 10.0,
+                                "p_change": 10.0,
+                                "live_pct": "+10.00%",
+                                "url": "/nvda:us",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        # 2nd call: unchanged (~7 bytes)
+        {"result": {"result": {"value": {"u": 1}}}},
+        # 3rd call: single ticker delta
+        {"result": {"result": {"value": {"d": [["NVDA", "+15.00%"]]}}}},
+    ]
+    call_idx = 0
+
+    async def fake_call(method, params=None, session_id=None):
+        nonlocal call_idx
+        resp = responses[call_idx]
+        call_idx += 1
+        return resp
+
+    client.call = fake_call  # type: ignore[method-assign]
+
+    items1 = asyncio.run(client._extract_tab(tab))
+    assert len(items1) == 1 and items1[0].pct_1d == 10.0 and tab.last_changed is True
+
+    items2 = asyncio.run(client._extract_tab(tab))
+    assert items2 is items1 and tab.last_changed is False
+
+    items3 = asyncio.run(client._extract_tab(tab))
+    assert tab.last_changed is True
+    assert items3[0].pct_1d == 15.0
+    # prev_close = 110 / 1.10 = 100.0 -> new price = 115.0, change = 15.0
+    assert abs((items3[0].price or 0.0) - 115.0) < 1e-6
+    assert abs((items3[0].change or 0.0) - 15.0) < 1e-6
+
+
+def test_partial_startup_callback_streams_fast_tabs_before_slow_ones():
+    client = TradingEconomicsClient()
+    client.next_recycle_at = float("inf")
+    client.is_alive = lambda: True  # type: ignore[method-assign]
+
+    async def fake_open(cat: AssetCategory) -> CategoryTab:
+        await asyncio.sleep(0.02 if cat is AssetCategory.STOCKS else 0.15)
+        return _mk_tab(cat, 0)
+
+    extract_calls: list[AssetCategory] = []
+
+    async def fake_extract(tab: CategoryTab) -> list[AssetItem]:
+        extract_calls.append(tab.category)
+        return _mk_items(tab.category, 1)
+
+    client._open_category_tab = fake_open  # type: ignore[method-assign]
+    client._extract_tab = fake_extract  # type: ignore[method-assign]
+
+    partials: list[tuple[list[AssetItem], str]] = []
+    res = asyncio.run(
+        client.poll_categories(
+            {AssetCategory.STOCKS, AssetCategory.BONDS},
+            on_partial=lambda items, st, _h: partials.append((items, st)),
+        )
+    )
+    assert len(partials) == 1
+    assert partials[0][0][0].category is AssetCategory.STOCKS
+    assert len(res.items) == 2
+    # Each tab extracted exactly once (no double extraction in Phase B)
+    assert len(extract_calls) == 2

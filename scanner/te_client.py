@@ -2,17 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
+import gzip
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import random
 import re
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+import zlib
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from scanner.models import AssetCategory, AssetItem, G8_CURRENCIES, G8_CURRENCY_NAMES
 
@@ -156,6 +162,7 @@ _COMMODITY_TICKERS: dict[str, str] = {
 }
 
 BLOCKED_AD_TRACKER_PATTERNS = [
+    # Ads & tracking
     "*googlesyndication*",
     "*doubleclick*",
     "*prebid*",
@@ -166,7 +173,144 @@ BLOCKED_AD_TRACKER_PATTERNS = [
     "*fundingchoicesmessages*",
     "*adsafeprotected*",
     "*criteo*",
+    "*clarity.ms*",
+    "*hotjar*",
+    "*facebook*",
+    "*twitter*",
+    "*linkedin*",
+    # Non-data presentation assets (CSS, images, fonts, video, UI widgets)
+    "*.css",
+    "*.css?*",
+    "*.png",
+    "*.png?*",
+    "*.jpg",
+    "*.jpg?*",
+    "*.jpeg",
+    "*.jpeg?*",
+    "*.gif",
+    "*.gif?*",
+    "*.webp",
+    "*.webp?*",
+    "*.svg",
+    "*.svg?*",
+    "*.ico",
+    "*.ico?*",
+    "*.woff",
+    "*.woff?*",
+    "*.woff2",
+    "*.woff2?*",
+    "*.ttf",
+    "*.ttf?*",
+    "*.eot",
+    "*.eot?*",
+    "*.mp4*",
+    "*.webm*",
+    "*fonts.googleapis.com*",
+    "*fonts.gstatic.com*",
+    "*te-mini-chart-preview*",
+    "*bootstrap*",
+    "*charts-api.tradingeconomics.com*",
 ]
+
+# Immutable public CDN JS libraries shared across all 6 Trading Economics tabs.
+# Cached once (with gzip download + disk persistence) and served via CDP Fetch
+# so tabs 2..6 and renewals transfer 0 bytes for ~7 MB of static scripts.
+STATIC_ASSET_FETCH_PATTERNS = [
+    {"urlPattern": "*d3fy651gv2fhd3.cloudfront.net/js/*", "requestStage": "Request"},
+    {"urlPattern": "*d2bkl1xeetjryo.cloudfront.net/te-treemap-d3.js*", "requestStage": "Request"},
+    {"urlPattern": "*cdnjs.cloudflare.com/ajax/libs/jquery/*", "requestStage": "Request"},
+]
+
+_ASSET_CACHE_TTL_S = 7 * 24 * 3600.0
+
+
+class _StaticAssetCache:
+    """In-memory + on-disk cache with in-flight deduplication for immutable CDN JS."""
+
+    def __init__(self, cache_dir: Path | None = None) -> None:
+        self._dir = cache_dir or (Path(tempfile.gettempdir()) / "obscura_scanner_cdn_cache")
+        self._mem: dict[str, str] = {}  # url -> base64 body
+        self._inflight: dict[str, asyncio.Future[str]] = {}
+
+    def _disk_path(self, url: str) -> Path:
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+        return self._dir / f"{digest}.js"
+
+    def _read_disk(self, url: str) -> str | None:
+        p = self._disk_path(url)
+        try:
+            st = p.stat()
+            if (time.time() - st.st_mtime) > _ASSET_CACHE_TTL_S or st.st_size <= 0:
+                return None
+            return base64.b64encode(p.read_bytes()).decode("ascii")
+        except OSError:
+            return None
+
+    def _write_disk(self, url: str, raw: bytes) -> None:
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            p = self._disk_path(url)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(raw)
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _download_sync(url: str) -> bytes:
+        req = Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        with urlopen(req, timeout=8.0) as resp:
+            data = resp.read()
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in enc:
+                return gzip.decompress(data)
+            if "deflate" in enc:
+                try:
+                    return zlib.decompress(data)
+                except zlib.error:
+                    return zlib.decompress(data, -zlib.MAX_WBITS)
+            return data
+
+    async def get_base64(self, url: str) -> str:
+        cached = self._mem.get(url)
+        if cached is not None:
+            return cached
+
+        disk = self._read_disk(url)
+        if disk is not None:
+            self._mem[url] = disk
+            return disk
+
+        existing = self._inflight.get(url)
+        if existing is not None:
+            return await existing
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        self._inflight[url] = fut
+        try:
+            raw = await asyncio.to_thread(self._download_sync, url)
+            b64 = base64.b64encode(raw).decode("ascii")
+            self._mem[url] = b64
+            self._write_disk(url, raw)
+            if not fut.done():
+                fut.set_result(b64)
+            return b64
+        except Exception as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            self._inflight.pop(url, None)
+
+
+_SHARED_ASSET_CACHE = _StaticAssetCache()
 
 COUNTRY_SHORT_CODES: dict[str, str] = {
     "United States": "US",
@@ -850,6 +994,390 @@ COMMODITIES_EXTRACT_JS = r"""
 })()
 """
 
+# Delta-aware, layout-free (textContent) extractors used on steady-state polls.
+# First call returns {"full": ...} and stores fingerprints in window.__tePrev;
+# subsequent polls return {"u": 1} (~7 bytes) when unchanged or compact deltas.
+TREEMAP_DELTA_JS = r"""
+(() => {
+  const gs = document.querySelectorAll('svg g');
+  const prev = window.__tePrev;
+  if (prev && prev.n === gs.length) {
+    const map = prev.m;
+    const d = [];
+    let miss = false;
+    for (let i = 0; i < gs.length; i++) {
+      const g = gs[i];
+      const node = g.__data__;
+      const data = node && node.data;
+      if (!data || !data.ticker) continue;
+      const ticker = data.ticker;
+      if (!(ticker in map)) { miss = true; break; }
+      const texts = g.getElementsByTagName('text');
+      const livePct = texts.length >= 2 ? texts[1].textContent.trim() : '';
+      if (map[ticker] !== livePct) {
+        map[ticker] = livePct;
+        d.push([ticker, livePct]);
+      }
+    }
+    if (!miss) {
+      return d.length ? { d } : { u: 1 };
+    }
+  }
+  const out = [];
+  const map = Object.create(null);
+  for (let i = 0; i < gs.length; i++) {
+    const g = gs[i];
+    const node = g.__data__;
+    const d = node && node.data;
+    if (!d || !d.ticker) continue;
+    let group = '';
+    let subgroup = '';
+    const p1 = node.parent && node.parent.data && node.parent.data.name;
+    const p2 = node.parent && node.parent.parent && node.parent.parent.data && node.parent.parent.data.name;
+    if (p2 && p2 !== '_root_') {
+      group = p2;
+      subgroup = (p1 && p1 !== '_root_') ? p1 : '';
+    } else if (p1 && p1 !== '_root_') {
+      group = p1;
+    }
+    const texts = g.getElementsByTagName('text');
+    const livePct = texts.length >= 2 ? texts[1].textContent.trim() : '';
+    const needTitle = !livePct || d.price == null || d.monthly == null || d.ytd == null;
+    const titleEl = needTitle ? g.querySelector('title') : null;
+    map[d.ticker] = livePct;
+    out.push({
+      group,
+      subgroup,
+      ticker: d.ticker,
+      name: d.name,
+      value: d.value,
+      price: d.price,
+      change: d.change,
+      p_change: d.p_change,
+      weekly: d.weekly,
+      monthly: d.monthly,
+      ytd: d.ytd,
+      yoy: d.yoy,
+      url: d.url,
+      live_pct: livePct,
+      title_text: titleEl ? titleEl.textContent : ''
+    });
+  }
+  window.__tePrev = { n: gs.length, m: map };
+  return { full: out };
+})()
+"""
+
+BONDS_DELTA_JS = r"""
+(() => {
+  const tables = document.querySelectorAll('table');
+  const prev = window.__tePrev;
+  const sigs = Object.create(null);
+  const full = [];
+  const delta = [];
+  let rowCount = 0;
+  let allKnown = !!prev;
+
+  for (let t = 0; t < tables.length; t++) {
+    const tbl = tables[t];
+    const ths = tbl.querySelectorAll('thead th');
+    const region = ths.length >= 2 ? ths[1].textContent.trim() : 'Sovereign';
+    const trs = tbl.querySelectorAll('tbody tr');
+    const rows = [];
+    const drows = [];
+    for (let i = 0; i < trs.length; i++) {
+      const tr = trs[i];
+      const tds = tr.querySelectorAll('td');
+      if (tds.length < 8) continue;
+      const symbol = tr.getAttribute('data-symbol') || '';
+      const country = tds[1].textContent.trim();
+      if (!country) continue;
+      const yld = tds[2].textContent.trim();
+      const chg = tds[3].textContent.trim();
+      const key = region + '|' + (symbol || country);
+      const sig = yld + '|' + chg;
+      sigs[key] = sig;
+      rowCount++;
+      const changed = !prev || prev.m[key] !== sig;
+      if (prev && !(key in prev.m)) allKnown = false;
+      if (!prev || changed) {
+        const anchor = tr.querySelector('a');
+        const obj = {
+          symbol,
+          country,
+          yield: yld,
+          chg,
+          weekly: tds[4].textContent.trim(),
+          monthly: tds[5].textContent.trim(),
+          ytd: tds[6].textContent.trim(),
+          yoy: tds[7].textContent.trim(),
+          url: anchor ? (anchor.getAttribute('href') || '') : ''
+        };
+        if (prev) drows.push(obj);
+        else rows.push(obj);
+      }
+    }
+    if (!prev && rows.length) full.push({ region, rows });
+    else if (prev && drows.length) delta.push({ region, rows: drows });
+  }
+
+  if (prev && allKnown && prev.n === rowCount) {
+    prev.m = sigs;
+    return delta.length ? { d: delta } : { u: 1 };
+  }
+  window.__tePrev = null;
+  if (!prev) {
+    window.__tePrev = { n: rowCount, m: sigs };
+    return { full };
+  }
+  // Row topology changed; rebuild full snapshot on next pass cleanly
+  const rebuild = [];
+  for (let t = 0; t < tables.length; t++) {
+    const tbl = tables[t];
+    const ths = tbl.querySelectorAll('thead th');
+    const region = ths.length >= 2 ? ths[1].textContent.trim() : 'Sovereign';
+    const rows = [];
+    const trs = tbl.querySelectorAll('tbody tr');
+    for (let i = 0; i < trs.length; i++) {
+      const tr = trs[i];
+      const tds = tr.querySelectorAll('td');
+      if (tds.length < 8) continue;
+      const anchor = tr.querySelector('a');
+      rows.push({
+        symbol: tr.getAttribute('data-symbol') || '',
+        country: tds[1].textContent.trim(),
+        yield: tds[2].textContent.trim(),
+        chg: tds[3].textContent.trim(),
+        weekly: tds[4].textContent.trim(),
+        monthly: tds[5].textContent.trim(),
+        ytd: tds[6].textContent.trim(),
+        yoy: tds[7].textContent.trim(),
+        url: anchor ? (anchor.getAttribute('href') || '') : ''
+      });
+    }
+    if (rows.length) rebuild.push({ region, rows });
+  }
+  window.__tePrev = { n: rowCount, m: sigs };
+  return { full: rebuild };
+})()
+"""
+
+CURRENCIES_DELTA_JS = r"""
+(() => {
+  const G8_MAJORS = {
+    EURUSD: 1, GBPUSD: 1, AUDUSD: 1, NZDUSD: 1, USDCAD: 1, USDCHF: 1, USDJPY: 1
+  };
+  const tables = document.querySelectorAll('table');
+  const rows = [];
+  const seen = Object.create(null);
+  let sig = '';
+
+  for (let t = 0; t < tables.length; t++) {
+    const tbl = tables[t];
+    const colMap = {};
+    let col = 0;
+    const hdrRow = tbl.querySelector('thead tr');
+    const ths = hdrRow ? hdrRow.querySelectorAll('th') : tbl.querySelectorAll('thead th');
+    for (let i = 0; i < ths.length; i++) {
+      const th = ths[i];
+      const label = th.textContent.trim().toLowerCase();
+      if (label && !(label in colMap)) colMap[label] = col;
+      const span = parseInt(th.getAttribute('colspan') || '1', 10);
+      col += (Number.isFinite(span) && span > 0) ? span : 1;
+    }
+    const idxPrice = ('price' in colMap) ? colMap['price'] : -1;
+    if (idxPrice < 0) continue;
+    const idxChg = ('chg' in colMap) ? colMap['chg'] : -1;
+    const idxPct = ('%chg' in colMap) ? colMap['%chg'] : (('%' in colMap) ? colMap['%'] : -1);
+    const idxWeekly = ('weekly' in colMap) ? colMap['weekly'] : -1;
+    const idxMonthly = ('monthly' in colMap) ? colMap['monthly'] : -1;
+    const idxYtd = ('ytd' in colMap) ? colMap['ytd'] : -1;
+    const idxYoy = ('yoy' in colMap) ? colMap['yoy'] : -1;
+
+    const trs = tbl.querySelectorAll('tbody tr');
+    for (let i = 0; i < trs.length; i++) {
+      const tr = trs[i];
+      const symRaw = tr.getAttribute('data-symbol') || '';
+      const symCode = symRaw.split(':')[0].replace(/[/ ]/g, '').toUpperCase();
+      const tds = tr.querySelectorAll('td');
+      if (tds.length <= idxPrice) continue;
+      let code = (symCode.length === 6) ? symCode : '';
+      let pairTd = null;
+      let anchor = null;
+      let pairText = '';
+      if (!code) {
+        pairTd = idxPrice > 0 ? tds[idxPrice - 1] : null;
+        anchor = (pairTd && pairTd.querySelector('a')) || tr.querySelector('a');
+        pairText = (anchor ? anchor.textContent : (pairTd ? pairTd.textContent : '')).trim();
+        code = pairText.replace(/[/ ]/g, '').toUpperCase();
+      }
+      if (!G8_MAJORS[code] || seen[code]) continue;
+      seen[code] = 1;
+      if (!anchor) {
+        pairTd = idxPrice > 0 ? tds[idxPrice - 1] : null;
+        anchor = (pairTd && pairTd.querySelector('a')) || tr.querySelector('a');
+        pairText = (anchor ? anchor.textContent : code).trim();
+      }
+      const cell = (k) => (k >= 0 && k < tds.length ? tds[k].textContent.trim() : '');
+      const price = cell(idxPrice);
+      const chg = cell(idxChg);
+      const pct = cell(idxPct);
+      const weekly = cell(idxWeekly);
+      const monthly = cell(idxMonthly);
+      const ytd = cell(idxYtd);
+      const yoy = cell(idxYoy);
+      sig += code + ':' + price + '|' + chg + '|' + pct + '|' + weekly + ';';
+      rows.push({
+        symbol: symRaw,
+        pair: pairText,
+        price,
+        chg,
+        pct,
+        weekly,
+        monthly,
+        ytd,
+        yoy,
+        url: anchor ? (anchor.getAttribute('href') || '') : ''
+      });
+    }
+  }
+  if (window.__tePrev && window.__tePrev === sig && rows.length > 0) {
+    return { u: 1 };
+  }
+  window.__tePrev = sig;
+  return { full: rows.length ? [{ rows }] : [] };
+})()
+"""
+
+COMMODITIES_DELTA_JS = r"""
+(() => {
+  const SKIP = { index: 1, electricity: 1 };
+  const tables = document.querySelectorAll('table');
+  const prev = window.__tePrev;
+  const sigs = Object.create(null);
+  const full = [];
+  const delta = [];
+  let rowCount = 0;
+  let allKnown = !!prev;
+
+  const extractNameUnit = (nameTd) => {
+    const anchor = nameTd ? nameTd.querySelector('a') : null;
+    const name = (anchor ? anchor.textContent : '').replace(/\s+/g, ' ').trim();
+    const unitEl = nameTd ? nameTd.querySelector('div, small') : null;
+    let unit = unitEl ? unitEl.textContent.replace(/\s+/g, ' ').trim() : '';
+    if (!name || !unit) {
+      const lines = (nameTd ? nameTd.textContent : '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      const n2 = name || lines[0] || '';
+      if (!unit && lines.length > 1 && lines[lines.length - 1] !== n2) {
+        unit = lines[lines.length - 1];
+      }
+      return [n2, unit, anchor];
+    }
+    return [name, unit, anchor];
+  };
+
+  for (let t = 0; t < tables.length; t++) {
+    const tbl = tables[t];
+    const colMap = {};
+    const hdrEntries = [];
+    let col = 0;
+    const hdrRow = tbl.querySelector('thead tr');
+    const ths = hdrRow ? hdrRow.querySelectorAll('th') : tbl.querySelectorAll('thead th');
+    for (let i = 0; i < ths.length; i++) {
+      const th = ths[i];
+      const rawText = th.textContent.trim();
+      const label = rawText.toLowerCase();
+      hdrEntries.push({ col, text: rawText });
+      if (label && !(label in colMap)) colMap[label] = col;
+      const span = parseInt(th.getAttribute('colspan') || '1', 10);
+      col += (Number.isFinite(span) && span > 0) ? span : 1;
+    }
+    const idxPrice = ('price' in colMap) ? colMap['price'] : -1;
+    if (idxPrice < 0) continue;
+    const grpHdr = hdrEntries.find(e => e.col < idxPrice && e.text.length > 0);
+    const group = grpHdr ? grpHdr.text : 'Commodities';
+    if (SKIP[group.toLowerCase()]) continue;
+
+    const idxChg = ('chg' in colMap) ? colMap['chg'] : (('day' in colMap) ? colMap['day'] : -1);
+    const idxPct = ('%chg' in colMap) ? colMap['%chg'] : (('%' in colMap) ? colMap['%'] : -1);
+    const idxWeekly = ('weekly' in colMap) ? colMap['weekly'] : -1;
+    const idxMonthly = ('monthly' in colMap) ? colMap['monthly'] : -1;
+    const idxYtd = ('ytd' in colMap) ? colMap['ytd'] : -1;
+    const idxYoy = ('yoy' in colMap) ? colMap['yoy'] : -1;
+
+    const trs = tbl.querySelectorAll('tbody tr');
+    const rows = [];
+    const drows = [];
+    for (let i = 0; i < trs.length; i++) {
+      const tr = trs[i];
+      const rawTds = tr.querySelectorAll('td');
+      let cells = rawTds;
+      let hasSpan = false;
+      for (let j = 0; j < rawTds.length; j++) {
+        const sp = rawTds[j].getAttribute('colspan');
+        if (sp && sp !== '1') { hasSpan = true; break; }
+      }
+      if (hasSpan) {
+        cells = [];
+        for (let j = 0; j < rawTds.length; j++) {
+          const span = parseInt(rawTds[j].getAttribute('colspan') || '1', 10);
+          const cnt = (Number.isFinite(span) && span > 0) ? span : 1;
+          for (let k = 0; k < cnt; k++) cells.push(rawTds[j]);
+        }
+      }
+      if (cells.length <= idxPrice) continue;
+      const cell = (k) => (k >= 0 && k < cells.length ? cells[k].textContent.trim() : '');
+      const symbol = tr.getAttribute('data-symbol') || '';
+      const price = cell(idxPrice);
+      const chg = cell(idxChg);
+      const pct = cell(idxPct);
+      const key = group + '|' + (symbol || i);
+      const sig = price + '|' + chg + '|' + pct;
+      sigs[key] = sig;
+      rowCount++;
+      const changed = !prev || prev.m[key] !== sig;
+      if (prev && !(key in prev.m)) allKnown = false;
+      if (!prev || changed) {
+        const nameTd = idxPrice > 0 ? cells[idxPrice - 1] : cells[0];
+        const [name, unit, anchor] = extractNameUnit(nameTd);
+        const obj = {
+          symbol,
+          name,
+          unit,
+          price,
+          chg,
+          pct,
+          weekly: cell(idxWeekly),
+          monthly: cell(idxMonthly),
+          ytd: cell(idxYtd),
+          yoy: cell(idxYoy),
+          url: anchor ? (anchor.getAttribute('href') || '') : ''
+        };
+        if (prev) drows.push(obj);
+        else rows.push(obj);
+      }
+    }
+    if (!prev && rows.length) full.push({ group, rows });
+    else if (prev && drows.length) delta.push({ group, rows: drows });
+  }
+
+  if (prev && allKnown && prev.n === rowCount) {
+    prev.m = sigs;
+    return delta.length ? { d: delta } : { u: 1 };
+  }
+  window.__tePrev = null;
+  if (!prev) {
+    window.__tePrev = { n: rowCount, m: sigs };
+    return { full };
+  }
+  // Topology changed: signal Python to reset cleanly by falling back to full extract
+  return { reset: 1 };
+})()
+"""
+
 
 def _is_te_critical_url(url: str) -> bool:
     try:
@@ -873,6 +1401,9 @@ class CategoryTab:
     rate_limited_status: int | None = None
     next_refresh_at: float = 0.0
     io_heartbeats: int = 0
+    cached_items: list[AssetItem] | None = None
+    cached_prev_close: dict[str, float] = field(default_factory=dict)
+    last_changed: bool = True
 
 
 @dataclass
@@ -893,6 +1424,7 @@ class PollResult:
     items: list[AssetItem]
     status: str
     health: dict[AssetCategory, CategoryHealth] = field(default_factory=dict)
+    changed: bool = True
 
 
 class TradingEconomicsClient:
@@ -904,11 +1436,13 @@ class TradingEconomicsClient:
         refresh_minutes: float = 45.0,
         recycle_hours: float = 6.0,
         stale_seconds: float = 60.0,
+        asset_cache: _StaticAssetCache | None = None,
     ) -> None:
         self.obscura_bin = obscura_bin
         self.refresh_minutes = refresh_minutes
         self.recycle_hours = recycle_hours
         self.stale_seconds = stale_seconds
+        self._asset_cache = asset_cache or _SHARED_ASSET_CACHE
 
         self.proc: subprocess.Popen[bytes] | None = None
         self.ready_path: str | None = None
@@ -919,6 +1453,8 @@ class TradingEconomicsClient:
         self._reader_task: asyncio.Task[None] | None = None
         self.tabs: dict[AssetCategory, CategoryTab] = {}
         self._tabs_by_sid: dict[str, CategoryTab] = {}
+        self._ws_io_rids: dict[tuple[str, str], bool] = {}
+        self._fetch_tasks: set[asyncio.Task[Any]] = set()
         self.started_at: float = 0.0
         self.next_recycle_at: float = float("inf")
         self._backoff_attempt: int = 0
@@ -990,10 +1526,50 @@ class TradingEconomicsClient:
             await asyncio.sleep(0.02)
         raise TimeoutError("Timed out waiting for Obscura CDP ready file")
 
+    async def _handle_fetch_paused(self, sid: str, params: dict[str, Any]) -> None:
+        rid = params.get("requestId")
+        if not rid:
+            return
+        url = (params.get("request") or {}).get("url", "")
+        try:
+            b64 = await self._asset_cache.get_base64(url)
+            await self.call(
+                "Fetch.fulfillRequest",
+                {
+                    "requestId": rid,
+                    "responseCode": 200,
+                    "responseHeaders": [
+                        {"name": "Content-Type", "value": "application/javascript; charset=utf-8"},
+                        {"name": "Access-Control-Allow-Origin", "value": "*"},
+                    ],
+                    "body": b64,
+                },
+                session_id=sid,
+            )
+        except Exception:
+            try:
+                await self.call("Fetch.continueRequest", {"requestId": rid}, session_id=sid)
+            except Exception:
+                pass
+
     async def _reader_loop(self) -> None:
         try:
             async for raw in self.ws:
-                msg = json.loads(raw)
+                # Pre-filter noisy CDP events (requestWillBeSent, dataReceived,
+                # loadingFinished) before invoking json.loads.
+                if isinstance(raw, bytes):
+                    raw_s = raw.decode("utf-8", errors="ignore")
+                else:
+                    raw_s = raw
+                if (
+                    '"id"' not in raw_s
+                    and "Fetch.requestPaused" not in raw_s
+                    and "Network.responseReceived" not in raw_s
+                    and "Network.webSocket" not in raw_s
+                ):
+                    continue
+
+                msg = json.loads(raw_s)
                 msg_id = msg.get("id")
                 if msg_id is not None and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
@@ -1006,8 +1582,15 @@ class TradingEconomicsClient:
                 if tab is None:
                     continue
 
-                if msg.get("method") == "Network.responseReceived":
-                    resp = msg.get("params", {}).get("response", {})
+                method = msg.get("method")
+                if method == "Fetch.requestPaused":
+                    task = asyncio.create_task(
+                        self._handle_fetch_paused(sid, msg.get("params") or {})
+                    )
+                    self._fetch_tasks.add(task)
+                    task.add_done_callback(self._fetch_tasks.discard)
+                elif method == "Network.responseReceived":
+                    resp = (msg.get("params") or {}).get("response") or {}
                     url = resp.get("url", "")
                     status = int(resp.get("status", 0) or 0)
                     if _is_te_critical_url(url):
@@ -1016,6 +1599,21 @@ class TradingEconomicsClient:
                         elif 200 <= status < 400 and _is_te_heartbeat_url(url):
                             tab.last_heartbeat_at = time.perf_counter()
                             tab.io_heartbeats += 1
+                elif method == "Network.webSocketCreated":
+                    p = msg.get("params") or {}
+                    url = p.get("url", "")
+                    rid = p.get("requestId", "")
+                    if rid and _is_te_heartbeat_url(url):
+                        self._ws_io_rids[(sid, rid)] = True
+                elif method == "Network.webSocketFrameReceived":
+                    rid = (msg.get("params") or {}).get("requestId", "")
+                    if rid and self._ws_io_rids.get((sid, rid)):
+                        tab.last_heartbeat_at = time.perf_counter()
+                        tab.io_heartbeats += 1
+                elif method == "Network.webSocketClosed":
+                    rid = (msg.get("params") or {}).get("requestId", "")
+                    if rid:
+                        self._ws_io_rids.pop((sid, rid), None)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1076,14 +1674,27 @@ class TradingEconomicsClient:
         self._tabs_by_sid[session_id] = tab
 
         try:
-            await self.call("Page.enable", session_id=session_id)
-            await self.call("Runtime.enable", session_id=session_id)
-            await self.call("Network.enable", session_id=session_id)
-            await self.call(
-                "Network.setBlockedURLs",
-                {"urls": BLOCKED_AD_TRACKER_PATTERNS},
-                session_id=session_id,
-            )
+            # Skip unused Page.enable / Runtime.enable domains to cut event chatter;
+            # batch Network + BlockedURLs + immutable CDN Fetch cache in 1 round-trip.
+            setup_calls = [
+                self.call("Network.enable", session_id=session_id),
+                self.call(
+                    "Network.setBlockedURLs",
+                    {"urls": BLOCKED_AD_TRACKER_PATTERNS},
+                    session_id=session_id,
+                ),
+            ]
+            await asyncio.gather(*setup_calls)
+            fetch_enabled = False
+            try:
+                await self.call(
+                    "Fetch.enable",
+                    {"patterns": STATIC_ASSET_FETCH_PATTERNS},
+                    session_id=session_id,
+                )
+                fetch_enabled = True
+            except Exception:
+                pass
 
             await asyncio.wait_for(
                 self.call("Page.navigate", {"url": url}, session_id=session_id),
@@ -1092,13 +1703,12 @@ class TradingEconomicsClient:
             if tab.rate_limited_status is not None:
                 raise RuntimeError(f"HTTP {tab.rate_limited_status} from {url}")
 
-            # Wait briefly for D3 SVG or table rows to finish rendering. Opens now
-            # run concurrently, so this patience costs max(one page), not the sum.
+            # Wait for table rows or populated D3 nodes (no blind post-ready sleep).
             ready_js = (
                 "document.querySelectorAll('table tbody tr[data-symbol]').length > 0"
                 if category
                 in (AssetCategory.BONDS, AssetCategory.CURRENCIES, AssetCategory.COMMODITIES)
-                else "document.querySelectorAll('svg g').length > 5"
+                else "(() => { const gs = document.querySelectorAll('svg g'); if (gs.length <= 5) return false; for (let i = 0; i < gs.length; i++) { const d = gs[i].__data__ && gs[i].__data__.data; if (d && d.ticker) return true; } return false; })()"
             )
             deadline = time.perf_counter() + 15.0
             while time.perf_counter() < deadline:
@@ -1110,10 +1720,13 @@ class TradingEconomicsClient:
                     session_id=session_id,
                 )
                 if ev.get("result", {}).get("result", {}).get("value") is True:
-                    # Give io.min.js a brief moment to connect and populate initial ticks
-                    await asyncio.sleep(0.5)
+                    if fetch_enabled:
+                        try:
+                            await self.call("Fetch.disable", session_id=session_id)
+                        except Exception:
+                            pass
                     return tab
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.05)
             raise TimeoutError(f"Timed out waiting for {category.value} content on {url}")
         except Exception:
             await self._close_tab(tab)
@@ -1121,6 +1734,8 @@ class TradingEconomicsClient:
 
     async def _close_tab(self, tab: CategoryTab) -> None:
         self._tabs_by_sid.pop(tab.session_id, None)
+        for key in [k for k in self._ws_io_rids if k[0] == tab.session_id]:
+            self._ws_io_rids.pop(key, None)
         if self.is_alive():
             try:
                 await asyncio.wait_for(
@@ -1130,15 +1745,76 @@ class TradingEconomicsClient:
             except Exception:
                 pass
 
+    @staticmethod
+    def _record_prev_close(tab: CategoryTab, items: list[AssetItem]) -> None:
+        prev_map: dict[str, float] = {}
+        for it in items:
+            if (
+                it.price is not None
+                and it.pct_1d is not None
+                and abs(1.0 + it.pct_1d / 100.0) > 1e-6
+            ):
+                prev_map[it.ticker] = it.price / (1.0 + it.pct_1d / 100.0)
+        tab.cached_prev_close = prev_map
+
+    @staticmethod
+    def _apply_treemap_delta(tab: CategoryTab, deltas: list[list[Any]]) -> list[AssetItem]:
+        assert tab.cached_items is not None
+        updates: dict[str, float | None] = {}
+        for pair in deltas:
+            if isinstance(pair, list) and len(pair) >= 2:
+                updates[str(pair[0])] = _finite(parse_number(pair[1]))
+        if not updates:
+            tab.last_changed = False
+            return tab.cached_items
+
+        changed = False
+        new_items = list(tab.cached_items)
+        prev_map = tab.cached_prev_close
+        for idx, it in enumerate(new_items):
+            if it.ticker not in updates:
+                continue
+            new_pct = updates[it.ticker]
+            if new_pct is None or new_pct == it.pct_1d:
+                continue
+            prev_close = prev_map.get(it.ticker)
+            if prev_close is not None:
+                new_price = prev_close * (1.0 + new_pct / 100.0)
+                new_chg = new_price - prev_close
+                new_items[idx] = replace(it, price=new_price, change=new_chg, pct_1d=new_pct)
+            else:
+                new_items[idx] = replace(it, pct_1d=new_pct)
+            changed = True
+        tab.cached_items = new_items
+        tab.last_changed = changed
+        return new_items
+
+    @staticmethod
+    def _apply_table_delta(tab: CategoryTab, delta_items: list[AssetItem]) -> list[AssetItem]:
+        assert tab.cached_items is not None
+        if not delta_items:
+            tab.last_changed = False
+            return tab.cached_items
+        by_id = {it.id: it for it in delta_items}
+        new_items = [by_id.get(it.id, it) for it in tab.cached_items]
+        existing_ids = {it.id for it in tab.cached_items}
+        for it in delta_items:
+            if it.id not in existing_ids:
+                new_items.append(it)
+        tab.cached_items = new_items
+        tab.last_changed = True
+        return new_items
+
     async def _extract_tab(self, tab: CategoryTab) -> list[AssetItem]:
         if tab.category == AssetCategory.BONDS:
-            js = BONDS_EXTRACT_JS
+            js = BONDS_DELTA_JS
         elif tab.category == AssetCategory.CURRENCIES:
-            js = CURRENCIES_EXTRACT_JS
+            js = CURRENCIES_DELTA_JS
         elif tab.category == AssetCategory.COMMODITIES:
-            js = COMMODITIES_EXTRACT_JS
+            js = COMMODITIES_DELTA_JS
         else:
-            js = TREEMAP_EXTRACT_JS
+            js = TREEMAP_DELTA_JS
+
         ev = await asyncio.wait_for(
             self.call(
                 "Runtime.evaluate",
@@ -1148,15 +1824,51 @@ class TradingEconomicsClient:
             timeout=8.0,
         )
         val = ev.get("result", {}).get("result", {}).get("value")
+
+        # Handle delta protocol {"u": 1} / {"d": ...} / {"full": ...} / {"reset": 1}
+        if isinstance(val, dict):
+            if val.get("u") and tab.cached_items is not None:
+                tab.last_changed = False
+                return tab.cached_items
+            if val.get("reset"):
+                # Topology changed; immediate full re-extract
+                ev = await asyncio.wait_for(
+                    self.call(
+                        "Runtime.evaluate",
+                        {"expression": js, "returnByValue": True},
+                        session_id=tab.session_id,
+                    ),
+                    timeout=8.0,
+                )
+                val = ev.get("result", {}).get("result", {}).get("value")
+            if isinstance(val, dict) and "d" in val and tab.cached_items is not None:
+                delta_raw = val["d"]
+                if isinstance(delta_raw, list):
+                    if tab.category == AssetCategory.BONDS:
+                        return self._apply_table_delta(tab, parse_bonds_records(delta_raw))
+                    if tab.category == AssetCategory.COMMODITIES:
+                        return self._apply_table_delta(tab, parse_commodities_records(delta_raw))
+                    return self._apply_treemap_delta(tab, delta_raw)
+            if isinstance(val, dict) and "full" in val:
+                val = val["full"]
+
         if not isinstance(val, list):
-            return []
+            tab.last_changed = False
+            return tab.cached_items or []
+
         if tab.category == AssetCategory.BONDS:
-            return parse_bonds_records(val)
-        if tab.category == AssetCategory.CURRENCIES:
-            return parse_currencies_records(val)
-        if tab.category == AssetCategory.COMMODITIES:
-            return parse_commodities_records(val)
-        return parse_treemap_records(val, tab.category)
+            items = parse_bonds_records(val)
+        elif tab.category == AssetCategory.CURRENCIES:
+            items = parse_currencies_records(val)
+        elif tab.category == AssetCategory.COMMODITIES:
+            items = parse_commodities_records(val)
+        else:
+            items = parse_treemap_records(val, tab.category)
+            self._record_prev_close(tab, items)
+
+        tab.last_changed = (tab.cached_items != items)
+        tab.cached_items = items
+        return items
 
     def _trigger_backoff(self) -> float:
         self._backoff_attempt += 1
@@ -1176,14 +1888,15 @@ class TradingEconomicsClient:
         self,
         enabled_categories: set[AssetCategory],
         on_progress: Callable[[int, int], None] | None = None,
+        on_partial: Callable[[list[AssetItem], str, dict[AssetCategory, CategoryHealth]], None] | None = None,
     ) -> PollResult:
         """Close tabs for unchecked categories, open/renew enabled tabs, and extract live items.
 
-        Tab launches stay staggered (politeness) but missing tabs open concurrently —
-        their page content waits overlap, so one slow page never serializes startup
-        into a single-category snapshot. Extraction of ready tabs also runs
-        concurrently so one slow or failing tab neither delays nor zeroes out the
-        others.
+        Tab launches stay politely staggered (0.12s) while running concurrently;
+        when ``on_partial`` is supplied, each newly ready tab streams its items
+        to the UI immediately instead of waiting for the slowest page. Renewals
+        and 6h recycles also run concurrently so one slow tab never stalls the
+        other feeds.
         """
         await self.close_disabled_tabs(enabled_categories)
         if not enabled_categories:
@@ -1198,20 +1911,30 @@ class TradingEconomicsClient:
             await self.close()
             await self.start()
 
-        # Recycle whole Obscura process cleanly if age exceeded
+        # Recycle whole Obscura process cleanly if age exceeded (concurrent staggered open)
         if now >= self.next_recycle_at and self.tabs:
             new_client = TradingEconomicsClient(
                 obscura_bin=self.obscura_bin,
                 refresh_minutes=self.refresh_minutes,
                 recycle_hours=self.recycle_hours,
                 stale_seconds=self.stale_seconds,
+                asset_cache=self._asset_cache,
             )
             try:
                 await new_client.start()
-                for cat in AssetCategory:
-                    if cat in enabled_categories:
-                        new_client.tabs[cat] = await new_client._open_category_tab(cat)
-                        await asyncio.sleep(0.35)
+                recycle_cats = [c for c in AssetCategory if c in enabled_categories]
+                recycle_tasks: list[asyncio.Task[tuple[AssetCategory, CategoryTab]]] = []
+
+                async def _open_for_recycle(c: AssetCategory) -> tuple[AssetCategory, CategoryTab]:
+                    return c, await new_client._open_category_tab(c)
+
+                for idx, cat in enumerate(recycle_cats):
+                    if idx > 0:
+                        await asyncio.sleep(0.12)
+                    recycle_tasks.append(asyncio.ensure_future(_open_for_recycle(cat)))
+                for cat, new_tab in await asyncio.gather(*recycle_tasks):
+                    new_client.tabs[cat] = new_tab
+
                 await self.close()
                 self.proc = new_client.proc
                 self.ready_path = new_client.ready_path
@@ -1222,6 +1945,8 @@ class TradingEconomicsClient:
                 self._reader_task = new_client._reader_task
                 self.tabs = new_client.tabs
                 self._tabs_by_sid = new_client._tabs_by_sid
+                self._ws_io_rids = new_client._ws_io_rids
+                self._fetch_tasks = new_client._fetch_tasks
                 self.started_at = new_client.started_at
                 self.next_recycle_at = new_client.next_recycle_at
                 new_client.proc = None
@@ -1234,55 +1959,84 @@ class TradingEconomicsClient:
 
         ordered_cats = [c for c in AssetCategory if c in enabled_categories]
         health: dict[AssetCategory, CategoryHealth] = {}
+        pre_extracted: dict[AssetCategory, list[AssetItem]] = {}
 
-        # Phase A (polite but concurrent): launch missing tabs staggered by 0.5s so
-        # their page content waits overlap — one slow page no longer serializes
-        # startup into a single-category first snapshot. Each tab that comes ready
-        # reports (opened, total) via on_progress for startup progress UI.
+        # Phase A (polite 0.12s stagger, concurrent waits + immediate streaming).
+        # Extract & invoke on_partial inside _open_one so fast tabs (Stocks ~380ms)
+        # paint on screen immediately while slower tabs are still being launched.
         missing = [cat for cat in ordered_cats if self.tabs.get(cat) is None]
         if missing:
             total_missing = len(missing)
+            opened_count = 0
 
             async def _open_one(
                 cat: AssetCategory,
             ) -> tuple[AssetCategory, CategoryTab | None, Exception | None]:
+                nonlocal opened_count
                 try:
-                    return cat, await self._open_category_tab(cat), None
+                    tab = await self._open_category_tab(cat)
                 except Exception as exc:
+                    opened_count += 1
+                    if on_progress is not None:
+                        try:
+                            on_progress(opened_count, total_missing)
+                        except Exception:
+                            pass
                     return cat, None, exc
 
-            open_tasks: list[asyncio.Task] = []
+                self.tabs[cat] = tab
+                self._backoff_attempt = 0
+                opened_count += 1
+                if on_partial is not None and opened_count < total_missing:
+                    try:
+                        p_items = await self._extract_tab(tab)
+                        pre_extracted[cat] = p_items
+                        age = time.perf_counter() - tab.last_heartbeat_at
+                        health[cat] = CategoryHealth(
+                            cat,
+                            ok=True,
+                            item_count=len(p_items),
+                            heartbeat_age_s=age,
+                            stale=age >= self.stale_seconds and tab.io_heartbeats > 0,
+                        )
+                        if p_items:
+                            on_partial(
+                                p_items,
+                                f"LOADING · {opened_count}/{total_missing} feeds",
+                                dict(health),
+                            )
+                    except Exception:
+                        pass
+                if on_progress is not None:
+                    try:
+                        on_progress(opened_count, total_missing)
+                    except Exception:
+                        pass
+                return cat, tab, None
+
+            open_tasks: list[asyncio.Task[Any]] = []
             for idx, cat in enumerate(missing):
                 if idx > 0:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.12)
                 open_tasks.append(asyncio.ensure_future(_open_one(cat)))
 
             rate_limited = False
-            opened = 0
-            for fut in asyncio.as_completed(open_tasks):
-                cat, tab, exc = await fut
-                opened += 1
+            for cat, tab, exc in await asyncio.gather(*open_tasks):
                 if exc is not None:
                     if "403" in str(exc) or "429" in str(exc) or "503" in str(exc):
                         rate_limited = True
                     else:
                         health[cat] = CategoryHealth(cat, ok=False, note=f"load error: {exc}")
-                else:
-                    self.tabs[cat] = tab
-                    self._backoff_attempt = 0
-                if on_progress is not None:
-                    try:
-                        on_progress(opened, total_missing)
-                    except Exception:
-                        pass
             if rate_limited:
                 delay = self._trigger_backoff()
                 return PollResult(
                     [], f"Rate limited while opening tabs; cooling down {delay:.0f}s", health
                 )
 
-        # Phase A2: renew stale/aged tabs and collect the ready set
+        # Phase A2: detect rate-limits & renew stale/aged tabs concurrently
         ready: dict[AssetCategory, CategoryTab] = {}
+        to_renew: list[tuple[AssetCategory, CategoryTab]] = []
+        now = time.perf_counter()
         for cat in ordered_cats:
             tab = self.tabs.get(cat)
             if tab is None:
@@ -1297,52 +2051,70 @@ class TradingEconomicsClient:
                     [], f"HTTP {status} on {cat.value}; cooling down {delay:.0f}s", health
                 )
 
-            # Silent blue-green tab renewal when token age or socket staleness triggers
-            now = time.perf_counter()
             stale = (now - tab.last_heartbeat_at) >= self.stale_seconds and tab.io_heartbeats > 0
-            if now >= tab.next_refresh_at or stale:
+            if cat not in pre_extracted and (now >= tab.next_refresh_at or stale):
+                to_renew.append((cat, tab))
+            else:
+                ready[cat] = tab
+
+        if to_renew:
+            async def _renew_one(
+                cat: AssetCategory, old_tab: CategoryTab
+            ) -> tuple[AssetCategory, CategoryTab, Exception | None]:
                 try:
                     new_tab = await self._open_category_tab(cat)
                     self.tabs[cat] = new_tab
-                    await self._close_tab(tab)
-                    tab = new_tab
+                    await self._close_tab(old_tab)
                     self._backoff_attempt = 0
+                    return cat, new_tab, None
                 except Exception as exc:
+                    return cat, old_tab, exc
+
+            renewed = await asyncio.gather(*(_renew_one(c, t) for c, t in to_renew))
+            for cat, tab, exc in renewed:
+                if exc is not None:
                     if "403" in str(exc) or "429" in str(exc) or "503" in str(exc):
                         delay = self._trigger_backoff()
                         return PollResult(
                             [], f"HTTP rate limit during renewal ({delay:.0f}s)", health
                         )
                     tab.next_refresh_at = time.perf_counter() + 60.0
-            ready[cat] = tab
+                ready[cat] = tab
 
         if not ready:
             return PollResult([], "No live tabs ready", health)
 
-        # Phase B (local CDP reads): extract all ready tabs concurrently
+        # Phase B (local CDP reads): extract remaining ready tabs concurrently
         async def _extract_one(
             cat: AssetCategory, tab: CategoryTab
         ) -> tuple[AssetCategory, list[AssetItem] | None, str | None]:
+            if cat in pre_extracted:
+                return cat, pre_extracted[cat], None
             try:
                 return cat, await self._extract_tab(tab), None
             except Exception as exc:
                 return cat, None, str(exc)
 
         results = await asyncio.gather(
-            *(_extract_one(cat, tab) for cat, tab in ready.items())
+            *(_extract_one(cat, ready[cat]) for cat in ordered_cats if cat in ready)
         )
 
         all_items: list[AssetItem] = []
         failures = 0
+        any_changed = bool(pre_extracted)
         for cat, items, err in results:
             tab = ready[cat]
             if err is not None:
                 failures += 1
+                any_changed = True
                 self.tabs.pop(cat, None)
                 await self._close_tab(tab)
                 health[cat] = CategoryHealth(cat, ok=False, note=f"read error: {err}")
                 continue
+            assert items is not None
             all_items.extend(items)
+            if tab.last_changed:
+                any_changed = True
             age = time.perf_counter() - tab.last_heartbeat_at
             health[cat] = CategoryHealth(
                 cat,
@@ -1355,9 +2127,12 @@ class TradingEconomicsClient:
         status = f"LIVE · {len(all_items)} assets"
         if failures:
             status += f" ({failures} feed error{'s' if failures > 1 else ''})"
-        return PollResult(all_items, status, health)
+        return PollResult(all_items, status, health, changed=any_changed)
 
     async def close(self) -> None:
+        for task in list(self._fetch_tasks):
+            task.cancel()
+        self._fetch_tasks.clear()
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:
@@ -1373,6 +2148,7 @@ class TradingEconomicsClient:
             self.ws = None
         self.tabs.clear()
         self._tabs_by_sid.clear()
+        self._ws_io_rids.clear()
         self.close_sync()
 
     def close_sync(self) -> None:
