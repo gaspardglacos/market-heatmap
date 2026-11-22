@@ -2133,3 +2133,29 @@ def test_tier2_star_and_ring_leave_the_fill_intact(tmp_path):
             assert ratio < 0.15, f"tile {tb.item.ticker} is {ratio:.0%} black"
     finally:
         win.close()
+
+
+def test_tier2_mode_badge_is_visible_only_in_vs_sector(tmp_path):
+    """Vs Sector can paint a green tile that prints a negative number; the mode
+    must be stated on screen so that reads as intentional, not broken."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier2_sector_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        assert win.canvas.color_mode is ColorMode.PERCENT
+        assert win.color_mode_badge.isVisible() is False
+
+        win._set_color_mode(ColorMode.RELATIVE_SECTOR)
+        app.processEvents()
+        assert win.color_mode_badge.isVisible() is True
+        assert "SECTOR" in win.color_mode_badge.text().upper()
+
+        win._set_color_mode(ColorMode.PERCENT)
+        app.processEvents()
+        assert win.color_mode_badge.isVisible() is False
+    finally:
+        win.close()

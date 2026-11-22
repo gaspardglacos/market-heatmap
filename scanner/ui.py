@@ -2185,6 +2185,22 @@ class MainWindow(QMainWindow):
 
         tb_layout.addStretch(1)
 
+        # Says which scale the colours are on when it is not the obvious one.
+        # Vs Sector can paint a tile green while it prints a negative number,
+        # which looks like a bug unless the mode is stated on screen.
+        self.color_mode_badge = QLabel("VS SECTOR")
+        self.color_mode_badge.setStyleSheet(
+            "color: #0a0d13; background-color: #4d94f0; border-radius: 4px;"
+            " font-size: 9px; font-weight: 800; padding: 2px 6px;"
+            " margin-right: 8px;"
+        )
+        self.color_mode_badge.setToolTip(
+            "Colors show how far each asset is from its sector average.\n"
+            "The percentage on each tile is still its real move."
+        )
+        self.color_mode_badge.setVisible(False)
+        tb_layout.addWidget(self.color_mode_badge)
+
         # ---- Status: plain text, no container -------------------------------
         # Two bordered pills for two dots was heavy; the dot carries the state
         # and the border was doing nothing but adding boxes.
@@ -3072,6 +3088,9 @@ class MainWindow(QMainWindow):
         self.color_pct_btn.setChecked(mode is ColorMode.PERCENT)
         self.color_sector_btn.setChecked(mode is ColorMode.RELATIVE_SECTOR)
         self.canvas.set_color_mode(mode)
+        # State the mode on screen: in Vs Sector a green tile can print a
+        # negative percentage, which is correct but looks broken unexplained.
+        self.color_mode_badge.setVisible(mode is ColorMode.RELATIVE_SECTOR)
         self._apply_filters()
 
     def _set_alert_threshold(self, threshold: float | None) -> None:
