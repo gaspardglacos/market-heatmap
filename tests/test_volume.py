@@ -12,6 +12,7 @@ def test_te_to_yf_symbol_maps_stocks_cryptos_and_indexes():
     doge = AssetItem("Cryptos:DOGUSD", "DOGUSD", "Dogecoin", AssetCategory.CRYPTOS, "Cryptos")
     spx = AssetItem("Indexes:US Index 500", "US Index 500", "S&P 500", AssetCategory.INDEXES, "America")
     bond = AssetItem("Bonds:USGG10YR:IND", "US 10Y", "United States", AssetCategory.BONDS, "America")
+    fx = AssetItem("Currencies:EURUSD", "EURUSD", "Euro / US Dollar", AssetCategory.CURRENCIES, "USD Majors")
 
     assert te_to_yf_symbol(nvda) == ("NVDA", False)
     assert te_to_yf_symbol(brkb) == ("BRK-B", False)
@@ -19,6 +20,7 @@ def test_te_to_yf_symbol_maps_stocks_cryptos_and_indexes():
     assert te_to_yf_symbol(doge) == ("DOGE-USD", True)
     assert te_to_yf_symbol(spx) is None
     assert te_to_yf_symbol(bond) is None
+    assert te_to_yf_symbol(fx) is None
 
 
 def test_treemap_sizes_by_dollar_volume_when_selected():

@@ -10,6 +10,7 @@ class AssetCategory(str, Enum):
     INDEXES = "Indexes"
     CRYPTOS = "Cryptos"
     BONDS = "Bonds"
+    CURRENCIES = "Currencies"
 
 
 class Timeframe(str, Enum):
@@ -176,17 +177,23 @@ def change_to_rgb(
     if not math.isfinite(pct):
         return (50, 54, 66)
 
-    # Bonds move in tighter bands on 1D; scale up so yield shifts remain visually legible
     scaled = pct
-    if category == AssetCategory.BONDS and timeframe == Timeframe.D1:
-        scaled = pct * 2.5
-    elif category == AssetCategory.BONDS:
-        scaled = pct * 1.5
-
     if scale is not None and scale > 0:
-        # Fill the +-3 stop range with the supplied window.
+        # Caller supplied an explicit saturation window in the exact units of
+        # ``pct`` (e.g. Vs Sector relative pp); normalize directly so tiles stay
+        # faithful to the legend without double-amplifying FX or Bonds.
         scaled *= 3.0 / scale
     else:
+        # Bonds and major FX move in tighter bands than equities; scale up so
+        # yield shifts and daily currency swings remain visually legible.
+        if category == AssetCategory.BONDS and timeframe == Timeframe.D1:
+            scaled = pct * 2.5
+        elif category == AssetCategory.BONDS:
+            scaled = pct * 1.5
+        elif category == AssetCategory.CURRENCIES and timeframe == Timeframe.D1:
+            scaled = pct * 3.0
+        elif category == AssetCategory.CURRENCIES:
+            scaled = pct * 2.0
         # Normalize the timeframe's full saturation window onto the ±3 stop
         # range (identity for 1D, so 1D rendering is unchanged).
         scaled *= 3.0 / TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
@@ -242,7 +249,7 @@ def compute_top_movers(
     scored: list[tuple[float, str, AssetItem]] = []
     for item in items:
         pct = item.pct_for(timeframe)
-        if pct is not None:
+        if pct is not None and math.isfinite(pct):
             scored.append((pct, item.ticker, item))
     gainers = [it for _, _, it in sorted(scored, key=lambda s: (-s[0], s[1]))[:n]]
     losers = [it for _, _, it in sorted(scored, key=lambda s: (s[0], s[1]))[:n]]
@@ -256,9 +263,17 @@ def format_pct(val: float | None) -> str:
     return f"{sign}{val:.2f}%"
 
 
-def format_price(val: float | None) -> str:
+def format_price(
+    val: float | None,
+    category: AssetCategory | None = None,
+    ticker: str = "",
+) -> str:
     if val is None:
         return "—"
+    if category == AssetCategory.CURRENCIES:
+        if ticker.upper().endswith("JPY"):
+            return f"{val:.2f}"
+        return f"{val:.4f}"
     abs_v = abs(val)
     if abs_v >= 1000:
         return f"{val:,.2f}"

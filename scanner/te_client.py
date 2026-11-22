@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import math
 import os
 import random
 import re
@@ -26,6 +27,35 @@ CATEGORY_URLS: dict[AssetCategory, str] = {
     AssetCategory.INDEXES: "https://tradingeconomics.com/stocks/treemap",
     AssetCategory.CRYPTOS: "https://tradingeconomics.com/crypto/treemap",
     AssetCategory.BONDS: "https://tradingeconomics.com/bonds",
+    AssetCategory.CURRENCIES: "https://tradingeconomics.com/currencies",
+}
+
+# Canonical G8 currencies in interbank base/quote priority order, producing
+# all 28 major forex pairs (7 USD majors + 21 crosses).
+G8_CURRENCIES: tuple[str, ...] = (
+    "EUR",
+    "GBP",
+    "AUD",
+    "NZD",
+    "USD",
+    "CAD",
+    "CHF",
+    "JPY",
+)
+MAJOR_FOREX_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    (G8_CURRENCIES[i], G8_CURRENCIES[j])
+    for i in range(len(G8_CURRENCIES))
+    for j in range(i + 1, len(G8_CURRENCIES))
+)
+_CURRENCY_NAMES: dict[str, str] = {
+    "EUR": "Euro",
+    "GBP": "British Pound",
+    "AUD": "Australian Dollar",
+    "NZD": "New Zealand Dollar",
+    "USD": "US Dollar",
+    "CAD": "Canadian Dollar",
+    "CHF": "Swiss Franc",
+    "JPY": "Japanese Yen",
 }
 
 # Stablecoins tracked against a fixed peg rather than a market. Their "move" is
@@ -273,6 +303,171 @@ def parse_bonds_records(raw_tables: list[dict[str, Any]]) -> list[AssetItem]:
     return list(items_by_symbol.values())
 
 
+def _finite(val: float | None) -> float | None:
+    if val is None or not math.isfinite(val):
+        return None
+    return val
+
+
+def parse_currencies_records(raw_tables: list[dict[str, Any]]) -> list[AssetItem]:
+    """Parse Trading Economics /currencies tables into all 28 G8 major forex pairs.
+
+    The /currencies page exposes the 7 G8 USD majors directly (EURUSD, GBPUSD,
+    AUDUSD, NZDUSD, USDCAD, USDCHF, USDJPY) via live Socket.IO updates. Any of
+    the 28 pairs not directly present in the table (the 21 G8 crosses) is derived
+    exactly via triangular cross-rates against USD across price and all five
+    timeframes: pct(A/B) = ((1 + r_A) / (1 + r_B) - 1) * 100.
+    """
+    direct: dict[str, dict[str, Any]] = {}
+    for tbl in raw_tables:
+        for row in tbl.get("rows") or []:
+            sym_raw = str(row.get("symbol") or "").strip()
+            pair_raw = str(row.get("pair") or "").strip()
+            sym_code = sym_raw.split(":")[0].replace("/", "").replace(" ", "").upper()
+            pair_code = pair_raw.replace("/", "").replace(" ", "").upper()
+            code = sym_code if len(sym_code) == 6 and sym_code.isalpha() else pair_code
+            if len(code) != 6 or not code.isalpha():
+                continue
+            if code in direct:
+                continue
+
+            price = _finite(parse_number(row.get("price")))
+            if price is None or price <= 0:
+                continue
+            pct_1d = _finite(parse_number(row.get("pct")))
+            raw_chg = _finite(parse_number(row.get("chg")))
+            # Trading Economics renders Chg as an unsigned magnitude on /currencies;
+            # apply the sign from %Chg so negative moves carry a negative change.
+            if raw_chg is not None and pct_1d is not None:
+                if pct_1d < 0:
+                    chg: float | None = -abs(raw_chg)
+                elif pct_1d > 0:
+                    chg = abs(raw_chg)
+                else:
+                    chg = raw_chg
+            elif pct_1d is not None and (1.0 + pct_1d / 100.0) > 1e-6:
+                prev = price / (1.0 + pct_1d / 100.0)
+                chg = _finite(price - prev)
+            else:
+                chg = raw_chg
+
+            direct[code] = {
+                "price": price,
+                "change": chg,
+                "pct_1d": pct_1d,
+                "pct_1w": _finite(parse_number(row.get("weekly"))),
+                "pct_1m": _finite(parse_number(row.get("monthly"))),
+                "pct_ytd": _finite(parse_number(row.get("ytd"))),
+                "pct_yoy": _finite(parse_number(row.get("yoy"))),
+                "url": str(row.get("url") or "").strip(),
+            }
+
+    # Normalize each G8 currency into live USD value and per-timeframe return factor
+    # (1 + r_ccy_vs_usd) so cross-rate prices and returns are exact.
+    tf_keys = ("pct_1d", "pct_1w", "pct_1m", "pct_ytd", "pct_yoy")
+    usd_val: dict[str, float] = {"USD": 1.0}
+    usd_factor: dict[str, dict[str, float]] = {
+        "USD": {k: 1.0 for k in tf_keys}
+    }
+
+    for ccy in G8_CURRENCIES:
+        if ccy == "USD":
+            continue
+        direct_usd = direct.get(f"{ccy}USD")
+        inverse_usd = direct.get(f"USD{ccy}")
+        if direct_usd is not None:
+            usd_val[ccy] = direct_usd["price"]
+            factors: dict[str, float] = {}
+            for k in tf_keys:
+                p = direct_usd[k]
+                if p is not None and (1.0 + p / 100.0) > 1e-6:
+                    factors[k] = 1.0 + p / 100.0
+            usd_factor[ccy] = factors
+        elif inverse_usd is not None:
+            usd_val[ccy] = 1.0 / inverse_usd["price"]
+            factors = {}
+            for k in tf_keys:
+                p = inverse_usd[k]
+                if p is not None and (1.0 + p / 100.0) > 1e-6:
+                    factors[k] = 1.0 / (1.0 + p / 100.0)
+            usd_factor[ccy] = factors
+
+    items: list[AssetItem] = []
+    for base, quote in MAJOR_FOREX_PAIRS:
+        ticker = f"{base}{quote}"
+        is_usd_major = "USD" in (base, quote)
+        group = "USD Majors" if is_usd_major else "Major Crosses"
+        subgroup = f"{base}/{quote}"
+        name = f"{_CURRENCY_NAMES[base]} / {_CURRENCY_NAMES[quote]}"
+        default_url = f"/{ticker.lower()}:cur"
+
+        row = direct.get(ticker)
+        if row is not None:
+            items.append(
+                AssetItem(
+                    id=f"{AssetCategory.CURRENCIES.value}:{ticker}",
+                    ticker=ticker,
+                    name=name,
+                    category=AssetCategory.CURRENCIES,
+                    group=group,
+                    subgroup=subgroup,
+                    price=row["price"],
+                    change=row["change"],
+                    pct_1d=row["pct_1d"],
+                    pct_1w=row["pct_1w"],
+                    pct_1m=row["pct_1m"],
+                    pct_ytd=row["pct_ytd"],
+                    pct_yoy=row["pct_yoy"],
+                    market_cap=None,
+                    url=row["url"] or default_url,
+                )
+            )
+            continue
+
+        if base not in usd_val or quote not in usd_val:
+            continue
+
+        cross_price = _finite(usd_val[base] / usd_val[quote])
+        if cross_price is None or cross_price <= 0:
+            continue
+        base_f = usd_factor.get(base, {})
+        quote_f = usd_factor.get(quote, {})
+        cross_pcts: dict[str, float | None] = {}
+        for k in tf_keys:
+            if k in base_f and k in quote_f and quote_f[k] > 1e-9:
+                cross_pcts[k] = _finite((base_f[k] / quote_f[k] - 1.0) * 100.0)
+            else:
+                cross_pcts[k] = None
+
+        p1d = cross_pcts["pct_1d"]
+        cross_chg: float | None = None
+        if p1d is not None and (1.0 + p1d / 100.0) > 1e-6:
+            prev_cross = cross_price / (1.0 + p1d / 100.0)
+            cross_chg = _finite(cross_price - prev_cross)
+
+        items.append(
+            AssetItem(
+                id=f"{AssetCategory.CURRENCIES.value}:{ticker}",
+                ticker=ticker,
+                name=name,
+                category=AssetCategory.CURRENCIES,
+                group=group,
+                subgroup=subgroup,
+                price=cross_price,
+                change=cross_chg,
+                pct_1d=cross_pcts["pct_1d"],
+                pct_1w=cross_pcts["pct_1w"],
+                pct_1m=cross_pcts["pct_1m"],
+                pct_ytd=cross_pcts["pct_ytd"],
+                pct_yoy=cross_pcts["pct_yoy"],
+                market_cap=None,
+                url=default_url,
+            )
+        )
+
+    return items
+
+
 TREEMAP_EXTRACT_JS = r"""
 (() => {
   const gs = Array.from(document.querySelectorAll('svg g'));
@@ -342,6 +537,60 @@ BONDS_EXTRACT_JS = r"""
     }
     if (rows.length > 0) {
       out.push({ region, rows });
+    }
+  }
+  return out;
+})()
+"""
+
+CURRENCIES_EXTRACT_JS = r"""
+(() => {
+  const tables = Array.from(document.querySelectorAll('table'));
+  const out = [];
+  for (const tbl of tables) {
+    const colMap = {};
+    let col = 0;
+    const hdrRow = tbl.querySelector('thead tr');
+    const ths = hdrRow ? hdrRow.querySelectorAll('th') : tbl.querySelectorAll('thead th');
+    for (const th of ths) {
+      const label = th.innerText.trim().toLowerCase();
+      if (label && !(label in colMap)) {
+        colMap[label] = col;
+      }
+      const span = parseInt(th.getAttribute('colspan') || '1', 10);
+      col += (Number.isFinite(span) && span > 0) ? span : 1;
+    }
+    const idxPrice = ('price' in colMap) ? colMap['price'] : -1;
+    if (idxPrice < 0) continue;
+    const idxChg = ('chg' in colMap) ? colMap['chg'] : -1;
+    const idxPct = ('%chg' in colMap) ? colMap['%chg'] : (('%' in colMap) ? colMap['%'] : -1);
+    const idxWeekly = ('weekly' in colMap) ? colMap['weekly'] : -1;
+    const idxMonthly = ('monthly' in colMap) ? colMap['monthly'] : -1;
+    const idxYtd = ('ytd' in colMap) ? colMap['ytd'] : -1;
+    const idxYoy = ('yoy' in colMap) ? colMap['yoy'] : -1;
+    const rows = [];
+    for (const tr of tbl.querySelectorAll('tbody tr')) {
+      const tds = Array.from(tr.querySelectorAll('td'));
+      if (tds.length <= idxPrice) continue;
+      const pairTd = idxPrice > 0 ? tds[idxPrice - 1] : null;
+      const anchor = (pairTd && pairTd.querySelector('a')) || tr.querySelector('a');
+      const pairText = (anchor ? anchor.innerText : (pairTd ? pairTd.innerText : '')).trim();
+      const cell = (i) => (i >= 0 && i < tds.length ? tds[i].innerText.trim() : '');
+      rows.push({
+        symbol: tr.getAttribute('data-symbol') || '',
+        pair: pairText,
+        price: cell(idxPrice),
+        chg: cell(idxChg),
+        pct: cell(idxPct),
+        weekly: cell(idxWeekly),
+        monthly: cell(idxMonthly),
+        ytd: cell(idxYtd),
+        yoy: cell(idxYoy),
+        url: anchor ? (anchor.getAttribute('href') || '') : ''
+      });
+    }
+    if (rows.length > 0) {
+      out.push({ rows });
     }
   }
   return out;
@@ -590,11 +839,11 @@ class TradingEconomicsClient:
             if tab.rate_limited_status is not None:
                 raise RuntimeError(f"HTTP {tab.rate_limited_status} from {url}")
 
-            # Wait briefly for D3 SVG or Bond tables to finish rendering. Opens now
+            # Wait briefly for D3 SVG or table rows to finish rendering. Opens now
             # run concurrently, so this patience costs max(one page), not the sum.
             ready_js = (
                 "document.querySelectorAll('table tbody tr[data-symbol]').length > 0"
-                if category == AssetCategory.BONDS
+                if category in (AssetCategory.BONDS, AssetCategory.CURRENCIES)
                 else "document.querySelectorAll('svg g').length > 5"
             )
             deadline = time.perf_counter() + 15.0
@@ -628,7 +877,12 @@ class TradingEconomicsClient:
                 pass
 
     async def _extract_tab(self, tab: CategoryTab) -> list[AssetItem]:
-        js = BONDS_EXTRACT_JS if tab.category == AssetCategory.BONDS else TREEMAP_EXTRACT_JS
+        if tab.category == AssetCategory.BONDS:
+            js = BONDS_EXTRACT_JS
+        elif tab.category == AssetCategory.CURRENCIES:
+            js = CURRENCIES_EXTRACT_JS
+        else:
+            js = TREEMAP_EXTRACT_JS
         ev = await asyncio.wait_for(
             self.call(
                 "Runtime.evaluate",
@@ -642,6 +896,8 @@ class TradingEconomicsClient:
             return []
         if tab.category == AssetCategory.BONDS:
             return parse_bonds_records(val)
+        if tab.category == AssetCategory.CURRENCIES:
+            return parse_currencies_records(val)
         return parse_treemap_records(val, tab.category)
 
     def _trigger_backoff(self) -> float:

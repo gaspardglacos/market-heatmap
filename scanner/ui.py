@@ -111,12 +111,14 @@ SVG_CAT_STOCKS = '<polyline points="3 17 9 11 13 15 21 7"/><polyline points="16 
 SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>'
 SVG_CAT_CRYPTOS = '<polygon points="12 2 20 7 20 17 12 22 4 17 4 7"/><polyline points="12 22 12 12 20 7"/><line x1="12" y1="12" x2="4" y2="7"/>'
 SVG_CAT_BONDS = '<path d="M12 3l8 4.5v5c0 4.8-3.4 8-8 9.5-4.6-1.5-8-4.7-8-9.5v-5z"/><line x1="9" y1="14" x2="15" y2="8"/>'
+SVG_CAT_CURRENCIES = '<path d="M17 3l4 4-4 4"/><path d="M3 11V9a2 2 0 0 1 2-2h16"/><path d="M7 21l-4-4 4-4"/><path d="M21 13v2a2 2 0 0 1-2 2H3"/>'
 
 CATEGORY_SVGS: dict[AssetCategory, str] = {
     AssetCategory.STOCKS: SVG_CAT_STOCKS,
     AssetCategory.INDEXES: SVG_CAT_INDEXES,
     AssetCategory.CRYPTOS: SVG_CAT_CRYPTOS,
     AssetCategory.BONDS: SVG_CAT_BONDS,
+    AssetCategory.CURRENCIES: SVG_CAT_CURRENCIES,
 }
 
 
@@ -890,6 +892,23 @@ def _get_ticker_font(pt: int) -> tuple[QFont, QFontMetrics]:
     return f, _FM_TICKER[pt]
 
 
+def _fit_ticker_font(ticker: str, max_pt: int, avail_w: float) -> tuple[QFont, str]:
+    """Fit 6-char tickers (forex/crypto) by stepping down font size before eliding."""
+    font, fm = _get_ticker_font(max_pt)
+    adv = fm.horizontalAdvance(ticker)
+    if adv <= avail_w:
+        return font, ticker
+    if max_pt > 7 and adv > 0:
+        pt = max(7, min(max_pt - 1, int(max_pt * avail_w / adv)))
+        font, fm = _get_ticker_font(pt)
+        while pt > 7 and fm.horizontalAdvance(ticker) > avail_w:
+            pt -= 1
+            font, fm = _get_ticker_font(pt)
+        if fm.horizontalAdvance(ticker) <= avail_w:
+            return font, ticker
+    return font, fm.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(avail_w)))
+
+
 def _get_pct_font(pt: int) -> QFont:
     f = _FONT_PCT.get(pt)
     if f is None:
@@ -1169,7 +1188,7 @@ class TreemapCanvas(QWidget):
             pct_txt = format_pct(pct)
             if item.price is not None:
                 unit = "%" if item.category == AssetCategory.BONDS else ""
-                price_txt = format_price(item.price) + unit
+                price_txt = format_price(item.price, item.category, item.ticker) + unit
             else:
                 price_txt = ""
             # Flags follow the ACTIVE timeframe, so switching 1D -> YTD
@@ -1548,13 +1567,19 @@ class TreemapCanvas(QWidget):
 
     def _format_tooltip(self, item: AssetItem) -> str:
         unit = "%" if item.category == AssetCategory.BONDS else ""
-        price_str = format_price(item.price) + unit
+        price_str = format_price(item.price, item.category, item.ticker) + unit
+        if item.category == AssetCategory.BONDS:
+            price_lbl = "Yield"
+        elif item.category == AssetCategory.CURRENCIES:
+            price_lbl = "Rate"
+        else:
+            price_lbl = "Price"
         lines = [
             f"<b>{item.ticker}</b> — {item.name}",
             f"<span style='color:#9aa6bd'>{item.category.value} · {item.group}"
             + (f" / {item.subgroup}" if item.subgroup else "")
             + "</span>",
-            f"{'Yield' if item.category == AssetCategory.BONDS else 'Price'}: <b>{price_str}</b>",
+            f"{price_lbl}: <b>{price_str}</b>",
             f"1D: <b>{format_pct(item.pct_1d)}</b>  |  1W: {format_pct(item.pct_1w)}  |  1M: {format_pct(item.pct_1m)}",
             f"YTD: {format_pct(item.pct_ytd)}  |  YoY: {format_pct(item.pct_yoy)}",
         ]
@@ -1898,12 +1923,7 @@ class TreemapCanvas(QWidget):
             self._blit_cached_label(painter, ticker, qrect, pct_txt, price_txt)
             return
 
-        ticker_font, fm_t = _get_ticker_font(base_pt)
-        ticker_txt = (
-            ticker
-            if fm_t.horizontalAdvance(ticker) <= (w - 6)
-            else fm_t.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(w - 6)))
-        )
+        ticker_font, ticker_txt = _fit_ticker_font(ticker, base_pt, max(4.0, w - 6.0))
 
         if not show_pct:
             r = qrect.adjusted(2, 1, -2, -1)
@@ -1915,14 +1935,15 @@ class TreemapCanvas(QWidget):
             return
 
         # The percentage is the second-most important element, so it keeps a
-        # healthy share of the ticker's size.
-        pct_pt = max(7, min(20, int(base_pt * 0.80)))
+        # healthy share of the ticker's size without outgrowing a shrunk ticker.
+        eff_pt = min(base_pt, ticker_font.pointSize())
+        pct_pt = max(7, min(20, int(eff_pt * 0.80)))
         pct_font = _get_pct_font(pct_pt)
         x_l = qrect.left() + pad
         inner_w = w - 2 * pad
 
         if show_price:
-            price_font = _get_price_font(max(6, min(12, int(base_pt * 0.48))))
+            price_font = _get_price_font(max(6, min(12, int(eff_pt * 0.48))))
             # Weight the ticker largest, then the move, then the reference price.
             t_h = avail_h * 0.38
             p_h = avail_h * 0.34
@@ -1995,12 +2016,18 @@ class TreemapCanvas(QWidget):
         bh = int(h) & ~7
         if bw < 8 or bh < 6:
             bw, bh = max(8, int(w)), max(6, int(h))
+        # Cap raster dimensions so deep 8-10x zoom on a single large tile scales
+        # a crisp bounded texture instead of allocating 4000x3000px bitmaps.
+        if bw > 512 or bh > 320:
+            scale_down = min(512.0 / bw, 320.0 / bh)
+            bw = max(8, int(bw * scale_down) & ~7)
+            bh = max(8, int(bh * scale_down) & ~7)
         # Text is part of the key: a price tick while zooming must not keep
         # painting the previous value from the cache.
         key = (ticker, bw, bh, pct_txt, price_txt)
         pm = self._label_cache.get(key)
         if pm is None:
-            if len(self._label_cache) > 3000:
+            if len(self._label_cache) > 512:
                 self._label_cache.clear()
             pm = self._render_label(ticker, bw, bh, pct_txt, price_txt)
             self._label_cache[key] = pm
@@ -2015,7 +2042,8 @@ class TreemapCanvas(QWidget):
             painter.drawPixmap(int(qrect.left()), int(qrect.top()), pm)
             return
 
-        source = QRectF(0.0, 0.0, src_w, src_h)
+        # Qt6 drawPixmap(target, pixmap, source) expects source in device pixels.
+        source = QRectF(0.0, 0.0, float(pm.width()), float(pm.height()))
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.drawPixmap(qrect, pm, source)
 
@@ -2038,12 +2066,7 @@ class TreemapCanvas(QWidget):
         avail_h = max(1.0, h - 2.0)
         slot_h = avail_h / rows
         base_pt = max(7, min(30, int(min(w / 4.6, slot_h / 1.35))))
-        ticker_font, fm_t = _get_ticker_font(base_pt)
-        ticker_txt = (
-            ticker
-            if fm_t.horizontalAdvance(ticker) <= (w - 6)
-            else fm_t.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(w - 6)))
-        )
+        ticker_font, ticker_txt = _fit_ticker_font(ticker, base_pt, max(4.0, w - 6.0))
 
         if not show_pct:
             r = qrect.adjusted(2, 1, -2, -1)
@@ -2055,10 +2078,11 @@ class TreemapCanvas(QWidget):
             p.end()
             return pm
 
-        pct_font = _get_pct_font(max(7, min(20, int(base_pt * 0.80))))
+        eff_pt = min(base_pt, ticker_font.pointSize())
+        pct_font = _get_pct_font(max(7, min(20, int(eff_pt * 0.80))))
         x_l, inner_w = 2.0, w - 4.0
         if show_price:
-            price_font = _get_price_font(max(6, min(12, int(base_pt * 0.48))))
+            price_font = _get_price_font(max(6, min(12, int(eff_pt * 0.48))))
             t_h, p_h = avail_h * 0.38, avail_h * 0.34
             r1 = QRectF(x_l, 1.0, inner_w, t_h)
             r2 = QRectF(x_l, 1.0 + t_h, inner_w, p_h)
@@ -3337,12 +3361,14 @@ class MainWindow(QMainWindow):
         self.color_pct_btn.setChecked(mode is ColorMode.PERCENT)
         self.color_sector_btn.setChecked(mode is ColorMode.RELATIVE_SECTOR)
         self.canvas.set_color_mode(mode)
-        # State the mode on screen: in Vs Sector a green tile can print a
-        # negative percentage, which is correct but looks broken unexplained.
-        self.color_mode_badge.setVisible(mode is ColorMode.RELATIVE_SECTOR)
+        # Re-evaluate topbar visibility so the VS SECTOR badge never causes
+        # overflow on narrow windows.
+        self._update_responsive_chrome()
         self._apply_filters()
 
-    def _set_alert_threshold(self, threshold: float | None) -> None:
+    def _set_alert_threshold(
+        self, threshold: float | None, *, announce: bool = True
+    ) -> None:
         # A threshold of zero or less would ring nothing while reporting
         # "Alerting on moves of ±-1%"; treat it as off.
         if threshold is not None and threshold <= 0:
@@ -3351,10 +3377,11 @@ class MainWindow(QMainWindow):
         for pct, btn in self._alert_buttons.items():
             btn.setChecked(threshold == pct)
         self.canvas.set_alert_threshold(threshold)
-        self._report(
-            "Alerts off" if threshold is None
-            else f"Alerting on moves of ±{threshold:g}%"
-        )
+        if announce:
+            self._report(
+                "Alerts off" if threshold is None
+                else f"Alerting on moves of ±{threshold:g}%"
+            )
 
     def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
         """Update Finviz's 7 discrete legend chips from the live color stops.
@@ -3412,9 +3439,9 @@ class MainWindow(QMainWindow):
         """Apply persisted window/UI state; corrupt values fall back to defaults.
 
         Category visibility is deliberately NOT restored: every launch starts
-        with all four asset classes selected so Stocks, Indexes, Cryptos and
-        Bonds all load together on the first poll. A stale saved subset would
-        silently keep the worker from ever opening the other three tabs.
+        with all asset classes selected so Stocks, Indexes, Cryptos, Bonds and
+        Currencies all load together on the first poll. A stale saved subset
+        would silently keep the worker from ever opening the other tabs.
 
         Returns the enabled-category set to hand to the worker."""
         s = self._settings
@@ -3457,7 +3484,7 @@ class MainWindow(QMainWindow):
                 pass
 
         # Category checkboxes intentionally ignored here (see docstring):
-        # they always start fully checked so all four feeds load together.
+        # they always start fully checked so all feeds load together.
 
         excl_raw = s.value("v1/excluded_groups")
         if isinstance(excl_raw, str):
@@ -3510,6 +3537,11 @@ class MainWindow(QMainWindow):
             self._filter_state.watch_only = watch_only
             self.watch_only_btn.blockSignals(True)
             self.watch_only_btn.setChecked(watch_only)
+            self.watch_only_btn.setIcon(
+                _make_svg_icon(
+                    SVG_STAR, color="#ffd24a" if watch_only else "#d0d5df", size=13
+                )
+            )
             self.watch_only_btn.blockSignals(False)
 
         cm_raw = s.value("v1/color_mode")
@@ -3521,7 +3553,7 @@ class MainWindow(QMainWindow):
 
         thr = _settings_float(s.value("v1/alert_threshold"))
         if thr is not None and thr > 0:
-            self._set_alert_threshold(thr)
+            self._set_alert_threshold(thr, announce=False)
 
         return restored_categories
 
@@ -3676,8 +3708,11 @@ class MainWindow(QMainWindow):
         # Clear existing widgets except trailing stretch
         while self._groups_layout.count() > 1:
             child = self._groups_layout.takeAt(0)
-            if child.widget() is not None:
-                child.widget().deleteLater()
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         self._group_checkboxes.clear()
         self._group_name_labels.clear()
         self._group_count_labels.clear()
@@ -3798,7 +3833,7 @@ class MainWindow(QMainWindow):
         self.session_label.setText(text)
         self.session_label.setToolTip(
             f"{state.value} — stocks show the last completed US session while closed. "
-            "Indexes, Cryptos and Bonds are unaffected."
+            "Indexes, Cryptos, Bonds and Currencies are unaffected."
         )
         frozen = state is not SessionState.OPEN
         self.canvas.set_session_note(
@@ -3931,7 +3966,7 @@ class MainWindow(QMainWindow):
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
         if not self._filter_state.enabled_categories:
-            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, or Bonds in the sidebar."
+            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, Bonds, or Currencies in the sidebar."
         elif not visible and self._filter_state.watch_only:
             empty_msg = (
                 "Watchlist is empty — Ctrl+click a tile to star it, "
@@ -3963,7 +3998,16 @@ class MainWindow(QMainWindow):
             1 for i in visible if (i.pct_for(self._filter_state.timeframe) or 0.0) < 0.0
         )
         flat = len(visible) - gainers - losers
-        bond_note = "  |  Bonds: tighter scale" if AssetCategory.BONDS in self._filter_state.enabled_categories else ""
+        has_bonds = AssetCategory.BONDS in self._filter_state.enabled_categories
+        has_fx = AssetCategory.CURRENCIES in self._filter_state.enabled_categories
+        if has_bonds and has_fx:
+            scale_note = "  |  Bonds & FX: tighter scale"
+        elif has_bonds:
+            scale_note = "  |  Bonds: tighter scale"
+        elif has_fx:
+            scale_note = "  |  FX: tighter scale"
+        else:
+            scale_note = ""
         pin_note = ""
         if self._filter_state.pinned_groups:
             names = ", ".join(
@@ -3974,7 +4018,7 @@ class MainWindow(QMainWindow):
             )
             pin_note = f"  |  Pinned: {names}"
         self.summary_label.setText(
-            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{bond_note}{pin_note}"
+            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{scale_note}{pin_note}"
         )
         self._update_movers(visible)
 
@@ -3990,19 +4034,25 @@ class MainWindow(QMainWindow):
         )
         bar_w = max(0, self.width() - left_w)
 
+        show_badge = (
+            self._filter_state.color_mode is ColorMode.RELATIVE_SECTOR
+            and bar_w >= 290
+        )
+        self.color_mode_badge.setVisible(show_badge)
+        # Account for the VS SECTOR pill (~84px with spacing) so left-side
+        # controls shed earlier instead of overlapping at narrow widths.
+        eff_w = bar_w - (88 if show_badge else 0)
+
         self.pin_btn.setVisible(bar_w >= 210)
         self._tb_sep_right.setVisible(bar_w >= 210)
-        self.search_input.setVisible(bar_w >= 330)
-        self._poll_island.setVisible(bar_w >= 415)
-        self.zoom_btn.setVisible(bar_w >= 485)
-        self._tb_sep_left.setVisible(bar_w >= 485)
-        self._status_dot.setVisible(bar_w >= 520)
-        self.status_label.setVisible(bar_w >= 580)
-        self._session_dot.setVisible(bar_w >= 710)
-        self.session_label.setVisible(bar_w >= 760)
-        self.color_mode_badge.setVisible(
-            self._filter_state.color_mode is ColorMode.RELATIVE_SECTOR and bar_w >= 290
-        )
+        self.search_input.setVisible(eff_w >= 340)
+        self._poll_island.setVisible(eff_w >= 430)
+        self.zoom_btn.setVisible(eff_w >= 500)
+        self._tb_sep_left.setVisible(eff_w >= 500)
+        self._status_dot.setVisible(eff_w >= 540)
+        self.status_label.setVisible(eff_w >= 610)
+        self._session_dot.setVisible(eff_w >= 740)
+        self.session_label.setVisible(eff_w >= 800)
 
         self._legend.setVisible(bar_w >= 295)
         self.summary_label.setVisible(bar_w >= 430)

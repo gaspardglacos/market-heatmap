@@ -134,9 +134,46 @@ def squarify_rects(weights: list[float], bounds: Rect) -> list[Rect]:
     return [r if r is not None else Rect(bounds.x, bounds.y, 0.0, 0.0) for r in out]
 
 
+# Compressed relative FX turnover weights (informed by BIS Triennial survey)
+# so liquid majors stand out in Market Cap / Dollar Volume sizing while every
+# minor G8 cross still keeps a readable tile (~6:1 max ratio, never slivers).
+FX_LIQUIDITY_WEIGHTS: dict[str, float] = {
+    "EURUSD": 4.5,
+    "USDJPY": 3.6,
+    "GBPUSD": 3.0,
+    "AUDUSD": 2.3,
+    "USDCAD": 2.4,
+    "USDCHF": 2.0,
+    "NZDUSD": 1.5,
+    "EURJPY": 1.9,
+    "EURGBP": 1.8,
+    "GBPJPY": 1.6,
+    "EURCHF": 1.4,
+    "AUDJPY": 1.3,
+    "EURAUD": 1.2,
+    "EURCAD": 1.2,
+    "GBPCHF": 1.1,
+    "GBPAUD": 1.1,
+    "GBPCAD": 1.1,
+    "CADJPY": 1.1,
+    "CHFJPY": 1.0,
+    "AUDCAD": 1.0,
+    "AUDNZD": 1.0,
+    "AUDCHF": 0.9,
+    "EURNZD": 0.9,
+    "GBPNZD": 0.9,
+    "NZDJPY": 0.9,
+    "CADCHF": 0.8,
+    "NZDCAD": 0.8,
+    "NZDCHF": 0.75,
+}
+
+
 def _item_weight(item: AssetItem, size_mode: SizeMode, fallback_val: float) -> float:
     if size_mode == SizeMode.EQUAL:
         return 1.0
+    if item.category == AssetCategory.CURRENCIES:
+        return FX_LIQUIDITY_WEIGHTS.get(item.ticker.upper(), 1.0)
     if size_mode == SizeMode.DOLLAR_VOLUME:
         if item.dollar_volume is not None and item.dollar_volume > 0:
             return float(item.dollar_volume)

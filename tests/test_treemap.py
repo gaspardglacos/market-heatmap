@@ -93,3 +93,22 @@ def test_empty_or_tiny_bounds_is_safe():
     small = compute_treemap(items, 180, 120, SizeMode.MARKET_CAP)
     assert len(small.tiles) == 1
     assert small.tiles[0].rect.w > 0 and small.tiles[0].rect.h > 0
+
+
+def test_currencies_weighted_by_liquidity_in_cap_mode_and_equal_in_equal_mode():
+    items = [
+        _item("EURUSD", AssetCategory.CURRENCIES, "USD Majors", None),
+        _item("USDJPY", AssetCategory.CURRENCIES, "USD Majors", None),
+        _item("NZDUSD", AssetCategory.CURRENCIES, "USD Majors", None),
+        _item("EURGBP", AssetCategory.CURRENCIES, "Major Crosses", None),
+        _item("NZDCHF", AssetCategory.CURRENCIES, "Major Crosses", None),
+    ]
+    cap_layout = compute_treemap(items, 1000, 600, SizeMode.MARKET_CAP)
+    cap_areas = {t.item.ticker: _area(t.rect) for t in cap_layout.tiles}
+    # EURUSD is the most liquid FX pair; NZDCHF the least among G8 crosses.
+    assert cap_areas["EURUSD"] > cap_areas["NZDUSD"]
+    assert cap_areas["EURGBP"] > cap_areas["NZDCHF"]
+
+    eq_layout = compute_treemap(items, 1000, 600, SizeMode.EQUAL)
+    eq_majors = [_area(t.rect) for t in eq_layout.tiles if t.item.group == "USD Majors"]
+    assert max(eq_majors) - min(eq_majors) < 1e-2

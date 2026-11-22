@@ -5,8 +5,10 @@ import asyncio
 from scanner.models import AssetCategory
 from scanner.te_client import (
     CategoryTab,
+    MAJOR_FOREX_PAIRS,
     TradingEconomicsClient,
     parse_bonds_records,
+    parse_currencies_records,
     parse_number,
     parse_treemap_records,
 )
@@ -151,11 +153,11 @@ def test_close_disabled_tabs_closes_unchecked_categories_immediately():
         client.tabs[cat] = tab
         client._tabs_by_sid[tab.session_id] = tab
 
-    # Uncheck Indexes, Cryptos, Bonds -> keep only Stocks
+    # Uncheck all categories except Stocks
     asyncio.run(client.close_disabled_tabs({AssetCategory.STOCKS}))
 
     assert list(client.tabs.keys()) == [AssetCategory.STOCKS]
-    assert set(closed) == {"Indexes", "Cryptos", "Bonds"}
+    assert set(closed) == {"Indexes", "Cryptos", "Bonds", "Currencies"}
 
 
 
@@ -182,3 +184,95 @@ def test_stablecoins_are_dropped_from_crypto_and_only_crypto():
     from scanner.te_client import EXCLUDED_CRYPTO_TICKERS
 
     assert EXCLUDED_CRYPTO_TICKERS == frozenset({"USDT", "USDC"})
+
+
+def _sample_currency_tables() -> list[dict]:
+    return [
+        {
+            "rows": [
+                {"symbol": "EURUSD:CUR", "pair": "EURUSD", "price": "1.10000", "chg": "0.0110", "pct": "1.00%", "weekly": "2.00%", "monthly": "-1.00%", "ytd": "3.00%", "yoy": "4.00%", "url": "/euro-area/currency"},
+                {"symbol": "GBPUSD:CUR", "pair": "GBPUSD", "price": "1.30000", "chg": "0.0130", "pct": "1.00%", "weekly": "-1.00%", "monthly": "2.00%", "ytd": "1.00%", "yoy": "2.00%", "url": "/united-kingdom/currency"},
+                {"symbol": "AUDUSD:CUR", "pair": "AUDUSD", "price": "0.66000", "chg": "0.0033", "pct": "-0.50%", "weekly": "-2.00%", "monthly": "-3.00%", "ytd": "-1.00%", "yoy": "0.50%", "url": "/australia/currency"},
+                {"symbol": "NZDUSD:CUR", "pair": "NZDUSD", "price": "0.55000", "chg": "0.0011", "pct": "-0.20%", "weekly": "-1.00%", "monthly": "-2.00%", "ytd": "-2.50%", "yoy": "-1.00%", "url": "/new-zealand/currency"},
+                {"symbol": "USDCAD:CUR", "pair": "USDCAD", "price": "1.40000", "chg": "0.0070", "pct": "0.50%", "weekly": "1.00%", "monthly": "1.50%", "ytd": "2.00%", "yoy": "1.00%", "url": "/canada/currency"},
+                {"symbol": "USDCHF:CUR", "pair": "USDCHF", "price": "0.84000", "chg": "0.0042", "pct": "-0.50%", "weekly": "0.20%", "monthly": "1.00%", "ytd": "3.00%", "yoy": "2.00%", "url": "/switzerland/currency"},
+                {"symbol": "USDJPY:CUR", "pair": "USDJPY", "price": "150.000", "chg": "3.000", "pct": "2.00%", "weekly": "-1.00%", "monthly": "0.50%", "ytd": "4.00%", "yoy": "5.00%", "url": "/japan/currency"},
+                # Non-G8 exotic row should be ignored (map shows only the 28 major G8 pairs)
+                {"symbol": "USDMXN:CUR", "pair": "USDMXN", "price": "19.15", "chg": "0.07", "pct": "0.40%", "weekly": "1.0%", "monthly": "2.0%", "ytd": "3.0%", "yoy": "4.0%", "url": "/mexico/currency"},
+            ]
+        }
+    ]
+
+
+def test_parse_currencies_builds_all_28_major_pairs_with_exact_cross_math():
+    items = parse_currencies_records(_sample_currency_tables())
+    assert len(items) == 28
+    assert len(MAJOR_FOREX_PAIRS) == 28
+    by_ticker = {it.ticker: it for it in items}
+    assert set(by_ticker.keys()) == {f"{b}{q}" for b, q in MAJOR_FOREX_PAIRS}
+
+    # Grouping: 7 USD Majors + 21 Major Crosses
+    usd_majors = [it for it in items if it.group == "USD Majors"]
+    crosses = [it for it in items if it.group == "Major Crosses"]
+    assert len(usd_majors) == 7
+    assert len(crosses) == 21
+
+    # Unsigned Chg magnitude on TE must carry negative sign when %Chg is negative.
+    assert by_ticker["AUDUSD"].change == -0.0033
+    assert by_ticker["USDCHF"].change == -0.0042
+    assert by_ticker["EURUSD"].change == 0.0110
+
+    # EUR/GBP: both EURUSD and GBPUSD +1% 1D -> exact 0.00% cross move.
+    eurgbp = by_ticker["EURGBP"]
+    assert abs(eurgbp.price - (1.10 / 1.30)) < 1e-9
+    assert abs(eurgbp.pct_1d - 0.0) < 1e-9
+    assert abs(eurgbp.pct_1w - ((1.02 / 0.99 - 1.0) * 100.0)) < 1e-9
+    assert eurgbp.url == "/eurgbp:cur"
+
+    # GBP/JPY: GBPUSD * USDJPY = 1.30 * 150 = 195.0; 1D = (1.01 * 1.02 - 1) * 100 = +3.02%.
+    gbpjpy = by_ticker["GBPJPY"]
+    assert abs(gbpjpy.price - 195.0) < 1e-9
+    assert abs(gbpjpy.pct_1d - 3.02) < 1e-9
+    assert gbpjpy.change is not None and gbpjpy.change > 0
+
+    # CAD/CHF: inverted legs -> USDCHF / USDCAD = 0.84 / 1.40 = 0.60; 1D = (0.995 / 1.005 - 1)*100.
+    cadchf = by_ticker["CADCHF"]
+    assert abs(cadchf.price - 0.60) < 1e-9
+    assert abs(cadchf.pct_1d - ((0.995 / 1.005 - 1.0) * 100.0)) < 1e-9
+
+    # Exotics excluded; every emitted item has a real URL and None market_cap.
+    assert "USDMXN" not in by_ticker
+    assert all(it.market_cap is None and it.url for it in items)
+
+
+def test_parse_currencies_handles_missing_leg_gracefully():
+    tables = _sample_currency_tables()
+    tables[0]["rows"] = [r for r in tables[0]["rows"] if r["pair"] != "USDJPY"]
+    items = parse_currencies_records(tables)
+    # 7 remaining G8 currencies -> C(7, 2) = 21 pairs, none mentioning JPY.
+    assert len(items) == 21
+    assert all("JPY" not in it.ticker for it in items)
+
+
+def test_parse_currencies_guards_corrupt_pct_and_overflow():
+    import math
+
+    tables = [
+        {
+            "rows": [
+                # pct_1d = -150% with no chg must not produce a flipped positive change
+                {"symbol": "EURUSD:CUR", "pair": "EURUSD", "price": "1.10", "chg": "", "pct": "-150%"},
+                # Extreme overflow price against tiny leg must not leak inf into AssetItem
+                {"symbol": "GBPUSD:CUR", "pair": "GBPUSD", "price": "1e300", "chg": "0", "pct": "0%"},
+                {"symbol": "USDJPY:CUR", "pair": "USDJPY", "price": "1e300", "chg": "0", "pct": "0%"},
+            ]
+        }
+    ]
+    items = parse_currencies_records(tables)
+    by_t = {it.ticker: it for it in items}
+    assert by_t["EURUSD"].change is None
+    assert "GBPJPY" not in by_t  # 1e300 * 1e300 overflows -> dropped, not inf
+    for it in items:
+        assert it.price is not None and math.isfinite(it.price)
+        if it.change is not None:
+            assert math.isfinite(it.change)

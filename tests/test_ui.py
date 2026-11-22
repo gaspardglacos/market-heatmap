@@ -2325,3 +2325,142 @@ def test_top_and_bottom_bars_do_not_overflow_at_narrow_widths(tmp_path):
                     )
         finally:
             win.close()
+
+
+def test_currencies_category_renders_all_28_pairs_with_fx_formatting_and_pinning(tmp_path):
+    from PySide6.QtWidgets import QPushButton
+    from scanner.te_client import MAJOR_FOREX_PAIRS, parse_currencies_records
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert AssetCategory.CURRENCIES in win.category_checks
+        assert AssetCategory.CURRENCIES in win._category_dots
+        assert win.category_checks[AssetCategory.CURRENCIES].isChecked()
+
+        raw_tables = [
+            {
+                "rows": [
+                    {"symbol": "EURUSD:CUR", "pair": "EURUSD", "price": "1.09674", "chg": "0.0044", "pct": "0.40%", "weekly": "-0.50%", "monthly": "-2.0%", "ytd": "-5.0%", "yoy": "-4.0%", "url": "/euro-area/currency"},
+                    {"symbol": "GBPUSD:CUR", "pair": "GBPUSD", "price": "1.30847", "chg": "0.0026", "pct": "-0.20%", "weekly": "-0.90%", "monthly": "-2.1%", "ytd": "-2.5%", "yoy": "-0.1%", "url": "/united-kingdom/currency"},
+                    {"symbol": "AUDUSD:CUR", "pair": "AUDUSD", "price": "0.66295", "chg": "0.0029", "pct": "-0.44%", "weekly": "-2.10%", "monthly": "-5.6%", "ytd": "-0.6%", "yoy": "2.6%", "url": "/australia/currency"},
+                    {"symbol": "NZDUSD:CUR", "pair": "NZDUSD", "price": "0.54710", "chg": "0.0013", "pct": "-0.24%", "weekly": "-0.98%", "monthly": "-4.0%", "ytd": "-4.9%", "yoy": "-2.5%", "url": "/new-zealand/currency"},
+                    {"symbol": "USDCAD:CUR", "pair": "USDCAD", "price": "1.43424", "chg": "0.0014", "pct": "0.10%", "weekly": "0.51%", "monthly": "2.1%", "ytd": "4.5%", "yoy": "1.7%", "url": "/canada/currency"},
+                    {"symbol": "USDCHF:CUR", "pair": "USDCHF", "price": "0.83986", "chg": "0.0041", "pct": "-0.49%", "weekly": "0.11%", "monthly": "1.8%", "ytd": "5.9%", "yoy": "3.9%", "url": "/switzerland/currency"},
+                    {"symbol": "USDJPY:CUR", "pair": "USDJPY", "price": "158.554", "chg": "1.139", "pct": "-0.71%", "weekly": "-0.72%", "monthly": "0.26%", "ytd": "1.15%", "yoy": "1.38%", "url": "/japan/currency"},
+                ]
+            }
+        ]
+        fx_items = parse_currencies_records(raw_tables)
+        assert len(fx_items) == len(MAJOR_FOREX_PAIRS) == 28
+
+        win.resize(1400, 860)
+        win.load_snapshot_for_test(_sample_items() + fx_items, "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+
+        # Bottombar acknowledges tighter scale for both Bonds & FX
+        assert "Bonds & FX: tighter scale" in win.summary_label.text()
+
+        # All 28 FX tiles render with FX price precision (4dp non-JPY, 2dp JPY)
+        fx_tiles = {
+            tb.item.ticker: (tb, price_txt)
+            for tb, _, _, price_txt in win.canvas._tile_cache
+            if tb.item.category is AssetCategory.CURRENCIES
+        }
+        assert len(fx_tiles) == 28
+        assert fx_tiles["EURUSD"][1] == "1.0967"
+        assert fx_tiles["USDJPY"][1] == "158.55"
+
+        # Tooltip uses "Rate:" rather than "Price:" or "Yield:" and includes TE click hint
+        tip = win.canvas._format_tooltip(fx_tiles["EURGBP"][0].item)
+        assert "Rate:" in tip
+        assert "Double-click to open on Trading Economics" in tip
+
+        # Pinning "USD Majors" narrows Currencies to 7 pairs without affecting other classes
+        win._on_sidebar_pin_clicked("USD Majors")
+        app.processEvents()
+        pinned_fx = [
+            tb.item.ticker
+            for tb, _, _, _ in win.canvas._tile_cache
+            if tb.item.category is AssetCategory.CURRENCIES
+        ]
+        assert len(pinned_fx) == 7
+        assert set(pinned_fx) == {
+            "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY"
+        }
+
+        # Disabling Bonds updates the scale note to FX-only; disabling Currencies
+        # genuinely shrinks the group list and exercises orphan-button cleanup.
+        win.category_checks[AssetCategory.BONDS].setChecked(False)
+        app.processEvents()
+        assert "FX: tighter scale" in win.summary_label.text()
+        assert "Bonds" not in win.summary_label.text()
+
+        win.category_checks[AssetCategory.CURRENCIES].setChecked(False)
+        app.processEvents()
+        assert "USD Majors" not in win._group_checkboxes
+        visible_group_btns = [
+            w for w in win._groups_container.children()
+            if isinstance(w, QPushButton) and w.objectName() == "mapFilterBtn" and w.isVisible()
+        ]
+        assert len(visible_group_btns) == len(win._group_checkboxes)
+        assert "Currencies" in win.session_label.toolTip()
+    finally:
+        win.close()
+
+
+def test_audit_regressions_vs_sector_narrow_topbar_and_quiet_restore(tmp_path):
+    """Regressions from independent audit:
+    1. Vs Sector at narrow widths must not overflow or overlap topbar siblings.
+    2. Restoring persisted alerts/watch_only must not pop a startup toast and
+       must restore the gold star icon.
+    """
+    from PySide6.QtWidgets import QWidget
+
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/alert_threshold", 2.0)
+    s.setValue("v1/watch_only", True)
+    s.setValue("v1/color_mode", ColorMode.RELATIVE_SECTOR.value)
+    s.sync()
+
+    win = MainWindow(start_worker=False, settings=s)
+    try:
+        assert not win.canvas._toast_text, "restored alert must not pop a startup toast"
+        assert win.status_label.text() == "Connecting..."
+        # Restored watch_only star icon must be gold (#ffd24a -> R >> B)
+        pm = win.watch_only_btn.icon().pixmap(13, 13).toImage()
+        gold_px = 0
+        for y in range(pm.height()):
+            for x in range(pm.width()):
+                c = pm.pixelColor(x, y)
+                if c.alpha() > 80 and c.red() > 200 and c.red() - c.blue() > 80:
+                    gold_px += 1
+        assert gold_px > 0, "restored watch_only_btn icon stayed grey instead of gold"
+
+        # Check Vs Sector topbar has zero overflow AND zero sibling overlap across widths
+        for pinned in (True, False):
+            win._set_sidebar_pinned(pinned)
+            for width in (1200, 800, 640, 560, 480):
+                win.resize(width, 700)
+                win.show()
+                for _ in range(3):
+                    app.processEvents()
+                bw = win._topbar.width()
+                rects = []
+                for child in win._topbar.findChildren(QWidget):
+                    if not child.isVisible() or child.parent() is not win._topbar:
+                        continue
+                    tl = child.mapTo(win._topbar, child.rect().topLeft())
+                    br = child.mapTo(win._topbar, child.rect().bottomRight())
+                    assert br.x() <= bw + 2, f"pinned={pinned} w={width}: overflow {br.x()} > {bw}"
+                    rects.append((tl.x(), br.x(), child.objectName() or type(child).__name__))
+                rects.sort()
+                for (l1, r1, n1), (l2, r2, n2) in zip(rects, rects[1:]):
+                    assert r1 <= l2 + 1, (
+                        f"pinned={pinned} w={width}: topbar overlap {n1}[{l1}..{r1}] vs {n2}[{l2}..{r2}]"
+                    )
+    finally:
+        win.close()

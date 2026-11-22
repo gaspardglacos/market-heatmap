@@ -320,3 +320,47 @@ def test_asset_page_url_tolerates_missing_slash_and_absolute_urls():
 def test_asset_page_url_returns_none_when_no_link_was_published():
     assert asset_page_url(make_item(url="")) is None
     assert asset_page_url(make_item(url="   ")) is None
+
+
+def test_currency_color_scaling_and_price_formatting():
+    # 1D saturates at ±1.0% (3x sensitivity) so typical FX swings read clearly.
+    fx_full_green = change_to_rgb(1.0, AssetCategory.CURRENCIES, Timeframe.D1)
+    stock_full_green = change_to_rgb(3.0, AssetCategory.STOCKS, Timeframe.D1)
+    assert fx_full_green == stock_full_green
+
+    fx_full_red = change_to_rgb(-1.0, AssetCategory.CURRENCIES, Timeframe.D1)
+    stock_full_red = change_to_rgb(-3.0, AssetCategory.STOCKS, Timeframe.D1)
+    assert fx_full_red == stock_full_red
+
+    # Longer timeframes use 2x sensitivity (e.g. YTD ±12.5% saturates the ±25% window).
+    assert change_to_rgb(12.5, AssetCategory.CURRENCIES, Timeframe.YTD) == stock_full_green
+    mid = change_to_rgb(4.0, AssetCategory.CURRENCIES, Timeframe.YTD)
+    assert mid[1] > mid[0] and mid != stock_full_green
+
+    # Standard FX decimals: 4dp for non-JPY pairs, 2dp for JPY pairs.
+    assert format_price(1.09674, AssetCategory.CURRENCIES, "EURUSD") == "1.0967"
+    assert format_price(0.83986, AssetCategory.CURRENCIES, "USDCHF") == "0.8399"
+    assert format_price(158.554, AssetCategory.CURRENCIES, "USDJPY") == "158.55"
+    assert format_price(173.891, AssetCategory.CURRENCIES, "EURJPY") == "173.89"
+    assert format_price(None, AssetCategory.CURRENCIES, "EURUSD") == "—"
+
+    fx = make_item(category=AssetCategory.CURRENCIES, ticker="EURGBP", url="/eurgbp:cur")
+    assert asset_page_url(fx) == "https://tradingeconomics.com/eurgbp:cur"
+
+    # Explicit scale (used by Vs Sector) overrides category multipliers so tiles match the legend.
+    assert change_to_rgb(0.5, AssetCategory.CURRENCIES, Timeframe.D1, scale=2.0) == change_to_rgb(
+        0.5, AssetCategory.STOCKS, Timeframe.D1, scale=2.0
+    )
+    assert change_to_rgb(0.5, AssetCategory.BONDS, Timeframe.D1, scale=2.0) == change_to_rgb(
+        0.5, AssetCategory.STOCKS, Timeframe.D1, scale=2.0
+    )
+
+    # compute_top_movers ignores inf/nan feed corruption.
+    bad = [
+        make_item(ticker="INF", pct_1d=float("inf")),
+        make_item(ticker="NAN", pct_1d=float("nan")),
+        make_item(ticker="OK", pct_1d=1.25),
+    ]
+    g, l = compute_top_movers(bad, Timeframe.D1, n=5)
+    assert [it.ticker for it in g] == ["OK"]
+    assert [it.ticker for it in l] == ["OK"]

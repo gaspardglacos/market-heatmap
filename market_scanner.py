@@ -16,7 +16,7 @@ from scanner.ui import run_app
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Finviz-style live Stocks, Indexes, Cryptos & Bonds heatmap powered by Obscura."
+        description="Finviz-style live Stocks, Indexes, Cryptos, Bonds & Currencies heatmap powered by Obscura."
     )
     parser.add_argument(
         "--interval",
