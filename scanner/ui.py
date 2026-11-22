@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 import threading
 import time
 
@@ -29,6 +30,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -821,6 +823,11 @@ class TreemapCanvas(QWidget):
         self._pinned_groups: dict[AssetCategory, str] = {}
         self._status_overlay: str = "Loading live market data..."
         self._session_note: str = ""
+        # Transient on-canvas message, for feedback when the status bar is hidden.
+        self._toast_text: str = ""
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
 
         # Startup loading state: rotating spinner + text until the first snapshot
         self._loading = True
@@ -1311,6 +1318,36 @@ class TreemapCanvas(QWidget):
     def set_session_note(self, note: str) -> None:
         """Explain frozen stock values in the tooltip; empty string clears it."""
         self._session_note = note
+
+    def show_toast(self, message: str, seconds: int = 2) -> None:
+        """Show a short-lived message over the map.
+
+        Used when the status bar is not on screen (fullscreen, narrow window).
+        """
+        self._toast_text = message
+        self._toast_timer.start(seconds * 1000)
+        self.update()
+
+    def _clear_toast(self) -> None:
+        self._toast_text = ""
+        self.update()
+
+    def _paint_toast(self, painter: QPainter, cw: float, ch: float) -> None:
+        if not self._toast_text:
+            return
+        painter.save()
+        font = _get_pct_font(max(10, min(14, int(ch / 40))))
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        box_w = min(cw - 24.0, fm.horizontalAdvance(self._toast_text) + 28.0)
+        box_h = fm.height() + 16.0
+        box = QRectF((cw - box_w) / 2.0, ch - box_h - 24.0, box_w, box_h)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(16, 20, 28, 235))
+        painter.drawRoundedRect(box, 6.0, 6.0)
+        painter.setPen(QColor("#e8eef8"))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+        painter.restore()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -1854,6 +1891,8 @@ class MainWindow(QMainWindow):
         self._group_pin_buttons: dict[str, QPushButton] = {}
         self._last_update_str = "—"
         self._sidebar_pinned = True
+        # Remembered so repeat screenshots open where the last one was saved.
+        self._screenshot_dir: str = ""
         self._drawer_open = False
         self._drawer_target_open = False
         self._session_freezer = SessionFreezer(session_clock or DEFAULT_CLOCK)
@@ -1861,6 +1900,9 @@ class MainWindow(QMainWindow):
 
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
+        # Restored pins must reach the canvas before the first snapshot, so the
+        # very first render already matches the saved view.
+        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
 
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
@@ -2301,6 +2343,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.canvas.reset_zoom())
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_map_fullscreen)
         QShortcut(QKeySequence("Escape"), self, activated=self._escape)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_screenshot)
 
         # Bottom status strip: thin, flat, no card. A hairline divider is enough.
         bottombar = QFrame()
@@ -2649,6 +2692,47 @@ class MainWindow(QMainWindow):
         else:
             self._enter_map_fullscreen()
 
+    def _save_screenshot(self) -> None:
+        """Save the map as a PNG (Ctrl+S).
+
+        Captures the canvas rather than the window: the point is to share the
+        map, and the surrounding chrome carries nothing a reader needs.
+        """
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        start_dir = self._screenshot_dir or str(Path.home())
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save map as image",
+            str(Path(start_dir) / f"market-map-{stamp}.png"),
+            "PNG image (*.png)",
+        )
+        if not path:
+            return
+        # Strip first: a trailing space would defeat the suffix check and append
+        # a second extension.
+        path = path.strip()
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        try:
+            if self.canvas.grab().save(path, "PNG"):
+                self._screenshot_dir = str(Path(path).parent)
+                self._report(f"Saved {Path(path).name}")
+            else:
+                self._report("Could not save image")
+        except Exception as exc:  # pragma: no cover - filesystem failure
+            self._report(f"Save failed: {exc}")
+
+    def _report(self, message: str) -> None:
+        """Surface a one-off message.
+
+        The status bar is hidden in map fullscreen and at narrow widths, which
+        are exactly the situations where someone takes a screenshot — so mirror
+        the message as a brief on-canvas toast there.
+        """
+        self.status_label.setText(message)
+        if getattr(self, "_map_fullscreen", False) or self.width() < 640:
+            self.canvas.show_toast(message)
+
     def _escape(self) -> None:
         """Esc leaves fullscreen only; otherwise it clears the search box."""
         if getattr(self, "_map_fullscreen", False):
@@ -2794,6 +2878,36 @@ class MainWindow(QMainWindow):
         if isinstance(excl_raw, list):
             self._filter_state.excluded_groups = {str(g) for g in excl_raw if g}
 
+        # Sector pins, stored as "Category=Group" so the owning class is
+        # unambiguous when two classes share a group name. An empty group is
+        # rejected: it matches no asset, and would hide the whole class with no
+        # sidebar row or map header left to unpin it.
+        pins_raw = s.value("v1/pinned_groups")
+        if isinstance(pins_raw, str):
+            pins_raw = [pins_raw]
+        if isinstance(pins_raw, list):
+            pins: dict[AssetCategory, str] = {}
+            for entry in pins_raw:
+                text = str(entry or "")
+                cat_txt, sep, group = text.partition("=")
+                group = group.strip()
+                if not sep or not group:
+                    continue
+                try:
+                    pins[AssetCategory(cat_txt)] = group
+                except ValueError:
+                    continue
+            self._filter_state.pinned_groups = pins
+
+        # Search query. Restored into the box without re-entering the filter
+        # pass; the first snapshot applies it.
+        search_raw = s.value("v1/search_query")
+        if isinstance(search_raw, str) and search_raw:
+            self._filter_state.search_query = search_raw
+            self.search_input.blockSignals(True)
+            self.search_input.setText(search_raw)
+            self.search_input.blockSignals(False)
+
         return restored_categories
 
     def _save_settings(self) -> None:
@@ -2814,6 +2928,16 @@ class MainWindow(QMainWindow):
             ],
         )
         s.setValue("v1/excluded_groups", sorted(self._filter_state.excluded_groups))
+        s.setValue(
+            "v1/pinned_groups",
+            [
+                f"{cat.value}={group}"
+                for cat, group in sorted(
+                    self._filter_state.pinned_groups.items(), key=lambda kv: kv[0].value
+                )
+            ],
+        )
+        s.setValue("v1/search_query", self._filter_state.search_query)
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
@@ -3106,7 +3230,35 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl(url))
         self.status_label.setText(f"Opened {item.ticker} on Trading Economics")
 
+    def _drop_dead_pins(self) -> bool:
+        """Discard pins whose group is no longer present in the feed.
+
+        A pinned group that disappears upstream (a sector renamed or
+        reclassified) would otherwise hide its whole asset class permanently:
+        `filter_assets` drops every item whose group differs, and the sidebar
+        row and map header that could unpin it are both built from live groups,
+        so neither would exist. Without this the stale pin is also re-saved on
+        every close, making the blackout permanent and invisible.
+        """
+        if not self._filter_state.pinned_groups or not self._all_items:
+            return False
+        live: dict[AssetCategory, set[str]] = {}
+        for item in self._all_items:
+            live.setdefault(item.category, set()).add(item.group)
+        stale = [
+            cat
+            for cat, group in self._filter_state.pinned_groups.items()
+            if group not in live.get(cat, set())
+        ]
+        for cat in stale:
+            self._filter_state.pinned_groups.pop(cat, None)
+        return bool(stale)
+
     def _apply_filters(self) -> None:
+        # Self-heal before filtering; only possible once real data has arrived.
+        if self._drop_dead_pins():
+            self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
+            self._rebuild_group_checkboxes()
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
         if not self._filter_state.enabled_categories:

@@ -1090,3 +1090,271 @@ def test_double_click_without_a_link_does_not_open_anything(tmp_path):
         assert "No page available" in win.status_label.text()
     finally:
         win.close()
+
+
+def _tier1_items() -> list[AssetItem]:
+    """Two groups in Stocks so pin/filter behaviour is observable."""
+    return [
+        AssetItem("Stocks:A1", "A1", "Alpha One", AssetCategory.STOCKS, "Alpha", "", 100.0, 1.0, 1.0, None, None, None, None, 5e12),
+        AssetItem("Stocks:A2", "A2", "Alpha Two", AssetCategory.STOCKS, "Alpha", "", 100.0, 2.0, 2.0, None, None, None, None, 4e12),
+        AssetItem("Stocks:B1", "B1", "Beta One", AssetCategory.STOCKS, "Beta", "", 100.0, -1.0, -1.0, None, None, None, None, 3e12),
+        AssetItem("Stocks:B2", "B2", "Beta Two", AssetCategory.STOCKS, "Beta", "", 100.0, -2.0, -2.0, None, None, None, None, 2e12),
+    ]
+
+
+def test_tier1_pins_and_search_survive_a_restart(tmp_path):
+    """Both persist and are effective on the very first render."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win._on_pin_toggled(AssetCategory.STOCKS, "Alpha")
+        win.search_input.setText("A1")
+        win._save_settings()
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "Alpha"}
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win2._filter_state.pinned_groups == {AssetCategory.STOCKS: "Alpha"}
+        assert win2.canvas._pinned_groups == {AssetCategory.STOCKS: "Alpha"}
+        assert win2._filter_state.search_query == "A1"
+        assert win2.search_input.text() == "A1"
+
+        win2.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        shown = {t.item.ticker for t in win2.canvas._layout.tiles}
+        assert shown == {"A1"}, shown
+    finally:
+        win2.close()
+
+
+def test_tier1_restored_search_filters_without_touching_the_box(tmp_path):
+    """The restored query must apply to the first snapshot by itself."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/search_query", "B2")
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert shown == {"B2"}, shown
+    finally:
+        win.close()
+
+
+def test_tier1_corrupt_pins_degrade_without_raising(tmp_path):
+    """Every malformed pin form is skipped rather than fatal."""
+    app = _app()
+    bad_values = [
+        ["Stocks"], ["Bogus=Alpha"], ["Stocks="], ["Stocks=   "],
+        ["=Alpha"], ["", "  "], [None],
+    ]
+    for raw in bad_values:
+        s = _fresh_settings(tmp_path)
+        s.setValue("v1/pinned_groups", raw)
+        s.sync()
+        win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+        try:
+            assert win._filter_state.pinned_groups == {}, (raw, win._filter_state.pinned_groups)
+        finally:
+            win.close()
+
+
+def test_tier1_bare_string_pin_is_accepted(tmp_path):
+    """A single stored entry reads back as a bare string (INI quirk)."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", "Stocks=Alpha")
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "Alpha"}
+    finally:
+        win.close()
+
+
+def test_tier1_group_name_containing_equals_round_trips(tmp_path):
+    """The split is on the FIRST '=' so a group may contain more."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", ["Stocks=A=B"])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "A=B"}
+    finally:
+        win.close()
+
+
+def test_tier1_dead_pin_is_dropped_so_a_class_cannot_stay_hidden(tmp_path):
+    """A pinned group that vanished upstream must not blackout the class.
+
+    Without self-healing the pin matches nothing, no sidebar row or map header
+    exists to unpin it, and it is re-saved on every close, so it is permanent.
+    """
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", ["Stocks=Renamed Sector"])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {}, "dead pin was not dropped"
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert shown == {"A1", "A2", "B1", "B2"}, shown
+    finally:
+        win.close()
+
+
+def test_tier1_dead_pin_survives_until_data_exists(tmp_path):
+    """Before the first snapshot there is no way to know a group is dead."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/pinned_groups", ["Stocks=Alpha"])
+    s.sync()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "Alpha"}
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        assert win._filter_state.pinned_groups == {AssetCategory.STOCKS: "Alpha"}
+    finally:
+        win.close()
+
+
+def test_tier1_screenshot_writes_a_png_of_the_canvas_not_the_window(tmp_path, monkeypatch):
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QFileDialog
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        target = tmp_path / "shot.png"
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName",
+            staticmethod(lambda *a, **k: (str(target), "PNG image (*.png)")),
+        )
+        win._save_screenshot()
+
+        assert target.exists()
+        assert target.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        img = QImage(str(target))
+        assert (img.width(), img.height()) == (win.canvas.width(), win.canvas.height())
+        assert (img.width(), img.height()) != (win.width(), win.height())
+        assert "Saved" in win.status_label.text()
+    finally:
+        win.close()
+
+
+def test_tier1_screenshot_appends_png_and_strips_whitespace(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName",
+            staticmethod(lambda *a, **k: (str(tmp_path / "bare "), "")),
+        )
+        win._save_screenshot()
+        assert (tmp_path / "bare.png").exists()
+        assert not (tmp_path / "bare .png").exists()
+    finally:
+        win.close()
+
+
+def test_tier1_screenshot_cancel_writes_nothing(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        before = set(tmp_path.iterdir())
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: ("", ""))
+        )
+        win._save_screenshot()
+        assert set(tmp_path.iterdir()) == before
+    finally:
+        win.close()
+
+
+def test_tier1_screenshot_failure_is_reported_without_raising(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        app.processEvents()
+        bad = tmp_path / "no_such_dir" / "shot.png"
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(bad), ""))
+        )
+        win._save_screenshot()
+        assert not bad.exists()
+        assert "Could not save" in win.status_label.text()
+    finally:
+        win.close()
+
+
+def test_tier1_screenshot_feedback_is_visible_in_fullscreen(tmp_path, monkeypatch):
+    """The status bar is hidden in fullscreen, so feedback must be a toast."""
+    from PySide6.QtWidgets import QFileDialog
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        win._enter_map_fullscreen()
+        app.processEvents()
+        assert not win._bottombar.isVisible()
+
+        target = tmp_path / "fs.png"
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), ""))
+        )
+        win._save_screenshot()
+        assert win.canvas._toast_text, "no visible feedback in fullscreen"
+        win._exit_map_fullscreen()
+    finally:
+        win.close()
+
+
+def test_tier1_adds_no_new_ui_surface(tmp_path):
+    """Tier 1 is persistence only: default render and controls are unchanged."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        assert win._filter_state.pinned_groups == {}
+        assert win._filter_state.search_query == ""
+        # No star, alert or colour-mode UI exists until Tier 2 is added.
+        assert not hasattr(win.canvas, "_watchlist")
+        assert not hasattr(win, "_set_color_mode")
+        assert not hasattr(win, "_set_alert_threshold")
+        shown = {t.item.ticker for t in win.canvas._layout.tiles}
+        assert shown == {"A1", "A2", "B1", "B2"}
+    finally:
+        win.close()
