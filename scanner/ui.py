@@ -2148,7 +2148,10 @@ class MainWindow(QMainWindow):
             _make_svg_icon(SVG_SEARCH, color="#8fa0bc", size=14),
             QLineEdit.ActionPosition.LeadingPosition,
         )
-        self.search_input.setMinimumWidth(40)
+        # A floor, not just a preference: at 40px the box collapsed to a sliver
+        # with an unreadable placeholder. It may shrink, but only to the point
+        # of still being a search field.
+        self.search_input.setMinimumWidth(140)
         self.search_input.setMaximumWidth(300)
         self.search_input.setFixedHeight(26)
         self.search_input.textChanged.connect(self._on_search_changed)
@@ -2210,7 +2213,12 @@ class MainWindow(QMainWindow):
 
         self.status_label = QLabel("Connecting...")
         self.status_label.setStyleSheet("color: #8f9cb0; font-size: 11px;")
-        tb_layout.addWidget(self.status_label)
+        # Shrink and elide rather than forcing the topbar wider than the window.
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
+        tb_layout.addWidget(self.status_label, 0)
 
         self._status_pill = QFrame()
         self._status_pill.setVisible(False)
@@ -2223,6 +2231,10 @@ class MainWindow(QMainWindow):
         tb_layout.addWidget(self._session_dot)
 
         self.session_label = QLabel("US —")
+        self.session_label.setMinimumWidth(0)
+        self.session_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
         self.session_label.setStyleSheet("color: #8f9cb0; font-size: 11px;")
         tb_layout.addWidget(self.session_label)
 
@@ -2324,17 +2336,56 @@ class MainWindow(QMainWindow):
         self._center_layout.addWidget(self.collapsed_rail)
 
         # Finviz-style sidebar
-        self._sidebar_width = 216
+        # Sized from the real content requirement rather than guessed. The
+        # widest unelidable row is the four alert pills (4 x 60 + 3 x 6 = 258);
+        # add the 22px layout margins and ~10px for the scrollbar. At 216 and
+        # 248 the fourth pill and "Vs Sector" were clipped.
+        self._sidebar_width = 292
         self.sidebar = QFrame(self._center_area)
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(self._sidebar_width)
         self.sidebar.setMouseTracking(True)
 
-        sb_layout = QVBoxLayout(self.sidebar)
+        # The sidebar content lives inside a scroll area. Without one, a plain
+        # QVBoxLayout squeezes its children BELOW their minimum size when the
+        # window is short: the VIEW AS card has a 134px minimum but collapsed to
+        # 15px at h=480 while its four 30px buttons kept their height, so they
+        # painted on top of each other. Scrolling keeps every row at its real
+        # size and simply lets the user reach the rest.
+        self.sb_scroll = QScrollArea()
+        self.sb_scroll.setObjectName("sidebarScroll")
+        self.sb_scroll.setWidgetResizable(True)
+        self.sb_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.sb_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.sb_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+
+        sb_inner = QWidget()
+        sb_inner.setObjectName("sidebarInner")
+        # Keep the content at its natural HEIGHT so the scroll area has
+        # something to scroll, but never let it grow wider than the viewport:
+        # with an Ignored horizontal policy on its children the inner widget
+        # kept a stale 296px width inside a 240px viewport, which clipped the
+        # right-hand button of every paired row.
+        sb_inner.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
+        sb_layout = QVBoxLayout(sb_inner)
         sb_layout.setContentsMargins(12, 8, 10, 12)
         sb_layout.setSpacing(8)
+        self.sb_scroll.setWidget(sb_inner)
 
-        # Top row with right-aligned collapse dock icon button (matches Finviz screenshot)
+        # The scroll area must be laid out inside the sidebar, or it becomes an
+        # unmanaged child that keeps whatever geometry it happened to get.
+        sb_outer = QVBoxLayout(self.sidebar)
+        sb_outer.setContentsMargins(0, 0, 0, 0)
+        sb_outer.setSpacing(0)
+        sb_outer.addWidget(self.sb_scroll)
+
+        # Top row with right-aligned collapse dock icon button.
         hdr_row = QHBoxLayout()
         hdr_row.setContentsMargins(2, 0, 0, 0)
         view_hdr = QLabel("VIEW AS")
@@ -2567,13 +2618,13 @@ class MainWindow(QMainWindow):
         self._groups_layout.setSpacing(2)
         self._groups_layout.addStretch(1)
         scroll.setWidget(self._groups_container)
-        # The list is the tallest flexible element, so it silently absorbed the
-        # entire shortfall once the new sections were added (290px -> 104px at
-        # 1600x907). A floor keeps it usable while still letting it grow on tall
-        # windows; the sidebar's own scroll area handles the rest.
-        scroll.setMinimumHeight(150)
-        scroll.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        sb_layout.addWidget(scroll, 1)
+        # A fixed height, not a flexible one. Nesting a stretchy Expanding
+        # scroll area inside the sidebar's own scroll area made the two resize
+        # each other forever and hung window construction. The outer sidebar
+        # scroll provides the flexibility now, so this list just needs a
+        # sensible fixed window onto its rows.
+        scroll.setFixedHeight(178)
+        sb_layout.addWidget(scroll)
 
         # Bottom timeframe dropdown (matches Finviz "1-Day Performance" select)
         self.tf_combo = QComboBox()
@@ -2588,10 +2639,39 @@ class MainWindow(QMainWindow):
         for tf in Timeframe:
             self.tf_combo.addItem(tf_labels[tf], tf.value)
         self.tf_combo.setFixedHeight(34)
+        # Its widest item ("1-Day Performance") gives a 274px sizeHint, which
+        # forced the whole sidebar content wider than the viewport and clipped
+        # the right-hand button of every paired row. Shrink and elide instead.
+        self.tf_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.tf_combo.setMinimumContentsLength(10)
+        self.tf_combo.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.tf_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.tf_combo.setToolTip("Performance timeframe")
         self.tf_combo.currentIndexChanged.connect(self._on_timeframe_changed)
         sb_layout.addWidget(self.tf_combo)
+
+        # Paired rows ("Market"/"Equal", "Percent"/"Vs Sector", the four alert
+        # buttons) each ask for their natural width. On a narrow sidebar that
+        # exceeds the viewport and the right-hand button gets clipped, so let
+        # them shrink and elide instead of overflowing. Declared here, after
+        # every button exists, and only for buttons laid out in pairs.
+        for _btn in (
+            self.size_cap_btn,
+            self.size_eq_btn,
+            self.size_dv_btn,
+            self.color_pct_btn,
+            self.color_sector_btn,
+            self.watch_only_btn,
+            *self._alert_buttons.values(),
+        ):
+            _btn.setMinimumWidth(0)
+            _btn.setSizePolicy(
+                QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+            )
 
         self._center_layout.addWidget(self.sidebar)
 
@@ -2645,6 +2725,12 @@ class MainWindow(QMainWindow):
 
         self.summary_label = QLabel("Waiting for data...")
         self.summary_label.setStyleSheet("color: #7d889b; font-size: 11px;")
+        # Shrink and elide rather than forcing the bottombar wider than the
+        # window; the counts are the first thing that can afford to truncate.
+        self.summary_label.setMinimumWidth(0)
+        self.summary_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
         bb_layout.addWidget(self.summary_label, 0, Qt.AlignmentFlag.AlignVCenter)
         bb_layout.addStretch(1)
 

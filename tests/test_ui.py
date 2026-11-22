@@ -2159,3 +2159,137 @@ def test_tier2_mode_badge_is_visible_only_in_vs_sector(tmp_path):
         assert win.color_mode_badge.isVisible() is False
     finally:
         win.close()
+
+
+# ---------------------------------------------------------------------------
+# Sidebar responsiveness
+# ---------------------------------------------------------------------------
+
+
+def test_sidebar_controls_never_overlap_at_any_height(tmp_path):
+    """Regression: the sidebar was a flat QVBoxLayout with no scroll, so Qt
+    squeezed children BELOW their minimum. The VIEW AS card has a 134px
+    minimum but collapsed to 15px at h=480 while its four 30px buttons kept
+    their height and painted over each other.
+    """
+    app = _app()
+    for height in (1000, 860, 797, 700, 640, 560, 480):
+        win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+        try:
+            win.resize(1400, height)
+            win._set_sidebar_pinned(True)
+            win.load_snapshot_for_test(_tier1_items(), "LIVE")
+            win.show()
+            for _ in range(3):
+                app.processEvents()
+
+            # Every category row must keep its real height and stay 30px apart.
+            rows = [cb.parent() for cb in win.category_checks.values()]
+            tops = sorted(r.mapTo(win.sidebar, r.rect().topLeft()).y() for r in rows)
+            for cb in win.category_checks.values():
+                assert cb.height() >= cb.minimumSizeHint().height() - 1, (
+                    f"h={height}: category button squeezed to {cb.height()}px"
+                )
+            # No two rows may overlap vertically.
+            for a, b in zip(tops, tops[1:]):
+                assert b - a >= 28, f"h={height}: category rows {a} and {b} overlap"
+        finally:
+            win.close()
+
+
+def test_sidebar_content_is_scrollable_when_it_does_not_fit(tmp_path):
+    """Short windows must SCROLL, not crush."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1400, 480)
+        win._set_sidebar_pinned(True)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+
+        bar = win.sb_scroll.verticalScrollBar()
+        assert bar.maximum() > 0, "short window should need scrolling"
+
+        # Everything below the fold must be reachable.
+        bar.setValue(bar.maximum())
+        app.processEvents()
+        inner = win.sb_scroll.widget()
+        vp = win.sb_scroll.viewport()
+        assert inner.height() > vp.height() or bar.maximum() == 0
+        bottom = win.tf_combo.mapTo(vp, win.tf_combo.rect().bottomLeft()).y()
+        assert bottom <= vp.height(), "timeframe selector unreachable by scrolling"
+    finally:
+        win.close()
+
+
+def test_sidebar_fits_without_scrolling_on_a_tall_window(tmp_path):
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1400, 1100)
+        win._set_sidebar_pinned(True)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+        assert win.sb_scroll.verticalScrollBar().maximum() == 0
+    finally:
+        win.close()
+
+
+def test_no_sidebar_widget_is_wider_than_the_viewport(tmp_path):
+    """Regression: the timeframe combo's 274px hint plus unelidable pills made
+    the content 296px inside a 240px viewport, clipping the right-hand button
+    of every paired row."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1400, 860)
+        win._set_sidebar_pinned(True)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+
+        vp_w = win.sb_scroll.viewport().width()
+        inner = win.sb_scroll.widget()
+        assert inner.width() <= vp_w + 1, (
+            f"sidebar content {inner.width()}px wider than viewport {vp_w}px"
+        )
+        for btn in (
+            win.size_cap_btn, win.size_eq_btn, win.size_dv_btn,
+            win.color_pct_btn, win.color_sector_btn, win.watch_only_btn,
+            *win._alert_buttons.values(),
+        ):
+            right = btn.mapTo(inner, btn.rect().topRight()).x()
+            assert right <= vp_w + 1, f"{btn.text()!r} clipped: right={right} vp={vp_w}"
+    finally:
+        win.close()
+
+
+def test_top_and_bottom_bars_do_not_overflow_at_narrow_widths(tmp_path):
+    from PySide6.QtWidgets import QWidget
+
+    app = _app()
+    for width in (1600, 1200, 1000, 800, 640, 480):
+        win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+        try:
+            win.resize(width, 800)
+            win.load_snapshot_for_test(_tier1_items(), "LIVE")
+            win.show()
+            for _ in range(3):
+                app.processEvents()
+            for bar_name, bar in (("topbar", win._topbar), ("bottombar", win._bottombar)):
+                bw = bar.width()
+                for child in bar.findChildren(QWidget):
+                    if not child.isVisible() or child.parent() is not bar:
+                        continue
+                    right = child.mapTo(bar, child.rect().topRight()).x()
+                    assert right <= bw + 2, (
+                        f"{bar_name} width {width}: {type(child).__name__} "
+                        f"overflows (right={right} > {bw})"
+                    )
+        finally:
+            win.close()
