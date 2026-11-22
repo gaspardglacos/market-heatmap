@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Any
 
 from scanner.models import AssetCategory, AssetItem, SizeMode
 
@@ -48,6 +49,233 @@ class TreemapLayout:
     categories: list[CategoryBox]
     groups: list[GroupBox]
     tiles: list[TileBox]
+
+
+@dataclass(frozen=True, slots=True)
+class _GroupPlan:
+    title: str
+    items: list[AssetItem]
+    fracs: list[float]
+
+
+@dataclass(frozen=True, slots=True)
+class _CategoryPlan:
+    category: AssetCategory
+    show_group_headers: bool
+    group_plans: list[_GroupPlan]
+    group_fracs: list[float]
+
+
+@dataclass(frozen=True, slots=True)
+class TreemapPlan:
+    """Pre-grouped, pre-weighted, pre-sorted layout plan reusable across window resizes."""
+
+    cat_plans: list[_CategoryPlan]
+    cat_fracs: list[float]
+
+
+def _squarify_sorted_fracs(
+    fracs: list[float],
+    bx: float,
+    by: float,
+    bw: float,
+    bh: float,
+) -> list[Rect]:
+    """Allocation-minimal squarifier for pre-sorted descending fractions summing to 1.0."""
+    n = len(fracs)
+    if n == 0 or bw <= 0.0 or bh <= 0.0:
+        return [Rect(bx, by, 0.0, 0.0) for _ in range(n)]
+    if n == 1:
+        return [Rect(bx, by, bw, bh)]
+
+    total_area = bw * bh
+    out: list[Rect] = []
+    append = out.append
+    row_start = 0
+    f_sum = fracs[0]
+    f_max = fracs[0]
+    f_min = fracs[0]
+
+    for i in range(1, n):
+        short_side = bw if bw < bh else bh
+        if short_side <= 0.0:
+            # Flush pending row and remaining items as zero-area
+            z = Rect(bx, by, 0.0, 0.0)
+            for _ in range(row_start, n):
+                append(z)
+            return out
+
+        f = fracs[i]
+        k = (short_side * short_side) / total_area
+        s2 = f_sum * f_sum
+        a1 = (k * f_max) / s2
+        b1 = s2 / (k * f_min)
+        cur_worst = a1 if a1 > b1 else b1
+
+        nf = f_sum + f
+        nf2 = nf * nf
+        a2 = (k * f_max) / nf2
+        b2 = nf2 / (k * f)
+        new_worst = a2 if a2 > b2 else b2
+
+        if new_worst <= cur_worst:
+            f_sum = nf
+            f_min = f
+        else:
+            row_area = f_sum * total_area
+            if bw >= bh:
+                strip_w = row_area / bh
+                scale_h = bh / f_sum
+                cy = by
+                for j in range(row_start, i):
+                    rh = fracs[j] * scale_h
+                    append(Rect(bx, cy, strip_w, rh))
+                    cy += rh
+                bx += strip_w
+                bw = bw - strip_w
+                if bw < 0.0:
+                    bw = 0.0
+            else:
+                strip_h = row_area / bw
+                scale_w = bw / f_sum
+                cx = bx
+                for j in range(row_start, i):
+                    rw = fracs[j] * scale_w
+                    append(Rect(cx, by, rw, strip_h))
+                    cx += rw
+                by += strip_h
+                bh = bh - strip_h
+                if bh < 0.0:
+                    bh = 0.0
+            row_start = i
+            f_sum = f
+            f_max = f
+            f_min = f
+
+    # Flush final row
+    if bw <= 0.0 or bh <= 0.0 or f_sum <= 0.0:
+        z = Rect(bx, by, 0.0, 0.0)
+        for _ in range(row_start, n):
+            append(z)
+    elif bw >= bh:
+        strip_w = (f_sum * total_area) / bh
+        scale_h = bh / f_sum
+        cy = by
+        for j in range(row_start, n):
+            rh = fracs[j] * scale_h
+            append(Rect(bx, cy, strip_w, rh))
+            cy += rh
+    else:
+        strip_h = (f_sum * total_area) / bw
+        scale_w = bw / f_sum
+        cx = bx
+        for j in range(row_start, n):
+            rw = fracs[j] * scale_w
+            append(Rect(cx, by, rw, strip_h))
+            cx += rw
+
+    return out
+
+
+def _squarify_tiles_into(
+    items: list[AssetItem],
+    fracs: list[float],
+    bx: float,
+    by: float,
+    bw: float,
+    bh: float,
+    tile_boxes: list[TileBox],
+) -> None:
+    """Emit TileBox entries directly into tile_boxes with zero intermediate rect lists."""
+    n = len(fracs)
+    if n == 0 or bw <= 0.0 or bh <= 0.0:
+        return
+    append = tile_boxes.append
+    if n == 1:
+        append(TileBox(item=items[0], rect=Rect(bx, by, bw, bh)))
+        return
+
+    total_area = bw * bh
+    row_start = 0
+    f_sum = fracs[0]
+    f_max = fracs[0]
+    f_min = fracs[0]
+
+    for i in range(1, n):
+        short_side = bw if bw < bh else bh
+        if short_side <= 0.0:
+            z = Rect(bx, by, 0.0, 0.0)
+            for j in range(row_start, n):
+                append(TileBox(item=items[j], rect=z))
+            return
+
+        f = fracs[i]
+        k = (short_side * short_side) / total_area
+        s2 = f_sum * f_sum
+        a1 = (k * f_max) / s2
+        b1 = s2 / (k * f_min)
+        cur_worst = a1 if a1 > b1 else b1
+
+        nf = f_sum + f
+        nf2 = nf * nf
+        a2 = (k * f_max) / nf2
+        b2 = nf2 / (k * f)
+        new_worst = a2 if a2 > b2 else b2
+
+        if new_worst <= cur_worst:
+            f_sum = nf
+            f_min = f
+        else:
+            row_area = f_sum * total_area
+            if bw >= bh:
+                strip_w = row_area / bh
+                scale_h = bh / f_sum
+                cy = by
+                for j in range(row_start, i):
+                    rh = fracs[j] * scale_h
+                    append(TileBox(item=items[j], rect=Rect(bx, cy, strip_w, rh)))
+                    cy += rh
+                bx += strip_w
+                bw = bw - strip_w
+                if bw < 0.0:
+                    bw = 0.0
+            else:
+                strip_h = row_area / bw
+                scale_w = bw / f_sum
+                cx = bx
+                for j in range(row_start, i):
+                    rw = fracs[j] * scale_w
+                    append(TileBox(item=items[j], rect=Rect(cx, by, rw, strip_h)))
+                    cx += rw
+                by += strip_h
+                bh = bh - strip_h
+                if bh < 0.0:
+                    bh = 0.0
+            row_start = i
+            f_sum = f
+            f_max = f
+            f_min = f
+
+    if bw <= 0.0 or bh <= 0.0 or f_sum <= 0.0:
+        z = Rect(bx, by, 0.0, 0.0)
+        for j in range(row_start, n):
+            append(TileBox(item=items[j], rect=z))
+    elif bw >= bh:
+        strip_w = (f_sum * total_area) / bh
+        scale_h = bh / f_sum
+        cy = by
+        for j in range(row_start, n):
+            rh = fracs[j] * scale_h
+            append(TileBox(item=items[j], rect=Rect(bx, cy, strip_w, rh)))
+            cy += rh
+    else:
+        strip_h = (f_sum * total_area) / bw
+        scale_w = bw / f_sum
+        cx = bx
+        for j in range(row_start, n):
+            rw = fracs[j] * scale_w
+            append(TileBox(item=items[j], rect=Rect(cx, by, rw, strip_h)))
+            cx += rw
 
 
 def _layout_row_indexed(
@@ -248,50 +476,39 @@ def _item_weight(item: AssetItem, size_mode: SizeMode, fallback_val: float) -> f
     return fallback_val
 
 
-def compute_treemap(
+def _norm_sorted_pairs(pairs: list[tuple[Any, float]]) -> tuple[list[Any], list[float]]:
+    """Sort (obj, weight) descending and normalize weights to fractions summing to 1.0."""
+    pairs.sort(key=lambda p: p[1], reverse=True)
+    total = 0.0
+    for _, w in pairs:
+        total += w if w > 1e-9 else 1e-9
+    inv = 1.0 / total
+    objs = [p[0] for p in pairs]
+    fracs = [(p[1] if p[1] > 1e-9 else 1e-9) * inv for p in pairs]
+    return objs, fracs
+
+
+def prepare_treemap_plan(
     items: list[AssetItem],
-    width: float,
-    height: float,
     size_mode: SizeMode = SizeMode.MARKET_CAP,
     pinned_groups: dict[AssetCategory, str] | None = None,
-) -> TreemapLayout:
-    if not items or width <= 1 or height <= 1:
-        return TreemapLayout(categories=[], groups=[], tiles=[])
+) -> TreemapPlan:
+    """Build a geometry-independent pre-sorted treemap plan (reused across resizes)."""
+    if not items:
+        return TreemapPlan(cat_plans=[], cat_fracs=[])
 
     pinned_groups = pinned_groups or {}
-
-    # Partition by category with balanced sqrt(count) weighting so huge $65T Indexes
-    # do not crush Stocks, Cryptos, or Bonds when multiple categories are shown.
     by_category: dict[AssetCategory, list[AssetItem]] = defaultdict(list)
     for item in items:
         by_category[item.category].append(item)
 
     cat_order = [c for c in AssetCategory if c in by_category]
-    cat_weights = [math.sqrt(len(by_category[c])) for c in cat_order]
-    root_bounds = Rect(0.0, 0.0, float(width), float(height))
-    cat_rects = squarify_rects(cat_weights, root_bounds)
+    cat_pairs: list[tuple[_CategoryPlan, float]] = []
 
-    category_boxes: list[CategoryBox] = []
-    group_boxes: list[GroupBox] = []
-    tile_boxes: list[TileBox] = []
-
-    show_cat_headers = len(cat_order) > 1 or height >= 260
-
-    for cat, crect in zip(cat_order, cat_rects):
+    for cat in cat_order:
         cat_items = by_category[cat]
-        cat_pad = 2.0 if len(cat_order) > 1 else 0.0
-        inner_cat = crect.inset(cat_pad, cat_pad, cat_pad, cat_pad)
+        cat_weight = math.sqrt(len(cat_items))
 
-        cat_hdr_h = 18.0 if (show_cat_headers and inner_cat.h >= 60 and inner_cat.w >= 70) else 0.0
-        cat_hdr_rect = Rect(inner_cat.x, inner_cat.y, inner_cat.w, cat_hdr_h)
-        category_boxes.append(CategoryBox(category=cat, rect=inner_cat, header_rect=cat_hdr_rect))
-
-        content_cat = inner_cat.inset(0.0, cat_hdr_h)
-        if content_cat.w <= 1 or content_cat.h <= 1:
-            continue
-
-        # Fallback metric within category for items missing market_cap / dollar_volume.
-        # Skip scanning & sorting completely for Equal / Currencies / Commodities modes.
         if (
             size_mode is SizeMode.EQUAL
             or cat is AssetCategory.CURRENCIES
@@ -309,40 +526,101 @@ def compute_treemap(
         for it in cat_items:
             by_group[it.group or cat.value].append(it)
 
-        group_names = list(by_group.keys())
-        # Compute item weights once per item instead of twice (group sum + tile squarify).
-        grp_item_weights: list[list[float]] = [
-            [_item_weight(it, size_mode, fallback_cap) for it in by_group[g]]
-            for g in group_names
-        ]
-        group_weights = [sum(ws) for ws in grp_item_weights]
-        group_rects = squarify_rects(group_weights, content_cat)
-        # Header bands are only informative when a category holds several
-        # groups — except when a group is pinned. A pinned sector's header is
-        # the only control that can unpin it, so it must always be drawn.
-        is_pinned = cat in pinned_groups
-        show_group_headers = len(group_names) > 1 or is_pinned
+        grp_pairs: list[tuple[_GroupPlan, float]] = []
+        for gname, g_items in by_group.items():
+            ipairs: list[tuple[AssetItem, float]] = []
+            g_sum = 0.0
+            for it in g_items:
+                w = _item_weight(it, size_mode, fallback_cap)
+                w_safe = w if w > 1e-9 else 1e-9
+                g_sum += w_safe
+                ipairs.append((it, w_safe))
+            if size_mode is not SizeMode.EQUAL:
+                ipairs.sort(key=lambda p: p[1], reverse=True)
+            inv_g = 1.0 / g_sum
+            s_items = [p[0] for p in ipairs]
+            s_fracs = [p[1] * inv_g for p in ipairs]
+            grp_pairs.append((_GroupPlan(title=gname, items=s_items, fracs=s_fracs), g_sum))
 
-        for gname, grect, item_weights in zip(group_names, group_rects, grp_item_weights):
-            g_items = by_group[gname]
-            g_pad = 1.5 if show_group_headers else 0.0
-            inner_grp = grect.inset(g_pad, g_pad, g_pad, g_pad)
-            # A header needs room for a title and the pin affordance. Narrow
-            # slivers that are still tall enough keep a band so they stay
-            # pinnable; very short boxes drop it.
+        group_plans, group_fracs = _norm_sorted_pairs(grp_pairs)
+        show_group_headers = len(group_plans) > 1 or (cat in pinned_groups)
+        cplan = _CategoryPlan(
+            category=cat,
+            show_group_headers=show_group_headers,
+            group_plans=group_plans,
+            group_fracs=group_fracs,
+        )
+        cat_pairs.append((cplan, cat_weight))
+
+    cat_plans, cat_fracs = _norm_sorted_pairs(cat_pairs)
+    return TreemapPlan(cat_plans=cat_plans, cat_fracs=cat_fracs)
+
+
+def layout_treemap_plan(plan: TreemapPlan, width: float, height: float) -> TreemapLayout:
+    """Compute exact category/group/tile Rects from a pre-sorted TreemapPlan."""
+    if not plan.cat_plans or width <= 1 or height <= 1:
+        return TreemapLayout(categories=[], groups=[], tiles=[])
+
+    w = float(width)
+    h = float(height)
+    cat_plans = plan.cat_plans
+    n_cats = len(cat_plans)
+    cat_rects = _squarify_sorted_fracs(plan.cat_fracs, 0.0, 0.0, w, h)
+
+    category_boxes: list[CategoryBox] = []
+    group_boxes: list[GroupBox] = []
+    tile_boxes: list[TileBox] = []
+
+    show_cat_headers = n_cats > 1 or height >= 260
+    cat_pad = 2.0 if n_cats > 1 else 0.0
+
+    for cplan, crect in zip(cat_plans, cat_rects):
+        cat = cplan.category
+        inner_cat = crect.inset(cat_pad, cat_pad, cat_pad, cat_pad) if cat_pad else crect
+
+        cat_hdr_h = 18.0 if (show_cat_headers and inner_cat.h >= 60 and inner_cat.w >= 70) else 0.0
+        cat_hdr_rect = Rect(inner_cat.x, inner_cat.y, inner_cat.w, cat_hdr_h)
+        category_boxes.append(CategoryBox(category=cat, rect=inner_cat, header_rect=cat_hdr_rect))
+
+        content_cat = inner_cat.inset(0.0, cat_hdr_h) if cat_hdr_h else inner_cat
+        if content_cat.w <= 1 or content_cat.h <= 1:
+            continue
+
+        group_rects = _squarify_sorted_fracs(
+            cplan.group_fracs, content_cat.x, content_cat.y, content_cat.w, content_cat.h
+        )
+        show_group_headers = cplan.show_group_headers
+        g_pad = 1.5 if show_group_headers else 0.0
+
+        for gplan, grect in zip(cplan.group_plans, group_rects):
+            inner_grp = grect.inset(g_pad, g_pad, g_pad, g_pad) if g_pad else grect
             fits = inner_grp.h >= 44 and inner_grp.w >= 30
             grp_hdr_h = 15.0 if (show_group_headers and fits) else 0.0
             grp_hdr_rect = Rect(inner_grp.x, inner_grp.y, inner_grp.w, grp_hdr_h)
             group_boxes.append(
-                GroupBox(category=cat, title=gname, rect=inner_grp, header_rect=grp_hdr_rect)
+                GroupBox(category=cat, title=gplan.title, rect=inner_grp, header_rect=grp_hdr_rect)
             )
 
-            tile_area = inner_grp.inset(0.0, grp_hdr_h)
-            if tile_area.w <= 0.5 or tile_area.h <= 0.5:
+            tx = inner_grp.x
+            ty = inner_grp.y + grp_hdr_h
+            tw = inner_grp.w
+            th = inner_grp.h - grp_hdr_h
+            if tw <= 0.5 or th <= 0.5:
                 continue
 
-            t_rects = squarify_rects(item_weights, tile_area)
-            for it, trect in zip(g_items, t_rects):
-                tile_boxes.append(TileBox(item=it, rect=trect))
+            _squarify_tiles_into(gplan.items, gplan.fracs, tx, ty, tw, th, tile_boxes)
 
     return TreemapLayout(categories=category_boxes, groups=group_boxes, tiles=tile_boxes)
+
+
+def compute_treemap(
+    items: list[AssetItem],
+    width: float,
+    height: float,
+    size_mode: SizeMode = SizeMode.MARKET_CAP,
+    pinned_groups: dict[AssetCategory, str] | None = None,
+) -> TreemapLayout:
+    if not items or width <= 1 or height <= 1:
+        return TreemapLayout(categories=[], groups=[], tiles=[])
+    plan = prepare_treemap_plan(items, size_mode, pinned_groups)
+    return layout_treemap_plan(plan, width, height)

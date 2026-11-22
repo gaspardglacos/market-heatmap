@@ -865,6 +865,7 @@ _FM_TICKER: dict[int, QFontMetrics] = {}
 _FM_PCT: dict[int, QFontMetrics] = {}
 _FONT_CAT_HDR: dict[int, tuple[QFont, QFontMetrics]] = {}
 _FONT_GRP_HDR: dict[int, tuple[QFont, QFontMetrics]] = {}
+_TICKER_ADVANCE: dict[tuple[str, int], int] = {}
 _FIT_TICKER_CACHE: dict[tuple[str, int, int], tuple[QFont, str]] = {}
 _QCOLOR_CACHE: dict[tuple[int, int, int], QColor] = {}
 
@@ -909,34 +910,43 @@ def _get_ticker_font(pt: int) -> tuple[QFont, QFontMetrics]:
     return f, _FM_TICKER[pt]
 
 
+def _ticker_advance(ticker: str, pt: int) -> tuple[QFont, QFontMetrics, int]:
+    font, fm = _get_ticker_font(pt)
+    akey = (ticker, pt)
+    adv = _TICKER_ADVANCE.get(akey)
+    if adv is None:
+        adv = fm.horizontalAdvance(ticker)
+        if len(_TICKER_ADVANCE) >= 16384:
+            _TICKER_ADVANCE.clear()
+        _TICKER_ADVANCE[akey] = adv
+    return font, fm, adv
+
+
 def _fit_ticker_font(ticker: str, max_pt: int, avail_w: float) -> tuple[QFont, str]:
     """Fit 6-char tickers (forex/crypto) by stepping down font size before eliding."""
+    font, fm, adv = _ticker_advance(ticker, max_pt)
+    if adv <= avail_w:
+        return font, ticker
+
+    if max_pt > 7 and adv > 0:
+        pt = max(7, min(max_pt - 1, int(max_pt * avail_w / adv)))
+        font, fm, adv = _ticker_advance(ticker, pt)
+        while pt > 7 and adv > avail_w:
+            pt -= 1
+            font, fm, adv = _ticker_advance(ticker, pt)
+        if adv <= avail_w:
+            return font, ticker
+
+    # Rare elide path: cache by (ticker, pt, int(avail_w))
     iw = int(avail_w)
-    key = (ticker, max_pt, iw)
-    cached = _FIT_TICKER_CACHE.get(key)
+    ekey = (ticker, font.pointSize(), iw)
+    cached = _FIT_TICKER_CACHE.get(ekey)
     if cached is not None:
         return cached
-
-    font, fm = _get_ticker_font(max_pt)
-    adv = fm.horizontalAdvance(ticker)
-    if adv <= avail_w:
-        res = (font, ticker)
-    else:
-        res = None
-        if max_pt > 7 and adv > 0:
-            pt = max(7, min(max_pt - 1, int(max_pt * avail_w / adv)))
-            font, fm = _get_ticker_font(pt)
-            while pt > 7 and fm.horizontalAdvance(ticker) > avail_w:
-                pt -= 1
-                font, fm = _get_ticker_font(pt)
-            if fm.horizontalAdvance(ticker) <= avail_w:
-                res = (font, ticker)
-        if res is None:
-            res = (font, fm.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, iw)))
-
+    res = (font, fm.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, iw)))
     if len(_FIT_TICKER_CACHE) >= 4096:
         _FIT_TICKER_CACHE.clear()
-    _FIT_TICKER_CACHE[key] = res
+    _FIT_TICKER_CACHE[ekey] = res
     return res
 
 

@@ -293,3 +293,82 @@ def test_partial_startup_callback_streams_fast_tabs_before_slow_ones():
     assert len(res.items) == 2
     # Each tab extracted exactly once (no double extraction in Phase B)
     assert len(extract_calls) == 2
+
+
+def test_persistent_poll_helper_sends_tiny_call_and_self_heals_on_reload():
+    client = TradingEconomicsClient()
+    tab = _mk_tab(AssetCategory.STOCKS, 0)
+    sent_exprs: list[str] = []
+    responses = [
+        # 1st call installs window.__tePoll and returns full payload
+        {
+            "result": {
+                "result": {
+                    "value": {
+                        "full": [
+                            {
+                                "group": "Technology",
+                                "ticker": "AAPL",
+                                "name": "Apple",
+                                "value": 3e12,
+                                "price": 200.0,
+                                "change": 2.0,
+                                "p_change": 1.0,
+                                "live_pct": "+1.00%",
+                                "url": "/aapl:us",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        # 2nd call sends tiny window.__tePoll() call -> unchanged
+        {"result": {"result": {"value": {"u": 1}}}},
+        # 3rd call simulates page reload -> {m: 1} triggers automatic reinstall!
+        {"result": {"result": {"value": {"m": 1}}}},
+        # 4th call (automatic reinstall) returns refreshed full payload
+        {
+            "result": {
+                "result": {
+                    "value": {
+                        "full": [
+                            {
+                                "group": "Technology",
+                                "ticker": "AAPL",
+                                "name": "Apple",
+                                "value": 3e12,
+                                "price": 204.0,
+                                "change": 6.0,
+                                "p_change": 3.0,
+                                "live_pct": "+3.00%",
+                                "url": "/aapl:us",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    ]
+    idx = 0
+
+    async def fake_call(method, params=None, session_id=None):
+        nonlocal idx
+        sent_exprs.append((params or {}).get("expression", ""))
+        resp = responses[idx]
+        idx += 1
+        return resp
+
+    client.call = fake_call  # type: ignore[method-assign]
+
+    items1 = asyncio.run(client._extract_tab(tab))
+    assert len(items1) == 1 and tab.poll_installed is True
+    assert "window.__tePoll =" in sent_exprs[0]
+
+    items2 = asyncio.run(client._extract_tab(tab))
+    assert items2 is items1
+    assert len(sent_exprs[1]) < 60
+
+    items3 = asyncio.run(client._extract_tab(tab))
+    assert len(items3) == 1 and items3[0].pct_1d == 3.0
+    assert len(sent_exprs) == 4
+    assert "window.__tePoll =" in sent_exprs[3]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QToolTip, QWidget
 
@@ -42,7 +42,15 @@ from scanner.theme import (
     _get_qcolor,
     _get_ticker_font,
 )
-from scanner.treemap import Rect, TileBox, TreemapLayout, compute_treemap
+from scanner.treemap import (
+    Rect,
+    TileBox,
+    TreemapLayout,
+    TreemapPlan,
+    compute_treemap,
+    layout_treemap_plan,
+    prepare_treemap_plan,
+)
 
 
 class TreemapCanvas(QWidget):
@@ -141,13 +149,24 @@ class TreemapCanvas(QWidget):
         self._last_hit_pos: QPointF | None = None
         # Spatial & incremental update caches
         self._geom_key: tuple | None = None
+        self._treemap_plan: TreemapPlan | None = None
+        self._appearance_env: tuple | None = None
         self._tile_by_id: dict[str, TileBox] = {}
         self._tile_render_sig: list[tuple[tuple[int, int, int], str, str, bool, bool]] = []
-        self._tiles_by_group: list[tuple[Rect, list[TileBox]]] = []
+        self._tiles_by_group: list[tuple[Rect, list[int]]] = []
         self._cached_tooltip_id: str | None = None
         self._cached_tooltip_html: str = ""
         self._last_tooltip_pos: QPointF | None = None
         self._cursor_shape: Qt.CursorShape | None = None
+        self._cached_dpr: float = 1.0
+        # Coalesced hover tooltip timer: hover outline paints immediately at 120+ FPS,
+        # while Rich-Text HTML tooltip layout waits 35ms so rapid sweeps never stall input.
+        self._tooltip_timer = QTimer(self)
+        self._tooltip_timer.setSingleShot(True)
+        self._tooltip_timer.setInterval(35)
+        self._tooltip_timer.timeout.connect(self._flush_pending_tooltip)
+        self._pending_tooltip: tuple[QPoint, str, object] | None = None
+        self._tooltip_visible: bool = False
 
     def set_data(
         self,
@@ -278,14 +297,14 @@ class TreemapCanvas(QWidget):
     def _build_spatial_index(self) -> None:
         """Index tiles by ID (O(1) hover ring) and by group bounding rect (fast hit-test)."""
         tile_by_id: dict[str, TileBox] = {}
-        by_group_tiles: dict[tuple[AssetCategory, str], list[TileBox]] = {}
-        for tb in self._layout.tiles:
+        by_group_idxs: dict[tuple[AssetCategory, str], list[int]] = {}
+        for idx, tb in enumerate(self._layout.tiles):
             it = tb.item
             tile_by_id[it.id] = tb
-            by_group_tiles.setdefault((it.category, it.group or it.category.value), []).append(tb)
+            by_group_idxs.setdefault((it.category, it.group or it.category.value), []).append(idx)
         self._tile_by_id = tile_by_id
         self._tiles_by_group = [
-            (gbox.rect, by_group_tiles.get((gbox.category, gbox.title), []))
+            (gbox.rect, by_group_idxs.get((gbox.category, gbox.title), []))
             for gbox in self._layout.groups
         ]
 
@@ -316,9 +335,10 @@ class TreemapCanvas(QWidget):
         )
 
     def _recompute_geometry_only(self) -> None:
-        """Fast resize path: recompute tile rects while reusing cached colors/labels."""
+        """Fast resize path: reuse pre-sorted TreemapPlan and existing tile appearance."""
         if not self._items:
             self._geom_key = None
+            self._treemap_plan = None
             self._layout = TreemapLayout([], [], [])
             self._tile_cache = []
             self._tile_render_sig = []
@@ -328,47 +348,59 @@ class TreemapCanvas(QWidget):
             self.update()
             return
 
-        if not self._tile_cache or len(self._tile_cache) != len(self._items):
+        if (
+            self._treemap_plan is None
+            or not self._tile_cache
+            or len(self._tile_cache) != len(self._items)
+        ):
             self._recompute()
             return
 
-        new_gkey = self._geometry_key()
-        if new_gkey == self._geom_key:
+        w = self.width()
+        h = self.height()
+        if self._geom_key is not None and self._geom_key[0] == w and self._geom_key[1] == h:
             return
 
-        old_appearance = {
-            tb.item.id: (clr, pct_txt, price_txt)
-            for tb, clr, pct_txt, price_txt in self._tile_cache
-        }
-        old_sigs = {
-            tb.item.id: sig
-            for (tb, _, _, _), sig in zip(self._tile_cache, self._tile_render_sig)
-        }
-        self._layout = compute_treemap(
-            self._items,
-            float(self.width()),
-            float(self.height()),
-            self._size_mode,
-            pinned_groups=self._pinned_groups,
-        )
-        self._geom_key = new_gkey
+        new_layout = layout_treemap_plan(self._treemap_plan, float(w), float(h))
+        new_tiles = new_layout.tiles
+        old_cache = self._tile_cache
+
+        # Fast order-matched rebind (plan always emits tiles in deterministic sorted order)
+        if len(new_tiles) == len(old_cache) and (
+            not new_tiles or new_tiles[0].item is old_cache[0][0].item
+        ):
+            new_cache = [
+                (tb, clr, pct_txt, price_txt)
+                for tb, (_, clr, pct_txt, price_txt) in zip(new_tiles, old_cache)
+            ]
+            # _tile_render_sig order is identical — no rebuild needed!
+        else:
+            old_appearance = {
+                tb.item.id: (clr, pct_txt, price_txt)
+                for tb, clr, pct_txt, price_txt in old_cache
+            }
+            old_sigs = {
+                tb.item.id: sig
+                for (tb, _, _, _), sig in zip(old_cache, self._tile_render_sig)
+            }
+            new_cache = []
+            new_sigs = []
+            for tb in new_tiles:
+                iid = tb.item.id
+                app = old_appearance.get(iid)
+                if app is None:
+                    self._geom_key = None
+                    self._recompute()
+                    return
+                new_cache.append((tb, app[0], app[1], app[2]))
+                new_sigs.append(old_sigs[iid])
+            self._tile_render_sig = new_sigs
+
+        self._layout = new_layout
+        if self._geom_key is not None:
+            self._geom_key = (w, h, self._geom_key[2], self._geom_key[3], self._geom_key[4])
         self._build_spatial_index()
-
-        new_cache: list[tuple[TileBox, QColor, str, str]] = []
-        new_sigs: list[tuple[tuple[int, int, int], str, str, bool, bool]] = []
-        for tb in self._layout.tiles:
-            iid = tb.item.id
-            app = old_appearance.get(iid)
-            if app is None:
-                # Fallback if any id was missing
-                self._geom_key = None
-                self._recompute()
-                return
-            new_cache.append((tb, app[0], app[1], app[2]))
-            new_sigs.append(old_sigs[iid])
-
         self._tile_cache = new_cache
-        self._tile_render_sig = new_sigs
         self._layout_version += 1
         self._settled_key = None
         self._last_hit_pos = None
@@ -385,6 +417,74 @@ class TreemapCanvas(QWidget):
             and len(self._layout.tiles) == len(self._items)
             and bool(self._items)
         )
+
+        tf = self._timeframe
+        threshold = self._alert_threshold
+        color_mode = self._color_mode
+        watchlist = self._watchlist
+        env = (tf, threshold, color_mode, frozenset(watchlist))
+
+        # Ultra-fast incremental path: geometry + mode/timeframe/watchlist unchanged in PERCENT mode.
+        # Unchanged immutable AssetItem objects skip change_to_rgb / format_pct / format_price completely!
+        if (
+            same_geom
+            and env == self._appearance_env
+            and color_mode is ColorMode.PERCENT
+            and len(self._tile_cache) == len(self._items)
+        ):
+            items_by_id = {it.id: it for it in self._items}
+            tiles = self._layout.tiles
+            cache = self._tile_cache
+            sigs = self._tile_render_sig
+            tile_by_id = self._tile_by_id
+            alert_ids = self._alert_ids
+            dirty: list[int] = []
+            for idx, (old_tb, _, _, _) in enumerate(cache):
+                old_item = old_tb.item
+                iid = old_item.id
+                new_item = items_by_id[iid]
+                if new_item is old_item:
+                    continue
+                new_tb = TileBox(item=new_item, rect=old_tb.rect)
+                tiles[idx] = new_tb
+                tile_by_id[iid] = new_tb
+                pct = new_item.pct_for(tf)
+                rgb = change_to_rgb(pct, new_item.category, tf, scale=None)
+                pct_txt = format_pct(pct)
+                if new_item.price is not None:
+                    unit = "%" if new_item.category is AssetCategory.BONDS else ""
+                    price_txt = format_price(new_item.price, new_item.category, new_item.ticker) + unit
+                else:
+                    price_txt = ""
+                is_alert = threshold is not None and pct is not None and abs(pct) >= threshold
+                if is_alert:
+                    alert_ids.add(iid)
+                else:
+                    alert_ids.discard(iid)
+                is_star = iid in watchlist
+                new_sig = (rgb, pct_txt, price_txt, is_star, is_alert)
+                cache[idx] = (new_tb, _get_qcolor(rgb[0], rgb[1], rgb[2]), pct_txt, price_txt)
+                if new_sig != sigs[idx]:
+                    sigs[idx] = new_sig
+                    dirty.append(idx)
+
+            if not dirty:
+                return
+            self._cached_tooltip_id = None
+            if (
+                len(dirty) <= 48
+                and self._settled_pixmap is not None
+                and self._settled_key == self._settled_viewport_key()
+                and not (self._anim_timer.isActive() or self._drag_active)
+            ):
+                self._patch_settled_tiles(dirty)
+                return
+            self._layout_version += 1
+            self._settled_key = None
+            self._last_hit_pos = None
+            self.update()
+            return
+
         if same_geom:
             # Reuse existing squarified rects — re-bind latest AssetItem objects only.
             items_by_id = {it.id: it for it in self._items}
@@ -399,19 +499,18 @@ class TreemapCanvas(QWidget):
             )
             self._build_spatial_index()
         else:
-            self._layout = compute_treemap(
-                self._items,
-                float(self.width()),
-                float(self.height()),
-                self._size_mode,
-                pinned_groups=self._pinned_groups,
-            )
+            if not self._items or self.width() <= 1 or self.height() <= 1:
+                self._treemap_plan = None
+                self._layout = TreemapLayout([], [], [])
+            else:
+                plan = prepare_treemap_plan(
+                    self._items, self._size_mode, pinned_groups=self._pinned_groups
+                )
+                self._treemap_plan = plan
+                self._layout = layout_treemap_plan(plan, float(self.width()), float(self.height()))
             self._geom_key = new_gkey
             self._build_spatial_index()
 
-        tf = self._timeframe
-        threshold = self._alert_threshold
-        color_mode = self._color_mode
         averages = (
             self._sector_averages()
             if color_mode is ColorMode.RELATIVE_SECTOR
@@ -431,10 +530,9 @@ class TreemapCanvas(QWidget):
             scale = max(RELATIVE_COLOR_FLOOR, spread)
         self._last_relative_scale = scale if color_mode is ColorMode.RELATIVE_SECTOR else None
 
-        alert_ids: set[str] = set()
-        watchlist = self._watchlist
-        cache: list[tuple[TileBox, QColor, str, str]] = []
-        sigs: list[tuple[tuple[int, int, int], str, str, bool, bool]] = []
+        alert_ids = set()
+        cache = []
+        sigs = []
         for tb in self._layout.tiles:
             item = tb.item
             pct = item.pct_for(tf)
@@ -459,6 +557,7 @@ class TreemapCanvas(QWidget):
         self._alert_ids = alert_ids
         self._tile_cache = cache
         self._tile_render_sig = sigs
+        self._appearance_env = env
         # Invalidate tooltip cache if the hovered item's data changed
         self._cached_tooltip_id = None
 
@@ -500,6 +599,7 @@ class TreemapCanvas(QWidget):
         vp = QPainter(pm)
         vp.setBrush(Qt.BrushStyle.NoBrush)
         align_center = Qt.AlignmentFlag.AlignCenter
+        pstate: list[object] = [None, None]
         dirty_rect: QRect | None = None
         for idx in dirty_indices:
             tb, fill_color, pct_txt, price_txt = self._tile_cache[idx]
@@ -512,10 +612,16 @@ class TreemapCanvas(QWidget):
             ty = r.y * z - py
             if tx + tw < 0 or tx > cw or ty + th < 0 or ty > ch:
                 continue
+            # Clear the tile's outer bounds with _CLR_BG so removed alert rings / seams are clean
+            ix1 = round(tx)
+            iy1 = round(ty)
+            ix2 = round(tx + tw)
+            iy2 = round(ty + th)
+            vp.fillRect(ix1, iy1, max(1, ix2 - ix1), max(1, iy2 - iy1), _CLR_BG)
             self._paint_single_tile(
-                vp, tb, fill_color, pct_txt, price_txt, tx, ty, tw, th, False, align_center
+                vp, tb, fill_color, pct_txt, price_txt, tx, ty, tw, th, False, align_center, pstate
             )
-            tr = QRect(int(tx) - 2, int(ty) - 2, int(tw) + 5, int(th) + 5)
+            tr = QRect(ix1 - 2, iy1 - 2, max(1, ix2 - ix1) + 5, max(1, iy2 - iy1) + 5)
             dirty_rect = tr if dirty_rect is None else dirty_rect.united(tr)
         vp.end()
         if dirty_rect is not None:
@@ -607,9 +713,11 @@ class TreemapCanvas(QWidget):
         z = self._zoom
         lx = (pos.x() + self._pan_x) / z
         ly = (pos.y() + self._pan_y) / z
-        for grect, gtiles in self._tiles_by_group:
+        tiles = self._layout.tiles
+        for grect, gidxs in self._tiles_by_group:
             if grect.x <= lx <= grect.x + grect.w and grect.y <= ly <= grect.y + grect.h:
-                for tb in gtiles:
+                for idx in gidxs:
+                    tb = tiles[idx]
                     r = tb.rect
                     if r.x <= lx <= r.x + r.w and r.y <= ly <= r.y + r.h:
                         return tb
@@ -761,6 +869,42 @@ class TreemapCanvas(QWidget):
             return None
         return pct - avg
 
+    def _schedule_tooltip(self, gpos: QPoint, kind: str, target: object) -> None:
+        self._pending_tooltip = (gpos, kind, target)
+        self._tooltip_timer.start()
+
+    def _hide_tooltip_now(self) -> None:
+        self._tooltip_timer.stop()
+        self._pending_tooltip = None
+        if self._tooltip_visible:
+            self._tooltip_visible = False
+            QToolTip.hideText()
+
+    def _flush_pending_tooltip(self) -> None:
+        pending = self._pending_tooltip
+        self._pending_tooltip = None
+        if pending is None or self._drag_active:
+            return
+        gpos, kind, target = pending
+        if kind == "header":
+            cat, grp = target  # type: ignore[misc]
+            pinned = self._pinned_groups.get(cat) == grp
+            html = (
+                ("Unpin " if pinned else "Pin only ")
+                + f"<b>{grp}</b>"
+                + ("" if pinned else f" in {cat.value}")
+            )
+            QToolTip.showText(gpos, html, self)
+            self._tooltip_visible = True
+            return
+        item = target  # type: ignore[assignment]
+        iid = item.id  # type: ignore[attr-defined]
+        if self._cached_tooltip_id != iid:
+            self._cached_tooltip_id = iid
+            self._cached_tooltip_html = self._format_tooltip(item)  # type: ignore[arg-type]
+        QToolTip.showText(gpos, self._cached_tooltip_html, self)
+        self._tooltip_visible = True
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_active and self._drag_last_pos is not None and self._zoom > 1.0:
             delta = event.position() - self._drag_last_pos
@@ -778,7 +922,7 @@ class TreemapCanvas(QWidget):
             )
             self._target_pan_x, self._target_pan_y = self._pan_x, self._pan_y
             self._target_zoom = self._zoom
-            QToolTip.hideText()
+            self._hide_tooltip_now()
             self._last_hit_pos = None
             self.update()
             event.accept()
@@ -802,14 +946,8 @@ class TreemapCanvas(QWidget):
                 self._pin_button = self._pin_button_rect(header[2])
             self.update()
         if new_group is not None:
-            pinned = self._pinned_groups.get(new_group[0]) == new_group[1]
             self._set_cursor_if_needed(Qt.CursorShape.PointingHandCursor)
-            QToolTip.showText(
-                event.globalPosition().toPoint(),
-                ("Unpin " if pinned else "Pin only ") + f"<b>{new_group[1]}</b>"
-                + ("" if pinned else f" in {new_group[0].value}"),
-                self,
-            )
+            self._schedule_tooltip(event.globalPosition().toPoint(), "header", new_group)
             if self._hovered_id is not None:
                 old_r = self._tile_view_dirty_rect(self._hovered_id)
                 self._hovered_id = None
@@ -832,33 +970,19 @@ class TreemapCanvas(QWidget):
             elif old_r is not None:
                 self.update(old_r)
             if hit is not None:
-                if self._cached_tooltip_id != new_id:
-                    self._cached_tooltip_id = new_id
-                    self._cached_tooltip_html = self._format_tooltip(hit.item)
                 self._last_tooltip_pos = QPointF(pos)
-                QToolTip.showText(
-                    event.globalPosition().toPoint(),
-                    self._cached_tooltip_html,
-                    self,
-                )
+                self._schedule_tooltip(event.globalPosition().toPoint(), "tile", hit.item)
             else:
                 self._last_tooltip_pos = None
-                QToolTip.hideText()
+                self._hide_tooltip_now()
         elif hit is not None:
-            # Same tile: only reposition tooltip if cursor moved >= 8px, reusing cached HTML.
+            # Same tile: only reposition tooltip if cursor moved >= 8px.
             if (
                 self._last_tooltip_pos is None
                 or (pos - self._last_tooltip_pos).manhattanLength() >= 8.0
             ):
-                if self._cached_tooltip_id != new_id:
-                    self._cached_tooltip_id = new_id
-                    self._cached_tooltip_html = self._format_tooltip(hit.item)
                 self._last_tooltip_pos = QPointF(pos)
-                QToolTip.showText(
-                    event.globalPosition().toPoint(),
-                    self._cached_tooltip_html,
-                    self,
-                )
+                self._schedule_tooltip(event.globalPosition().toPoint(), "tile", hit.item)
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
@@ -872,7 +996,7 @@ class TreemapCanvas(QWidget):
             self.update()
         elif dirty is not None:
             self.update(dirty)
-        QToolTip.hideText()
+        self._hide_tooltip_now()
         super().leaveEvent(event)
 
     # Zero click popups/charts; drag pans when zoomed in
@@ -1100,7 +1224,9 @@ class TreemapCanvas(QWidget):
         would never appear until the map relaid out. Drawn live, like the tile
         hover ring.
         """
-        if not self._layout.groups:
+        if not self._layout.groups or (
+            not self._pinned_groups and self._hovered_group is None
+        ):
             return
         z = self._zoom
         px = self._pan_x
@@ -1154,17 +1280,50 @@ class TreemapCanvas(QWidget):
         th: float,
         interacting: bool,
         align_center: Qt.AlignmentFlag,
+        pstate: list[object] | None = None,
     ) -> None:
-        qrect = QRectF(tx, ty, tw, th)
-        painter.fillRect(qrect, fill_color)
-        painter.setPen(_PEN_BORDER)
-        painter.drawRect(qrect)
+        # Seamless 1px #1c1f26 grid via inset solid fillRect on _CLR_BG (#1c1f26)
+        # backdrop — eliminates 700 slow stroked drawRect() + setPen() calls/frame.
+        if interacting:
+            painter.fillRect(
+                QRectF(
+                    tx + 0.5,
+                    ty + 0.5,
+                    tw - 1.0 if tw > 1.5 else tw,
+                    th - 1.0 if th > 1.5 else th,
+                ),
+                fill_color,
+            )
+        else:
+            ix1 = round(tx)
+            iy1 = round(ty)
+            ix2 = round(tx + tw)
+            iy2 = round(ty + th)
+            rw = ix2 - ix1
+            rh = iy2 - iy1
+            if rw >= 2:
+                fx = ix1 + 1
+                fw = rw - 1
+            else:
+                fx = ix1
+                fw = 1 if rw < 1 else rw
+            if rh >= 2:
+                fy = iy1 + 1
+                fh = rh - 1
+            else:
+                fy = iy1
+                fh = 1 if rh < 1 else rh
+            painter.fillRect(fx, fy, fw, fh, fill_color)
 
         iid = tb.item.id
         if self._watchlist and iid in self._watchlist and tw >= 16 and th >= 13:
             star_pt = max(7, min(12, int(min(tw, th) * 0.22)))
-            painter.setFont(_get_ticker_font(star_pt)[0])
+            star_font = _get_ticker_font(star_pt)[0]
+            painter.setFont(star_font)
             painter.setPen(_CLR_STAR)
+            if pstate is not None:
+                pstate[0] = star_font
+                pstate[1] = _CLR_STAR
             painter.drawText(
                 QRectF(tx + 1.5, ty + 0.5, star_pt * 1.7, star_pt * 1.7),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
@@ -1173,6 +1332,8 @@ class TreemapCanvas(QWidget):
 
         if self._alert_ids and iid in self._alert_ids and tw >= 6 and th >= 6:
             painter.setPen(_PEN_ALERT)
+            if pstate is not None:
+                pstate[1] = _PEN_ALERT
             inset = 1.5
             painter.drawRect(
                 QRectF(
@@ -1187,11 +1348,15 @@ class TreemapCanvas(QWidget):
             self._draw_tile_text_fast(
                 painter,
                 tb.item.ticker,
-                qrect,
+                tx,
+                ty,
+                tw,
+                th,
                 pct_txt,
                 price_txt,
                 interacting,
                 align_center,
+                pstate,
             )
 
     def _paint_vector(
@@ -1204,6 +1369,7 @@ class TreemapCanvas(QWidget):
         py: float,
         interacting: bool,
     ) -> None:
+        self._cached_dpr = max(1.0, float(self.devicePixelRatioF()))
         # 1. Category headers (backdrop already filled with _CLR_BG == _CLR_CAT_BG)
         cat_pt = max(8, min(12, int(7 * z)))
         cat_font, cat_fm = _get_cat_header_font(cat_pt)
@@ -1221,12 +1387,11 @@ class TreemapCanvas(QWidget):
             hh = hr.h * z
             if hx + hw < 0 or hx > cw or hy + hh < 0 or hy > ch:
                 continue
-            hrect = QRectF(hx, hy, hw, hh)
-            painter.fillRect(hrect, _CLR_CAT_HDR)
+            painter.fillRect(QRectF(hx, hy, hw, hh), _CLR_CAT_HDR)
             txt = cbox.category.value.upper()
             if not interacting:
                 txt = cat_fm.elidedText(txt, elide_right, max(10, int(hw - 8)))
-            painter.drawText(hrect.adjusted(6, 0, -4, 0), align_left, txt)
+            painter.drawText(QRectF(hx + 6.0, hy, hw - 10.0, hh), align_left, txt)
 
         # 2. Sector/Region group headers
         grp_pt = max(8, min(11, int(7 * z)))
@@ -1243,18 +1408,19 @@ class TreemapCanvas(QWidget):
             hh = hr.h * z
             if hx + hw < 0 or hx > cw or hy + hh < 0 or hy > ch:
                 continue
-            hrect = QRectF(hx, hy, hw, hh)
-            painter.fillRect(hrect, _CLR_GRP_HDR)
+            painter.fillRect(QRectF(hx, hy, hw, hh), _CLR_GRP_HDR)
             txt = gbox.title.upper()
             if not interacting:
                 txt = grp_fm.elidedText(txt, elide_right, max(8, int(hw - 6)))
-            painter.drawText(hrect.adjusted(4, 0, -3, 0), align_left, txt)
+            painter.drawText(QRectF(hx + 4.0, hy, hw - 7.0, hh), align_left, txt)
 
-        # 3. Asset tiles: hoist NoBrush & SmoothPixmapTransform once outside loop
+        # 3. Asset tiles: hoist NoBrush & SmoothPixmapTransform once outside loop,
+        #    and track active (font, pen) to skip redundant C++ state switches.
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if interacting:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         align_center = Qt.AlignmentFlag.AlignCenter
+        pstate: list[object] = [grp_font, _CLR_GRP_TXT]
         for tb, fill_color, pct_txt, price_txt in self._tile_cache:
             r = tb.rect
             tw = r.w * z
@@ -1266,100 +1432,179 @@ class TreemapCanvas(QWidget):
             if tx + tw < 0 or tx > cw or ty + th < 0 or ty > ch:
                 continue
             self._paint_single_tile(
-                painter, tb, fill_color, pct_txt, price_txt, tx, ty, tw, th, interacting, align_center
+                painter,
+                tb,
+                fill_color,
+                pct_txt,
+                price_txt,
+                tx,
+                ty,
+                tw,
+                th,
+                interacting,
+                align_center,
+                pstate,
             )
 
     def _draw_tile_text_fast(
         self,
         painter: QPainter,
         ticker: str,
-        qrect: QRectF,
+        tx: float,
+        ty: float,
+        w: float,
+        h: float,
         pct_txt: str,
         price_txt: str,
         interacting: bool,
         align_center: Qt.AlignmentFlag,
+        pstate: list[object] | None = None,
     ) -> None:
         if interacting:
-            self._blit_cached_label(painter, ticker, qrect, pct_txt, price_txt)
+            self._blit_cached_label(painter, ticker, QRectF(tx, ty, w, h), pct_txt, price_txt)
             return
 
-        w = qrect.width()
-        h = qrect.height()
         show_pct = w >= 40 and h >= 26
         show_price = show_pct and w >= 86 and h >= 54 and bool(price_txt)
         rows = 3 if show_price else (2 if show_pct else 1)
 
-        pad = 2.0
-        avail_h = max(1.0, h - 2.0)
+        avail_h = h - 2.0 if h > 3.0 else 1.0
         slot_h = avail_h / rows
-        base_pt = int(min(w / 4.6, slot_h / 1.35))
-        base_pt = max(7, min(30, base_pt))
+        t1 = w / 4.6
+        t2 = slot_h / 1.35
+        base_pt = int(t1 if t1 < t2 else t2)
+        if base_pt < 7:
+            base_pt = 7
+        elif base_pt > 30:
+            base_pt = 30
 
-        ticker_font, ticker_txt = _fit_ticker_font(ticker, base_pt, max(4.0, w - 6.0))
-        eff_pt = min(base_pt, ticker_font.pointSize())
+        ticker_font, ticker_txt = _fit_ticker_font(ticker, base_pt, w - 6.0 if w > 10.0 else 4.0)
+        eff_pt = ticker_font.pointSize()
+        if base_pt < eff_pt:
+            eff_pt = base_pt
         draw_shadow = eff_pt >= 11
 
         if not show_pct:
-            r = qrect.adjusted(2, 1, -2, -1)
-            painter.setFont(ticker_font)
+            if pstate is None or pstate[0] is not ticker_font:
+                painter.setFont(ticker_font)
+                if pstate is not None:
+                    pstate[0] = ticker_font
+            rx = tx + 2.0
+            ry = ty + 1.0
+            rw = w - 4.0
+            rh = h - 2.0
             if draw_shadow:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r.translated(1.0, 1.0), align_center, ticker_txt)
-            painter.setPen(_CLR_WHITE)
-            painter.drawText(r, align_center, ticker_txt)
+                if pstate is None or pstate[1] is not _CLR_SHADOW:
+                    painter.setPen(_CLR_SHADOW)
+                    if pstate is not None:
+                        pstate[1] = _CLR_SHADOW
+                painter.drawText(QRectF(rx + 1.0, ry + 1.0, rw, rh), align_center, ticker_txt)
+            if pstate is None or pstate[1] is not _CLR_WHITE:
+                painter.setPen(_CLR_WHITE)
+                if pstate is not None:
+                    pstate[1] = _CLR_WHITE
+            painter.drawText(QRectF(rx, ry, rw, rh), align_center, ticker_txt)
             return
 
-        pct_pt = max(7, min(20, int(eff_pt * 0.80)))
+        pct_pt = int(eff_pt * 0.80)
+        if pct_pt < 7:
+            pct_pt = 7
+        elif pct_pt > 20:
+            pct_pt = 20
         pct_font = _get_pct_font(pct_pt)
-        x_l = qrect.left() + pad
-        inner_w = w - 2 * pad
-        top_y = qrect.top() + 1.0
+        x_l = tx + 2.0
+        inner_w = w - 4.0
+        top_y = ty + 1.0
 
         if show_price:
-            price_font = _get_price_font(max(6, min(12, int(eff_pt * 0.48))))
+            pr_pt = int(eff_pt * 0.48)
+            if pr_pt < 6:
+                pr_pt = 6
+            elif pr_pt > 12:
+                pr_pt = 12
+            price_font = _get_price_font(pr_pt)
             t_h = avail_h * 0.38
             p_h = avail_h * 0.34
             pr_h = avail_h * 0.28
-            r1 = QRectF(x_l, top_y, inner_w, t_h)
-            r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
-            r3 = QRectF(x_l, top_y + t_h + p_h, inner_w, pr_h)
 
-            painter.setFont(ticker_font)
+            if pstate is None or pstate[0] is not ticker_font:
+                painter.setFont(ticker_font)
+                if pstate is not None:
+                    pstate[0] = ticker_font
             if draw_shadow:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
-            painter.setPen(_CLR_WHITE)
-            painter.drawText(r1, align_center, ticker_txt)
+                if pstate is None or pstate[1] is not _CLR_SHADOW:
+                    painter.setPen(_CLR_SHADOW)
+                    if pstate is not None:
+                        pstate[1] = _CLR_SHADOW
+                painter.drawText(QRectF(x_l + 1.0, top_y + 1.0, inner_w, t_h), align_center, ticker_txt)
+            if pstate is None or pstate[1] is not _CLR_WHITE:
+                painter.setPen(_CLR_WHITE)
+                if pstate is not None:
+                    pstate[1] = _CLR_WHITE
+            painter.drawText(QRectF(x_l, top_y, inner_w, t_h), align_center, ticker_txt)
 
-            painter.setFont(pct_font)
+            if pstate is None or pstate[0] is not pct_font:
+                painter.setFont(pct_font)
+                if pstate is not None:
+                    pstate[0] = pct_font
+            y2 = top_y + t_h
             if draw_shadow:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
-            painter.setPen(_CLR_PCT_TXT)
-            painter.drawText(r2, align_center, pct_txt)
+                if pstate is None or pstate[1] is not _CLR_SHADOW:
+                    painter.setPen(_CLR_SHADOW)
+                    if pstate is not None:
+                        pstate[1] = _CLR_SHADOW
+                painter.drawText(QRectF(x_l + 1.0, y2 + 1.0, inner_w, p_h), align_center, pct_txt)
+            if pstate is None or pstate[1] is not _CLR_PCT_TXT:
+                painter.setPen(_CLR_PCT_TXT)
+                if pstate is not None:
+                    pstate[1] = _CLR_PCT_TXT
+            painter.drawText(QRectF(x_l, y2, inner_w, p_h), align_center, pct_txt)
 
-            painter.setFont(price_font)
-            painter.setPen(_CLR_PRICE_TXT)
-            painter.drawText(r3, align_center, price_txt)
+            if pstate is None or pstate[0] is not price_font:
+                painter.setFont(price_font)
+                if pstate is not None:
+                    pstate[0] = price_font
+            if pstate is None or pstate[1] is not _CLR_PRICE_TXT:
+                painter.setPen(_CLR_PRICE_TXT)
+                if pstate is not None:
+                    pstate[1] = _CLR_PRICE_TXT
+            painter.drawText(QRectF(x_l, y2 + p_h, inner_w, pr_h), align_center, price_txt)
         else:
             t_h = avail_h * 0.52
             p_h = avail_h * 0.48
-            r1 = QRectF(x_l, top_y, inner_w, t_h)
-            r2 = QRectF(x_l, top_y + t_h, inner_w, p_h)
 
-            painter.setFont(ticker_font)
+            if pstate is None or pstate[0] is not ticker_font:
+                painter.setFont(ticker_font)
+                if pstate is not None:
+                    pstate[0] = ticker_font
             if draw_shadow:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r1.translated(1.0, 1.0), align_center, ticker_txt)
-            painter.setPen(_CLR_WHITE)
-            painter.drawText(r1, align_center, ticker_txt)
+                if pstate is None or pstate[1] is not _CLR_SHADOW:
+                    painter.setPen(_CLR_SHADOW)
+                    if pstate is not None:
+                        pstate[1] = _CLR_SHADOW
+                painter.drawText(QRectF(x_l + 1.0, top_y + 1.0, inner_w, t_h), align_center, ticker_txt)
+            if pstate is None or pstate[1] is not _CLR_WHITE:
+                painter.setPen(_CLR_WHITE)
+                if pstate is not None:
+                    pstate[1] = _CLR_WHITE
+            painter.drawText(QRectF(x_l, top_y, inner_w, t_h), align_center, ticker_txt)
 
-            painter.setFont(pct_font)
+            if pstate is None or pstate[0] is not pct_font:
+                painter.setFont(pct_font)
+                if pstate is not None:
+                    pstate[0] = pct_font
+            y2 = top_y + t_h
             if draw_shadow:
-                painter.setPen(_CLR_SHADOW)
-                painter.drawText(r2.translated(1.0, 1.0), align_center, pct_txt)
-            painter.setPen(_CLR_PCT_TXT)
-            painter.drawText(r2, align_center, pct_txt)
+                if pstate is None or pstate[1] is not _CLR_SHADOW:
+                    painter.setPen(_CLR_SHADOW)
+                    if pstate is not None:
+                        pstate[1] = _CLR_SHADOW
+                painter.drawText(QRectF(x_l + 1.0, y2 + 1.0, inner_w, p_h), align_center, pct_txt)
+            if pstate is None or pstate[1] is not _CLR_PCT_TXT:
+                painter.setPen(_CLR_PCT_TXT)
+                if pstate is not None:
+                    pstate[1] = _CLR_PCT_TXT
+            painter.drawText(QRectF(x_l, y2, inner_w, p_h), align_center, pct_txt)
 
     def _blit_cached_label(
         self,
@@ -1374,20 +1619,26 @@ class TreemapCanvas(QWidget):
         h = qrect.height()
         if w < 8 or h < 6:
             return
-        # Geometric bucket step (8px small, 16px medium, 24px large) maximizes
-        # zoom/pan cache reuse while always drawing into live qrect smoothly.
-        iw = int(w)
-        ih = int(h)
-        step_w = 8 if iw < 64 else (16 if iw < 160 else 24)
-        step_h = 8 if ih < 64 else (16 if ih < 160 else 24)
-        bw = (iw // step_w) * step_w
-        bh = (ih // step_h) * step_h
-        if bw < 8 or bh < 6:
-            bw, bh = max(8, iw), max(6, ih)
-        if bw > 512 or bh > 320:
-            scale_down = min(512.0 / bw, 320.0 / bh)
-            bw = max(8, int(bw * scale_down) & ~7)
-            bh = max(8, int(bh * scale_down) & ~7)
+        # Tier-aligned geometric buckets: matches exact 1-line/2-line/3-line
+        # thresholds (w: 40/86, h: 26/54) while minimizing zoom cache misses.
+        if w < 40:
+            bw = 36
+        elif w < 86:
+            bw = 70
+        elif w < 180:
+            bw = 140
+        else:
+            bw = 280
+
+        if h < 26:
+            bh = 22
+        elif h < 54:
+            bh = 44
+        elif h < 120:
+            bh = 90
+        else:
+            bh = 180
+
         key = (ticker, bw, bh, pct_txt, price_txt)
         cache = self._label_cache
         pm = cache.get(key)
@@ -1399,13 +1650,6 @@ class TreemapCanvas(QWidget):
             pm = self._render_label(ticker, bw, bh, pct_txt, price_txt)
             cache[key] = pm
 
-        dpr = max(1.0, float(pm.devicePixelRatio()))
-        src_w = pm.width() / dpr
-        src_h = pm.height() / dpr
-        if abs(src_w - w) <= 1.0 and abs(src_h - h) <= 1.0:
-            painter.drawPixmap(int(qrect.left()), int(qrect.top()), pm)
-            return
-
         source = QRectF(0.0, 0.0, float(pm.width()), float(pm.height()))
         painter.drawPixmap(qrect, pm, source)
 
@@ -1413,61 +1657,71 @@ class TreemapCanvas(QWidget):
         self, ticker: str, w: int, h: int, pct_txt: str, price_txt: str
     ) -> QPixmap:
         """Rasterise one tile label block at a fixed integer size."""
-        dpr = max(1.0, float(self.devicePixelRatioF()))
+        dpr = self._cached_dpr
         pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
-        pm.setDevicePixelRatio(dpr)
+        if dpr != 1.0:
+            pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        qrect = QRectF(0, 0, float(w), float(h))
         align_center = Qt.AlignmentFlag.AlignCenter
 
         show_pct = w >= 40 and h >= 26
         show_price = show_pct and w >= 86 and h >= 54 and bool(price_txt)
         rows = 3 if show_price else (2 if show_pct else 1)
-        avail_h = max(1.0, h - 2.0)
+        avail_h = h - 2.0 if h > 3.0 else 1.0
         slot_h = avail_h / rows
-        base_pt = max(7, min(30, int(min(w / 4.6, slot_h / 1.35))))
-        ticker_font, ticker_txt = _fit_ticker_font(ticker, base_pt, max(4.0, w - 6.0))
+        t1 = w / 4.6
+        t2 = slot_h / 1.35
+        base_pt = int(t1 if t1 < t2 else t2)
+        if base_pt < 7:
+            base_pt = 7
+        elif base_pt > 30:
+            base_pt = 30
+        ticker_font, ticker_txt = _fit_ticker_font(ticker, base_pt, w - 6.0 if w > 10.0 else 4.0)
 
         if not show_pct:
-            r = qrect.adjusted(2, 1, -2, -1)
             p.setFont(ticker_font)
-            p.setPen(_CLR_SHADOW)
-            p.drawText(r.translated(1.0, 1.0), align_center, ticker_txt)
             p.setPen(_CLR_WHITE)
-            p.drawText(r, align_center, ticker_txt)
+            p.drawText(QRectF(2.0, 1.0, w - 4.0, h - 2.0), align_center, ticker_txt)
             p.end()
             return pm
 
-        eff_pt = min(base_pt, ticker_font.pointSize())
-        pct_font = _get_pct_font(max(7, min(20, int(eff_pt * 0.80))))
+        eff_pt = ticker_font.pointSize()
+        if base_pt < eff_pt:
+            eff_pt = base_pt
+        pct_pt = int(eff_pt * 0.80)
+        if pct_pt < 7:
+            pct_pt = 7
+        elif pct_pt > 20:
+            pct_pt = 20
+        pct_font = _get_pct_font(pct_pt)
         x_l, inner_w = 2.0, w - 4.0
         if show_price:
-            price_font = _get_price_font(max(6, min(12, int(eff_pt * 0.48))))
+            pr_pt = int(eff_pt * 0.48)
+            if pr_pt < 6:
+                pr_pt = 6
+            elif pr_pt > 12:
+                pr_pt = 12
+            price_font = _get_price_font(pr_pt)
             t_h, p_h = avail_h * 0.38, avail_h * 0.34
-            r1 = QRectF(x_l, 1.0, inner_w, t_h)
-            r2 = QRectF(x_l, 1.0 + t_h, inner_w, p_h)
-            r3 = QRectF(x_l, 1.0 + t_h + p_h, inner_w, avail_h * 0.28)
             p.setFont(ticker_font)
             p.setPen(_CLR_WHITE)
-            p.drawText(r1, align_center, ticker_txt)
+            p.drawText(QRectF(x_l, 1.0, inner_w, t_h), align_center, ticker_txt)
             p.setFont(pct_font)
             p.setPen(_CLR_PCT_TXT)
-            p.drawText(r2, align_center, pct_txt)
+            p.drawText(QRectF(x_l, 1.0 + t_h, inner_w, p_h), align_center, pct_txt)
             p.setFont(price_font)
             p.setPen(_CLR_PRICE_TXT)
-            p.drawText(r3, align_center, price_txt)
+            p.drawText(QRectF(x_l, 1.0 + t_h + p_h, inner_w, avail_h * 0.28), align_center, price_txt)
         else:
             t_h = avail_h * 0.52
-            r1 = QRectF(x_l, 1.0, inner_w, t_h)
-            r2 = QRectF(x_l, 1.0 + t_h, inner_w, avail_h * 0.48)
             p.setFont(ticker_font)
             p.setPen(_CLR_WHITE)
-            p.drawText(r1, align_center, ticker_txt)
+            p.drawText(QRectF(x_l, 1.0, inner_w, t_h), align_center, ticker_txt)
             p.setFont(pct_font)
             p.setPen(_CLR_PCT_TXT)
-            p.drawText(r2, align_center, pct_txt)
+            p.drawText(QRectF(x_l, 1.0 + t_h, inner_w, avail_h * 0.48), align_center, pct_txt)
         p.end()
         return pm
 

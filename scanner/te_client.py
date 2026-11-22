@@ -994,42 +994,39 @@ COMMODITIES_EXTRACT_JS = r"""
 })()
 """
 
-# Delta-aware, layout-free (textContent) extractors used on steady-state polls.
-# First call returns {"full": ...} and stores fingerprints in window.__tePrev;
-# subsequent polls return {"u": 1} (~7 bytes) when unchanged or compact deltas.
-TREEMAP_DELTA_JS = r"""
-(() => {
-  const gs = document.querySelectorAll('svg g');
+# Pre-compiled, layout-free (textContent), direct-DOM-ref delta extractors.
+# Installed ONCE per tab into window.__tePoll; subsequent polls evaluate only
+# _POLL_CALL_JS (41 bytes) instead of re-sending & re-parsing ~14 KB of JS.
+# First call returns {"full": ...} and caches direct DOM node refs in window.__tePrev;
+# steady-state polls read cached element .textContent directly and return {"u": 1}
+# (~7 bytes) when unchanged or compact {"d": ...} deltas when values tick.
+_POLL_CALL_JS = "window.__tePoll ? window.__tePoll() : {m:1}"
+
+TREEMAP_DELTA_FN_JS = r"""() => {
   const prev = window.__tePrev;
-  if (prev && prev.n === gs.length) {
-    const map = prev.m;
+  if (prev && prev.svg && prev.svg.isConnected && prev.gs.length === prev.n) {
+    const refs = prev.refs;
     const d = [];
-    let miss = false;
-    for (let i = 0; i < gs.length; i++) {
-      const g = gs[i];
-      const node = g.__data__;
-      const data = node && node.data;
-      if (!data || !data.ticker) continue;
-      const ticker = data.ticker;
-      if (!(ticker in map)) { miss = true; break; }
-      const texts = g.getElementsByTagName('text');
-      const livePct = texts.length >= 2 ? texts[1].textContent.trim() : '';
-      if (map[ticker] !== livePct) {
-        map[ticker] = livePct;
-        d.push([ticker, livePct]);
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      const raw = r.el ? r.el.textContent : '';
+      if (raw !== r.raw) {
+        r.raw = raw;
+        d.push([r.t, raw.trim()]);
       }
     }
-    if (!miss) {
-      return d.length ? { d } : { u: 1 };
-    }
+    return d.length ? { d } : { u: 1 };
   }
+  const gs = document.querySelectorAll('svg g');
   const out = [];
-  const map = Object.create(null);
+  const refs = [];
+  let treemapSvg = null;
   for (let i = 0; i < gs.length; i++) {
     const g = gs[i];
     const node = g.__data__;
     const d = node && node.data;
     if (!d || !d.ticker) continue;
+    if (!treemapSvg) treemapSvg = g.ownerSVGElement || g.closest('svg');
     let group = '';
     let subgroup = '';
     const p1 = node.parent && node.parent.data && node.parent.data.name;
@@ -1041,10 +1038,12 @@ TREEMAP_DELTA_JS = r"""
       group = p1;
     }
     const texts = g.getElementsByTagName('text');
-    const livePct = texts.length >= 2 ? texts[1].textContent.trim() : '';
+    const el = texts.length >= 2 ? texts[1] : null;
+    const rawPct = el ? el.textContent : '';
+    const livePct = rawPct.trim();
     const needTitle = !livePct || d.price == null || d.monthly == null || d.ytd == null;
     const titleEl = needTitle ? g.querySelector('title') : null;
-    map[d.ticker] = livePct;
+    refs.push({ t: d.ticker, el, raw: rawPct });
     out.push({
       group,
       subgroup,
@@ -1063,28 +1062,65 @@ TREEMAP_DELTA_JS = r"""
       title_text: titleEl ? titleEl.textContent : ''
     });
   }
-  window.__tePrev = { n: gs.length, m: map };
+  if (treemapSvg && refs.length > 0) {
+    const liveGs = treemapSvg.getElementsByTagName('g');
+    window.__tePrev = { svg: treemapSvg, gs: liveGs, n: liveGs.length, refs };
+  } else {
+    window.__tePrev = null;
+  }
   return { full: out };
-})()
-"""
+}"""
 
-BONDS_DELTA_JS = r"""
-(() => {
-  const tables = document.querySelectorAll('table');
+TREEMAP_DELTA_JS = f"({TREEMAP_DELTA_FN_JS})()"
+
+BONDS_DELTA_FN_JS = r"""() => {
   const prev = window.__tePrev;
-  const sigs = Object.create(null);
+  if (prev && prev.refs.length > 0 && prev.trs.length === prev.trLen && prev.refs[0].tr.isConnected) {
+    const refs = prev.refs;
+    let byReg = null;
+    let intact = true;
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      if (!r.tr.isConnected) { intact = false; break; }
+      const yRaw = r.yTd.textContent;
+      const cRaw = r.cTd.textContent;
+      if (yRaw !== r.yRaw || cRaw !== r.cRaw) {
+        r.yRaw = yRaw;
+        r.cRaw = cRaw;
+        if (!byReg) byReg = Object.create(null);
+        let arr = byReg[r.region];
+        if (!arr) { arr = []; byReg[r.region] = arr; }
+        arr.push({
+          symbol: r.symbol,
+          country: r.country,
+          yield: yRaw.trim(),
+          chg: cRaw.trim(),
+          weekly: r.wTd.textContent.trim(),
+          monthly: r.mTd.textContent.trim(),
+          ytd: r.ytdTd.textContent.trim(),
+          yoy: r.yoyTd.textContent.trim(),
+          url: r.url
+        });
+      }
+    }
+    if (intact) {
+      if (!byReg) return { u: 1 };
+      const delta = [];
+      for (const region in byReg) delta.push({ region, rows: byReg[region] });
+      return { d: delta };
+    }
+  }
+  const tables = document.querySelectorAll('table');
+  const liveTrs = document.getElementsByTagName('tr');
+  const trLen = liveTrs.length;
   const full = [];
-  const delta = [];
-  let rowCount = 0;
-  let allKnown = !!prev;
-
+  const refs = [];
   for (let t = 0; t < tables.length; t++) {
     const tbl = tables[t];
     const ths = tbl.querySelectorAll('thead th');
     const region = ths.length >= 2 ? ths[1].textContent.trim() : 'Sovereign';
     const trs = tbl.querySelectorAll('tbody tr');
     const rows = [];
-    const drows = [];
     for (let i = 0; i < trs.length; i++) {
       const tr = trs[i];
       const tds = tr.querySelectorAll('td');
@@ -1092,85 +1128,83 @@ BONDS_DELTA_JS = r"""
       const symbol = tr.getAttribute('data-symbol') || '';
       const country = tds[1].textContent.trim();
       if (!country) continue;
-      const yld = tds[2].textContent.trim();
-      const chg = tds[3].textContent.trim();
-      const key = region + '|' + (symbol || country);
-      const sig = yld + '|' + chg;
-      sigs[key] = sig;
-      rowCount++;
-      const changed = !prev || prev.m[key] !== sig;
-      if (prev && !(key in prev.m)) allKnown = false;
-      if (!prev || changed) {
-        const anchor = tr.querySelector('a');
-        const obj = {
-          symbol,
-          country,
-          yield: yld,
-          chg,
-          weekly: tds[4].textContent.trim(),
-          monthly: tds[5].textContent.trim(),
-          ytd: tds[6].textContent.trim(),
-          yoy: tds[7].textContent.trim(),
-          url: anchor ? (anchor.getAttribute('href') || '') : ''
-        };
-        if (prev) drows.push(obj);
-        else rows.push(obj);
-      }
-    }
-    if (!prev && rows.length) full.push({ region, rows });
-    else if (prev && drows.length) delta.push({ region, rows: drows });
-  }
-
-  if (prev && allKnown && prev.n === rowCount) {
-    prev.m = sigs;
-    return delta.length ? { d: delta } : { u: 1 };
-  }
-  window.__tePrev = null;
-  if (!prev) {
-    window.__tePrev = { n: rowCount, m: sigs };
-    return { full };
-  }
-  // Row topology changed; rebuild full snapshot on next pass cleanly
-  const rebuild = [];
-  for (let t = 0; t < tables.length; t++) {
-    const tbl = tables[t];
-    const ths = tbl.querySelectorAll('thead th');
-    const region = ths.length >= 2 ? ths[1].textContent.trim() : 'Sovereign';
-    const rows = [];
-    const trs = tbl.querySelectorAll('tbody tr');
-    for (let i = 0; i < trs.length; i++) {
-      const tr = trs[i];
-      const tds = tr.querySelectorAll('td');
-      if (tds.length < 8) continue;
+      const yRaw = tds[2].textContent;
+      const cRaw = tds[3].textContent;
       const anchor = tr.querySelector('a');
+      const url = anchor ? (anchor.getAttribute('href') || '') : '';
+      refs.push({
+        region, symbol, country, url, tr,
+        yTd: tds[2], cTd: tds[3], wTd: tds[4], mTd: tds[5], ytdTd: tds[6], yoyTd: tds[7],
+        yRaw, cRaw
+      });
       rows.push({
-        symbol: tr.getAttribute('data-symbol') || '',
-        country: tds[1].textContent.trim(),
-        yield: tds[2].textContent.trim(),
-        chg: tds[3].textContent.trim(),
+        symbol,
+        country,
+        yield: yRaw.trim(),
+        chg: cRaw.trim(),
         weekly: tds[4].textContent.trim(),
         monthly: tds[5].textContent.trim(),
         ytd: tds[6].textContent.trim(),
         yoy: tds[7].textContent.trim(),
-        url: anchor ? (anchor.getAttribute('href') || '') : ''
+        url
       });
     }
-    if (rows.length) rebuild.push({ region, rows });
+    if (rows.length) full.push({ region, rows });
   }
-  window.__tePrev = { n: rowCount, m: sigs };
-  return { full: rebuild };
-})()
-"""
+  window.__tePrev = refs.length ? { trs: liveTrs, trLen, refs } : null;
+  return { full };
+}"""
 
-CURRENCIES_DELTA_JS = r"""
-(() => {
+BONDS_DELTA_JS = f"({BONDS_DELTA_FN_JS})()"
+
+CURRENCIES_DELTA_FN_JS = r"""() => {
+  const prev = window.__tePrev;
+  if (prev && prev.refs.length > 0 && prev.trs.length === prev.trLen && prev.refs[0].tr.isConnected) {
+    const refs = prev.refs;
+    let changed = false;
+    let intact = true;
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      if (!r.tr.isConnected) { intact = false; break; }
+      const pRaw = r.pTd ? r.pTd.textContent : '';
+      const cRaw = r.cTd ? r.cTd.textContent : '';
+      const pctRaw = r.pctTd ? r.pctTd.textContent : '';
+      const wRaw = r.wTd ? r.wTd.textContent : '';
+      if (pRaw !== r.pRaw || cRaw !== r.cRaw || pctRaw !== r.pctRaw || wRaw !== r.wRaw) {
+        changed = true;
+        r.pRaw = pRaw; r.cRaw = cRaw; r.pctRaw = pctRaw; r.wRaw = wRaw;
+      }
+    }
+    if (intact) {
+      if (!changed) return { u: 1 };
+      const rows = [];
+      for (let i = 0; i < refs.length; i++) {
+        const r = refs[i];
+        rows.push({
+          symbol: r.symbol,
+          pair: r.pair,
+          price: r.pRaw.trim(),
+          chg: r.cRaw.trim(),
+          pct: r.pctRaw.trim(),
+          weekly: r.wRaw.trim(),
+          monthly: r.mTd ? r.mTd.textContent.trim() : '',
+          ytd: r.ytdTd ? r.ytdTd.textContent.trim() : '',
+          yoy: r.yoyTd ? r.yoyTd.textContent.trim() : '',
+          url: r.url
+        });
+      }
+      return { full: [{ rows }] };
+    }
+  }
   const G8_MAJORS = {
     EURUSD: 1, GBPUSD: 1, AUDUSD: 1, NZDUSD: 1, USDCAD: 1, USDCHF: 1, USDJPY: 1
   };
   const tables = document.querySelectorAll('table');
+  const liveTrs = document.getElementsByTagName('tr');
+  const trLen = liveTrs.length;
   const rows = [];
+  const refs = [];
   const seen = Object.create(null);
-  let sig = '';
 
   for (let t = 0; t < tables.length; t++) {
     const tbl = tables[t];
@@ -1218,47 +1252,84 @@ CURRENCIES_DELTA_JS = r"""
         anchor = (pairTd && pairTd.querySelector('a')) || tr.querySelector('a');
         pairText = (anchor ? anchor.textContent : code).trim();
       }
-      const cell = (k) => (k >= 0 && k < tds.length ? tds[k].textContent.trim() : '');
-      const price = cell(idxPrice);
-      const chg = cell(idxChg);
-      const pct = cell(idxPct);
-      const weekly = cell(idxWeekly);
-      const monthly = cell(idxMonthly);
-      const ytd = cell(idxYtd);
-      const yoy = cell(idxYoy);
-      sig += code + ':' + price + '|' + chg + '|' + pct + '|' + weekly + ';';
+      const tdAt = (k) => (k >= 0 && k < tds.length ? tds[k] : null);
+      const pTd = tdAt(idxPrice), cTd = tdAt(idxChg), pctTd = tdAt(idxPct);
+      const wTd = tdAt(idxWeekly), mTd = tdAt(idxMonthly), ytdTd = tdAt(idxYtd), yoyTd = tdAt(idxYoy);
+      const pRaw = pTd ? pTd.textContent : '';
+      const cRaw = cTd ? cTd.textContent : '';
+      const pctRaw = pctTd ? pctTd.textContent : '';
+      const wRaw = wTd ? wTd.textContent : '';
+      const url = anchor ? (anchor.getAttribute('href') || '') : '';
+      refs.push({
+        symbol: symRaw, pair: pairText, url, tr,
+        pTd, cTd, pctTd, wTd, mTd, ytdTd, yoyTd,
+        pRaw, cRaw, pctRaw, wRaw
+      });
       rows.push({
         symbol: symRaw,
         pair: pairText,
-        price,
-        chg,
-        pct,
-        weekly,
-        monthly,
-        ytd,
-        yoy,
-        url: anchor ? (anchor.getAttribute('href') || '') : ''
+        price: pRaw.trim(),
+        chg: cRaw.trim(),
+        pct: pctRaw.trim(),
+        weekly: wRaw.trim(),
+        monthly: mTd ? mTd.textContent.trim() : '',
+        ytd: ytdTd ? ytdTd.textContent.trim() : '',
+        yoy: yoyTd ? yoyTd.textContent.trim() : '',
+        url
       });
     }
   }
-  if (window.__tePrev && window.__tePrev === sig && rows.length > 0) {
-    return { u: 1 };
-  }
-  window.__tePrev = sig;
+  window.__tePrev = refs.length ? { trs: liveTrs, trLen, refs } : null;
   return { full: rows.length ? [{ rows }] : [] };
-})()
-"""
+}"""
 
-COMMODITIES_DELTA_JS = r"""
-(() => {
+CURRENCIES_DELTA_JS = f"({CURRENCIES_DELTA_FN_JS})()"
+
+COMMODITIES_DELTA_FN_JS = r"""() => {
+  const prev = window.__tePrev;
+  if (prev && prev.refs.length > 0 && prev.trs.length === prev.trLen && prev.refs[0].tr.isConnected) {
+    const refs = prev.refs;
+    let byGrp = null;
+    let intact = true;
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      if (!r.tr.isConnected) { intact = false; break; }
+      const pRaw = r.pTd ? r.pTd.textContent : '';
+      const cRaw = r.cTd ? r.cTd.textContent : '';
+      const pctRaw = r.pctTd ? r.pctTd.textContent : '';
+      if (pRaw !== r.pRaw || cRaw !== r.cRaw || pctRaw !== r.pctRaw) {
+        r.pRaw = pRaw; r.cRaw = cRaw; r.pctRaw = pctRaw;
+        if (!byGrp) byGrp = Object.create(null);
+        let arr = byGrp[r.group];
+        if (!arr) { arr = []; byGrp[r.group] = arr; }
+        arr.push({
+          symbol: r.symbol,
+          name: r.name,
+          unit: r.unit,
+          price: pRaw.trim(),
+          chg: cRaw.trim(),
+          pct: pctRaw.trim(),
+          weekly: r.wTd ? r.wTd.textContent.trim() : '',
+          monthly: r.mTd ? r.mTd.textContent.trim() : '',
+          ytd: r.ytdTd ? r.ytdTd.textContent.trim() : '',
+          yoy: r.yoyTd ? r.yoyTd.textContent.trim() : '',
+          url: r.url
+        });
+      }
+    }
+    if (intact) {
+      if (!byGrp) return { u: 1 };
+      const delta = [];
+      for (const group in byGrp) delta.push({ group, rows: byGrp[group] });
+      return { d: delta };
+    }
+  }
   const SKIP = { index: 1, electricity: 1 };
   const tables = document.querySelectorAll('table');
-  const prev = window.__tePrev;
-  const sigs = Object.create(null);
+  const liveTrs = document.getElementsByTagName('tr');
+  const trLen = liveTrs.length;
   const full = [];
-  const delta = [];
-  let rowCount = 0;
-  let allKnown = !!prev;
+  const refs = [];
 
   const extractNameUnit = (nameTd) => {
     const anchor = nameTd ? nameTd.querySelector('a') : null;
@@ -1310,7 +1381,6 @@ COMMODITIES_DELTA_JS = r"""
 
     const trs = tbl.querySelectorAll('tbody tr');
     const rows = [];
-    const drows = [];
     for (let i = 0; i < trs.length; i++) {
       const tr = trs[i];
       const rawTds = tr.querySelectorAll('td');
@@ -1329,54 +1399,42 @@ COMMODITIES_DELTA_JS = r"""
         }
       }
       if (cells.length <= idxPrice) continue;
-      const cell = (k) => (k >= 0 && k < cells.length ? cells[k].textContent.trim() : '');
+      const tdAt = (k) => (k >= 0 && k < cells.length ? cells[k] : null);
+      const pTd = tdAt(idxPrice), cTd = tdAt(idxChg), pctTd = tdAt(idxPct);
+      const wTd = tdAt(idxWeekly), mTd = tdAt(idxMonthly), ytdTd = tdAt(idxYtd), yoyTd = tdAt(idxYoy);
       const symbol = tr.getAttribute('data-symbol') || '';
-      const price = cell(idxPrice);
-      const chg = cell(idxChg);
-      const pct = cell(idxPct);
-      const key = group + '|' + (symbol || i);
-      const sig = price + '|' + chg + '|' + pct;
-      sigs[key] = sig;
-      rowCount++;
-      const changed = !prev || prev.m[key] !== sig;
-      if (prev && !(key in prev.m)) allKnown = false;
-      if (!prev || changed) {
-        const nameTd = idxPrice > 0 ? cells[idxPrice - 1] : cells[0];
-        const [name, unit, anchor] = extractNameUnit(nameTd);
-        const obj = {
-          symbol,
-          name,
-          unit,
-          price,
-          chg,
-          pct,
-          weekly: cell(idxWeekly),
-          monthly: cell(idxMonthly),
-          ytd: cell(idxYtd),
-          yoy: cell(idxYoy),
-          url: anchor ? (anchor.getAttribute('href') || '') : ''
-        };
-        if (prev) drows.push(obj);
-        else rows.push(obj);
-      }
+      const nameTd = idxPrice > 0 ? cells[idxPrice - 1] : cells[0];
+      const [name, unit, anchor] = extractNameUnit(nameTd);
+      const url = anchor ? (anchor.getAttribute('href') || '') : '';
+      const pRaw = pTd ? pTd.textContent : '';
+      const cRaw = cTd ? cTd.textContent : '';
+      const pctRaw = pctTd ? pctTd.textContent : '';
+      refs.push({
+        group, symbol, name, unit, url, tr,
+        pTd, cTd, pctTd, wTd, mTd, ytdTd, yoyTd,
+        pRaw, cRaw, pctRaw
+      });
+      rows.push({
+        symbol,
+        name,
+        unit,
+        price: pRaw.trim(),
+        chg: cRaw.trim(),
+        pct: pctRaw.trim(),
+        weekly: wTd ? wTd.textContent.trim() : '',
+        monthly: mTd ? mTd.textContent.trim() : '',
+        ytd: ytdTd ? ytdTd.textContent.trim() : '',
+        yoy: yoyTd ? yoyTd.textContent.trim() : '',
+        url
+      });
     }
-    if (!prev && rows.length) full.push({ group, rows });
-    else if (prev && drows.length) delta.push({ group, rows: drows });
+    if (rows.length) full.push({ group, rows });
   }
+  window.__tePrev = refs.length ? { trs: liveTrs, trLen, refs } : null;
+  return { full };
+}"""
 
-  if (prev && allKnown && prev.n === rowCount) {
-    prev.m = sigs;
-    return delta.length ? { d: delta } : { u: 1 };
-  }
-  window.__tePrev = null;
-  if (!prev) {
-    window.__tePrev = { n: rowCount, m: sigs };
-    return { full };
-  }
-  // Topology changed: signal Python to reset cleanly by falling back to full extract
-  return { reset: 1 };
-})()
-"""
+COMMODITIES_DELTA_JS = f"({COMMODITIES_DELTA_FN_JS})()"
 
 
 def _is_te_critical_url(url: str) -> bool:
@@ -1404,6 +1462,7 @@ class CategoryTab:
     cached_items: list[AssetItem] | None = None
     cached_prev_close: dict[str, float] = field(default_factory=dict)
     last_changed: bool = True
+    poll_installed: bool = False
 
 
 @dataclass
@@ -1726,7 +1785,7 @@ class TradingEconomicsClient:
                         except Exception:
                             pass
                     return tab
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.03)
             raise TimeoutError(f"Timed out waiting for {category.value} content on {url}")
         except Exception:
             await self._close_tab(tab)
@@ -1807,41 +1866,50 @@ class TradingEconomicsClient:
 
     async def _extract_tab(self, tab: CategoryTab) -> list[AssetItem]:
         if tab.category == AssetCategory.BONDS:
-            js = BONDS_DELTA_JS
+            fn_js = BONDS_DELTA_FN_JS
         elif tab.category == AssetCategory.CURRENCIES:
-            js = CURRENCIES_DELTA_JS
+            fn_js = CURRENCIES_DELTA_FN_JS
         elif tab.category == AssetCategory.COMMODITIES:
-            js = COMMODITIES_DELTA_JS
+            fn_js = COMMODITIES_DELTA_FN_JS
         else:
-            js = TREEMAP_DELTA_JS
+            fn_js = TREEMAP_DELTA_FN_JS
+
+        if tab.poll_installed:
+            expr = _POLL_CALL_JS
+        else:
+            expr = f"window.__tePoll = {fn_js}; window.__tePoll()"
 
         ev = await asyncio.wait_for(
             self.call(
                 "Runtime.evaluate",
-                {"expression": js, "returnByValue": True},
+                {"expression": expr, "returnByValue": True},
                 session_id=tab.session_id,
             ),
             timeout=8.0,
         )
         val = ev.get("result", {}).get("result", {}).get("value")
 
-        # Handle delta protocol {"u": 1} / {"d": ...} / {"full": ...} / {"reset": 1}
+        # Self-heal if page reloaded and cleared window.__tePoll
+        if isinstance(val, dict) and val.get("m"):
+            tab.poll_installed = False
+            ev = await asyncio.wait_for(
+                self.call(
+                    "Runtime.evaluate",
+                    {"expression": f"window.__tePoll = {fn_js}; window.__tePoll()", "returnByValue": True},
+                    session_id=tab.session_id,
+                ),
+                timeout=8.0,
+            )
+            val = ev.get("result", {}).get("result", {}).get("value")
+
+        tab.poll_installed = True
+
+        # Handle delta protocol {"u": 1} / {"d": ...} / {"full": ...}
         if isinstance(val, dict):
             if val.get("u") and tab.cached_items is not None:
                 tab.last_changed = False
                 return tab.cached_items
-            if val.get("reset"):
-                # Topology changed; immediate full re-extract
-                ev = await asyncio.wait_for(
-                    self.call(
-                        "Runtime.evaluate",
-                        {"expression": js, "returnByValue": True},
-                        session_id=tab.session_id,
-                    ),
-                    timeout=8.0,
-                )
-                val = ev.get("result", {}).get("result", {}).get("value")
-            if isinstance(val, dict) and "d" in val and tab.cached_items is not None:
+            if "d" in val and tab.cached_items is not None:
                 delta_raw = val["d"]
                 if isinstance(delta_raw, list):
                     if tab.category == AssetCategory.BONDS:
@@ -1849,7 +1917,7 @@ class TradingEconomicsClient:
                     if tab.category == AssetCategory.COMMODITIES:
                         return self._apply_table_delta(tab, parse_commodities_records(delta_raw))
                     return self._apply_treemap_delta(tab, delta_raw)
-            if isinstance(val, dict) and "full" in val:
+            if "full" in val:
                 val = val["full"]
 
         if not isinstance(val, list):
@@ -1961,12 +2029,20 @@ class TradingEconomicsClient:
         health: dict[AssetCategory, CategoryHealth] = {}
         pre_extracted: dict[AssetCategory, list[AssetItem]] = {}
 
-        # Phase A (polite 0.12s stagger, concurrent waits + immediate streaming).
-        # Extract & invoke on_partial inside _open_one so fast tabs (Stocks ~380ms)
-        # paint on screen immediately while slower tabs are still being launched.
+        # Phase A (polite 0.08s stagger, hybrid schedule: Stocks first for fastest
+        # first-map paint, then slower ?partial=markets tables, then fast treemaps).
         missing = [cat for cat in ordered_cats if self.tabs.get(cat) is None]
         if missing:
-            total_missing = len(missing)
+            _launch_rank = {
+                AssetCategory.STOCKS: 0,
+                AssetCategory.COMMODITIES: 1,
+                AssetCategory.CURRENCIES: 2,
+                AssetCategory.BONDS: 3,
+                AssetCategory.INDEXES: 4,
+                AssetCategory.CRYPTOS: 5,
+            }
+            launch_order = sorted(missing, key=lambda c: _launch_rank.get(c, 99))
+            total_missing = len(launch_order)
             opened_count = 0
 
             async def _open_one(
@@ -2015,9 +2091,9 @@ class TradingEconomicsClient:
                 return cat, tab, None
 
             open_tasks: list[asyncio.Task[Any]] = []
-            for idx, cat in enumerate(missing):
+            for idx, cat in enumerate(launch_order):
                 if idx > 0:
-                    await asyncio.sleep(0.12)
+                    await asyncio.sleep(0.08)
                 open_tasks.append(asyncio.ensure_future(_open_one(cat)))
 
             rate_limited = False
