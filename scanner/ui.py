@@ -77,8 +77,9 @@ from scanner.theme import (
     _make_caption_icon,
     _make_svg_icon,
     _ui_font_family as _ui_font_family,
+    load_app_icon,
 )
-from scanner.win_native import apply_dwm_to_widget
+from scanner.win_native import apply_dwm_to_widget, set_windows_app_id
 from scanner.workers import (
     ScannerWorker as ScannerWorker,
     VolumeWorker as VolumeWorker,
@@ -140,6 +141,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle("Obscura Market Scanner — Trading Economics")
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         # Frameless: the app's own glass topbar doubles as the title bar, with
         # quiet – □ × glyphs at its right edge. Saves the native title strip.
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
@@ -2251,8 +2255,14 @@ def run_app(
     verbose: bool = False,
     session_clock: SessionClock | None = None,
 ) -> int:
+    # Must run before QApplication so Windows pins our logo to the taskbar
+    # instead of inheriting python.exe's default icon.
+    set_windows_app_id()
     app = QApplication.instance() or QApplication([])
     app.setFont(QFont(_ui_font_family(), 9))
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
     win = MainWindow(
         obscura_bin=obscura_bin,
         poll_interval=poll_interval,

@@ -21,6 +21,32 @@ DWMWCP_ROUND = 2
 
 S_OK = 0
 
+APP_USER_MODEL_ID = "obscura.market.scanner"
+
+
+def set_windows_app_id(
+    app_id: str = APP_USER_MODEL_ID,
+    *,
+    shell32: Any = None,
+) -> bool:
+    """Register an explicit Windows AppUserModelID so the taskbar shows our icon
+    instead of grouping under python.exe's default icon. Call before QApplication.
+    """
+    if not app_id:
+        return False
+    if shell32 is None:
+        if sys.platform != "win32":
+            return False
+        try:
+            shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            return False
+    try:
+        hr = shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p(app_id))
+        return int(hr) == S_OK
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+        return False
+
 
 def rgb_to_colorref(r: int, g: int, b: int) -> int:
     """Pack 8-bit RGB channels into a Win32 COLORREF (0x00BBGGRR)."""

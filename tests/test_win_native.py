@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 
 from scanner.win_native import (
+    APP_USER_MODEL_ID,
     DEFAULT_BORDER_COLOR,
     DWMWCP_DONOTROUND,
     DWMWCP_ROUND,
@@ -12,6 +13,7 @@ from scanner.win_native import (
     S_OK,
     apply_windows_dwm_frame,
     rgb_to_colorref,
+    set_windows_app_id,
 )
 
 
@@ -71,3 +73,20 @@ def test_apply_windows_dwm_frame_degrades_gracefully_on_unsupported_os_or_zero_h
     assert apply_windows_dwm_frame(0x1234, rounded=True, dwmapi=fake) is False
     assert apply_windows_dwm_frame(0, rounded=True, dwmapi=fake) is False
     assert apply_windows_dwm_frame(-1, rounded=True, dwmapi=fake) is False
+
+
+def test_set_windows_app_id_registers_explicit_taskbar_id():
+    seen: list[str] = []
+
+    class _FakeShell32:
+        def __init__(self, hr: int = S_OK) -> None:
+            self.hr = hr
+
+        def SetCurrentProcessExplicitAppUserModelID(self, raw_id) -> int:
+            seen.append(str(raw_id.value))
+            return self.hr
+
+    assert set_windows_app_id(shell32=_FakeShell32(S_OK)) is True
+    assert seen == [APP_USER_MODEL_ID]
+    assert set_windows_app_id(shell32=_FakeShell32(1)) is False
+    assert set_windows_app_id("", shell32=_FakeShell32(S_OK)) is False

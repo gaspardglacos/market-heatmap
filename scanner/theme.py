@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QPainter, QPen, QPixmap
@@ -10,6 +11,20 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QComboBox, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QWidget
 
 from scanner.models import AssetCategory, format_pct
+
+APP_ICON_ICO: Path = Path(__file__).resolve().parent / "assets" / "app_icon.ico"
+APP_ICON_PNG: Path = Path(__file__).resolve().parent / "assets" / "app_icon.png"
+
+
+def load_app_icon() -> QIcon:
+    """Load the multi-resolution Windows taskbar & window icon (ICO with PNG fallback)."""
+    if APP_ICON_ICO.is_file():
+        icon = QIcon(str(APP_ICON_ICO))
+        if not icon.isNull():
+            return icon
+    if APP_ICON_PNG.is_file():
+        return QIcon(str(APP_ICON_PNG))
+    return QIcon()
 
 
 def _make_svg_pixmap(

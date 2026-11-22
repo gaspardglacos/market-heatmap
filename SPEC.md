@@ -76,6 +76,7 @@ obscura_test/
 ├── requirements.txt        → Pinned runtime & test dependencies
 ├── scanner/
 │   ├── __init__.py
+│   ├── assets/             → Multi-resolution app_icon.ico (16–256px) & app_icon.png taskbar logo
 │   ├── models.py           → AssetItem, AssetCategory, FilterState, color ramp, FX strength & movers
 │   ├── session.py          → US regular session clock, holiday calendar & close-state freezer
 │   ├── te_client.py        → Obscura CDP multi-tab Trading Economics live extractor & parsers

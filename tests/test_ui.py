@@ -2666,6 +2666,38 @@ def test_fx_strength_meter_ranks_filters_updates_and_respects_chrome_modes(tmp_p
         win2.close()
 
 
+def test_app_taskbar_icon_is_valid_multi_res_ico_and_attached_to_main_window(tmp_path):
+    import struct
+    from PySide6.QtGui import QImage
+    from scanner.theme import APP_ICON_ICO, APP_ICON_PNG, load_app_icon
+
+    app = _app()
+    assert APP_ICON_ICO.is_file()
+    assert APP_ICON_PNG.is_file()
+
+    # Multi-resolution ICO contains 7 frames (16..256px)
+    ico_bytes = APP_ICON_ICO.read_bytes()
+    reserved, ico_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
+    assert (reserved, ico_type, count) == (0, 1, 7)
+
+    # PNG master has cleanly masked transparent outer corners (no white halo on dark taskbar)
+    img = QImage(str(APP_ICON_PNG))
+    assert img.width() == 256 and img.height() == 256
+    assert img.pixelColor(0, 0).alpha() == 0
+    assert img.pixelColor(255, 255).alpha() == 0
+
+    icon = load_app_icon()
+    assert not icon.isNull()
+    assert not icon.pixmap(32, 32).isNull()
+
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        assert not win.windowIcon().isNull()
+        assert not win.windowIcon().pixmap(48, 48).isNull()
+    finally:
+        win.close()
+
+
 def test_audit_regressions_vs_sector_narrow_topbar_and_quiet_restore(tmp_path):
     """Regressions from independent audit:
     1. Vs Sector at narrow widths must not overflow or overlap topbar siblings.
