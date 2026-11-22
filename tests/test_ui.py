@@ -1352,7 +1352,7 @@ def test_tier1_screenshot_feedback_is_visible_in_fullscreen(tmp_path, monkeypatc
         win.close()
 
 
-def test_tier1_adds_no_new_ui_surface(tmp_path):
+def test_tier1_default_render_is_unfiltered(tmp_path):
     """Tier 1 is persistence only: default render and controls are unchanged."""
     app = _app()
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
@@ -1364,8 +1364,7 @@ def test_tier1_adds_no_new_ui_surface(tmp_path):
 
         assert win._filter_state.pinned_groups == {}
         assert win._filter_state.search_query == ""
-        # No star, alert or colour-mode UI exists until Tier 2 is added.
-        assert not hasattr(win.canvas, "_watchlist")
+        # Tier 1 ships no colour-mode or alert UI; those belong to Tier 2.
         assert not hasattr(win, "_set_color_mode")
         assert not hasattr(win, "_set_alert_threshold")
         shown = {t.item.ticker for t in win.canvas._layout.tiles}

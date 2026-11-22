@@ -753,6 +753,7 @@ _CLR_PRICE_TXT = QColor("#cdd7e6")
 _CLR_SHADOW = QColor(0, 0, 0, 150)
 _PEN_BORDER = QPen(QColor("#080a10"), 1.0)
 _PEN_HOVER = QPen(QColor("#ffffff"), 2.0)
+_CLR_STAR = QColor("#ffd24a")
 _UI_FONT: str | None = None
 
 
@@ -796,6 +797,8 @@ class TreemapCanvas(QWidget):
     pin_toggled = Signal(object, str)
     # Double-clicked tile; the window resolves and opens its page.
     asset_activated = Signal(object)
+    # Ctrl+clicked tile; the window toggles its watchlist membership.
+    watch_toggled = Signal(object)
 
     MIN_ZOOM = 1.0
     MAX_ZOOM = 10.0
@@ -821,6 +824,7 @@ class TreemapCanvas(QWidget):
         self._hovered_group: tuple[AssetCategory, str] | None = None
         self._pin_button = QRectF()
         self._pinned_groups: dict[AssetCategory, str] = {}
+        self._watchlist: set[str] = set()
         self._status_overlay: str = "Loading live market data..."
         self._session_note: str = ""
         # Transient on-canvas message, for feedback when the status bar is hidden.
@@ -1156,6 +1160,17 @@ class TreemapCanvas(QWidget):
             self._recompute()
         self.update()
 
+    def set_watchlist(self, ids: set[str]) -> None:
+        """Starred asset ids. Re-renders only when the set actually changes."""
+        if ids == self._watchlist:
+            return
+        self._watchlist = set(ids)
+        # Stars are drawn per tile, so the cache has to be rebuilt to refresh
+        # them; a plain repaint would keep the stale settled pixmap.
+        if self._items:
+            self._recompute()
+        self.update()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_active and self._drag_last_pos is not None and self._zoom > 1.0:
             delta = event.position() - self._drag_last_pos
@@ -1254,6 +1269,14 @@ class TreemapCanvas(QWidget):
                 category, title, header_rect = header
                 if self._pin_hit_rect(header_rect).contains(event.position()):
                     self.pin_toggled.emit(category, title)
+                    event.accept()
+                    return
+            # Ctrl+click on a tile stars it. Plain click stays inert: the map's
+            # only other gesture is double-click, which opens the asset page.
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                hit = self._hit_test(event.position())
+                if hit is not None:
+                    self.watch_toggled.emit(hit.item)
                     event.accept()
                     return
             if self._zoom > 1.0:
@@ -1566,6 +1589,18 @@ class TreemapCanvas(QWidget):
             painter.fillRect(qrect, fill_color)
             painter.setPen(_PEN_BORDER)
             painter.drawRect(qrect)
+
+            # Watchlist star. Suppressed on tiny tiles, where a glyph would be
+            # noise rather than information.
+            if tb.item.id in self._watchlist and tw >= 16 and th >= 13:
+                star_pt = max(7, min(12, int(min(tw, th) * 0.22)))
+                painter.setFont(_get_ticker_font(star_pt)[0])
+                painter.setPen(_CLR_STAR)
+                painter.drawText(
+                    QRectF(tx + 1.5, ty + 0.5, star_pt * 1.7, star_pt * 1.7),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                    "\u2605",
+                )
 
             if tw >= 24 and th >= 14:
                 self._draw_tile_text_fast(
@@ -1908,6 +1943,7 @@ class MainWindow(QMainWindow):
         # Restored pins must reach the canvas before the first snapshot, so the
         # very first render already matches the saved view.
         self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
+        self.canvas.set_watchlist(self._filter_state.watchlist)
 
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
@@ -2265,6 +2301,22 @@ class MainWindow(QMainWindow):
         self.size_dv_btn.clicked.connect(lambda: self._set_size_mode(SizeMode.DOLLAR_VOLUME))
         sb_layout.addWidget(self.size_dv_btn)
 
+        # WATCHLIST section. Ctrl+click a tile to star it; starring alone never
+        # changes the map, so the feature is invisible until this is enabled.
+        watch_hdr = QLabel("WATCHLIST")
+        watch_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        sb_layout.addWidget(watch_hdr)
+
+        self.watch_only_btn = QPushButton(" Watchlist only")
+        self.watch_only_btn.setObjectName("dollarVolBtn")
+        self.watch_only_btn.setCheckable(True)
+        self.watch_only_btn.setChecked(False)
+        self.watch_only_btn.setFixedHeight(32)
+        self.watch_only_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.watch_only_btn.setToolTip("Show only starred assets (Ctrl+click a tile to star)")
+        self.watch_only_btn.toggled.connect(self._on_watch_only_toggled)
+        sb_layout.addWidget(self.watch_only_btn)
+
         # SECTORS / GROUPS list (Finviz MAP FILTER style)
         grp_hdr_row = QHBoxLayout()
         grp_hdr_row.setContentsMargins(0, 6, 0, 0)
@@ -2324,6 +2376,7 @@ class MainWindow(QMainWindow):
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
         self.canvas.pin_toggled.connect(self._on_pin_toggled)
         self.canvas.asset_activated.connect(self._on_asset_activated)
+        self.canvas.watch_toggled.connect(self._toggle_watch)
         cf_layout.addWidget(self.canvas)
         self._center_layout.addWidget(canvas_frame, 1)
         outer.addWidget(self._center_area, 1)
@@ -2796,6 +2849,10 @@ class MainWindow(QMainWindow):
         self.size_dv_btn.setChecked(mode == SizeMode.DOLLAR_VOLUME)
         self._apply_filters()
 
+    def _on_watch_only_toggled(self, checked: bool) -> None:
+        self._filter_state.watch_only = checked
+        self._apply_filters()
+
     def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
         """Re-render the scale strip and its end labels for the active timeframe."""
         scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
@@ -2916,6 +2973,20 @@ class MainWindow(QMainWindow):
             self.search_input.setText(search_raw)
             self.search_input.blockSignals(False)
 
+        # Watchlist. A single starred asset reads back as a bare string.
+        watch_raw = s.value("v1/watchlist")
+        if isinstance(watch_raw, str):
+            watch_raw = [watch_raw]
+        if isinstance(watch_raw, list):
+            self._filter_state.watchlist = {str(w) for w in watch_raw if w}
+
+        watch_only = _settings_bool(s.value("v1/watch_only"))
+        if watch_only is not None:
+            self._filter_state.watch_only = watch_only
+            self.watch_only_btn.blockSignals(True)
+            self.watch_only_btn.setChecked(watch_only)
+            self.watch_only_btn.blockSignals(False)
+
         return restored_categories
 
     def _save_settings(self) -> None:
@@ -2946,6 +3017,8 @@ class MainWindow(QMainWindow):
             ],
         )
         s.setValue("v1/search_query", self._filter_state.search_query)
+        s.setValue("v1/watchlist", sorted(self._filter_state.watchlist))
+        s.setValue("v1/watch_only", bool(self._filter_state.watch_only))
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
@@ -3238,6 +3311,17 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl(url))
         self.status_label.setText(f"Opened {item.ticker} on Trading Economics")
 
+    def _toggle_watch(self, item: AssetItem) -> None:
+        """Star or unstar an asset (Ctrl+click on its tile)."""
+        if item.id in self._filter_state.watchlist:
+            self._filter_state.watchlist.discard(item.id)
+            self.status_label.setText(f"Unstarred {item.ticker}")
+        else:
+            self._filter_state.watchlist.add(item.id)
+            self.status_label.setText(f"Starred {item.ticker}")
+        self.canvas.set_watchlist(self._filter_state.watchlist)
+        self._apply_filters()
+
     def _drop_dead_pins(self) -> bool:
         """Discard pins whose group is no longer present in the feed.
 
@@ -3278,6 +3362,11 @@ class MainWindow(QMainWindow):
         empty_msg = None
         if not self._filter_state.enabled_categories:
             empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, or Bonds in the sidebar."
+        elif not visible and self._filter_state.watch_only:
+            empty_msg = (
+                "Watchlist is empty — Ctrl+click a tile to star it, "
+                "or turn off Watchlist only."
+            )
         elif self._all_items and not visible:
             empty_msg = "No matching assets for the current filter."
 

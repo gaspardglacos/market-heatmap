@@ -74,6 +74,10 @@ class FilterState:
     # are the only thing shown for that class, so a pinned sector fills the
     # space that class would otherwise share with its siblings.
     pinned_groups: dict[AssetCategory, str] = field(default_factory=dict)
+    # Assets the user starred (Ctrl+click). Ids, not tickers, because a ticker
+    # can repeat across asset classes.
+    watchlist: set[str] = field(default_factory=set)
+    watch_only: bool = False
 
 
 def toggle_pinned_group(
@@ -171,6 +175,8 @@ def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]
     result: list[AssetItem] = []
     for item in items:
         if item.category not in state.enabled_categories:
+            continue
+        if state.watch_only and item.id not in state.watchlist:
             continue
         # A pin overrides the group exclusion: pinning a sector means "show me
         # only this", so it should win over stale MAP FILTER checkboxes.
