@@ -2335,12 +2335,13 @@ class MainWindow(QMainWindow):
         self.collapsed_rail.hide()
         self._center_layout.addWidget(self.collapsed_rail)
 
-        # Finviz-style sidebar
-        # Sized from the real content requirement rather than guessed. The
-        # widest unelidable row is the four alert pills (4 x 60 + 3 x 6 = 258);
-        # add the 22px layout margins and ~10px for the scrollbar. At 216 and
-        # 248 the fourth pill and "Vs Sector" were clipped.
-        self._sidebar_width = 292
+        # Finviz-style sidebar.
+        # Narrower than it was (292 -> 264) while still fitting its content.
+        # The floor is the "Dollar Volume" / "Watchlist only" buttons, whose text
+        # plus icon needs ~97-100px, and the two-pill rows. 264 leaves room for
+        # the scrollbar and the 22px margins with no clipping, measured with the
+        # system fonts loaded. Below ~256 the right-hand pill starts to elide.
+        self._sidebar_width = 264
         self.sidebar = QFrame(self._center_area)
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(self._sidebar_width)
@@ -2659,6 +2660,11 @@ class MainWindow(QMainWindow):
         # exceeds the viewport and the right-hand button gets clipped, so let
         # them shrink and elide instead of overflowing. Declared here, after
         # every button exists, and only for buttons laid out in pairs.
+        #
+        # Horizontal policy is Ignored, not Preferred: Preferred still reports a
+        # fixed sizeHint, which pinned the content minimum high and is what
+        # forced the sidebar to stay at 292. Ignored lets the pills compress, so
+        # the sidebar can be narrower while every label still fits.
         for _btn in (
             self.size_cap_btn,
             self.size_eq_btn,
@@ -2670,8 +2676,9 @@ class MainWindow(QMainWindow):
         ):
             _btn.setMinimumWidth(0)
             _btn.setSizePolicy(
-                QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
             )
+
 
         self._center_layout.addWidget(self.sidebar)
 
