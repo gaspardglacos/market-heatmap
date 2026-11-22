@@ -1331,8 +1331,22 @@ def test_tier1_screenshot_feedback_is_visible_in_fullscreen(tmp_path, monkeypatc
         monkeypatch.setattr(
             QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), ""))
         )
+        before = win.canvas.grab().toImage()
         win._save_screenshot()
-        assert win.canvas._toast_text, "no visible feedback in fullscreen"
+        win.repaint()
+        app.processEvents()
+        after = win.canvas.grab().toImage()
+
+        # Assert on PIXELS, not the attribute: the attribute can be set while
+        # the paint path never draws it, which is exactly what happened before.
+        assert win.canvas._toast_text, "toast text was not set"
+        assert target.exists()
+        changed = 0
+        for y in range(before.height()):
+            for x in range(before.width()):
+                if before.pixel(x, y) != after.pixel(x, y):
+                    changed += 1
+        assert changed > 500, f"toast did not paint: {changed} pixels changed"
         win._exit_map_fullscreen()
     finally:
         win.close()
@@ -1460,3 +1474,41 @@ def test_tier1_blank_group_is_still_rejected_verbatim_check(tmp_path):
             assert win._filter_state.pinned_groups == expected, (raw, win._filter_state.pinned_groups)
         finally:
             win.close()
+
+
+def test_tier1_toast_paints_and_clears(tmp_path):
+    """Regression: _paint_toast existed but was never called from paintEvent,
+    so the fullscreen screenshot feedback drew zero pixels."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 640)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        app.processEvents()
+
+        before = win.canvas.grab().toImage()
+        win.canvas.show_toast("PROBE TOAST")
+        win.canvas.repaint()
+        app.processEvents()
+        after = win.canvas.grab().toImage()
+
+        changed = 0
+        for y in range(before.height()):
+            for x in range(before.width()):
+                if before.pixel(x, y) != after.pixel(x, y):
+                    changed += 1
+        assert changed > 500, f"toast painted nothing: {changed} pixels"
+
+        win.canvas._clear_toast()
+        win.canvas.repaint()
+        app.processEvents()
+        cleared = win.canvas.grab().toImage()
+        leftover = 0
+        for y in range(before.height()):
+            for x in range(before.width()):
+                if before.pixel(x, y) != cleared.pixel(x, y):
+                    leftover += 1
+        assert leftover == 0, f"toast did not clear: {leftover} pixels left"
+    finally:
+        win.close()

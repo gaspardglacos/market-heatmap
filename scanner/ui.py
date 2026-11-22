@@ -1364,6 +1364,7 @@ class TreemapCanvas(QWidget):
                     Qt.AlignmentFlag.AlignCenter,
                     self._status_overlay,
                 )
+            self._paint_toast(painter, float(self.width()), float(self.height()))
             return
 
         cw = float(self.width())
@@ -1376,6 +1377,7 @@ class TreemapCanvas(QWidget):
              # Fast vector render for active zoom/pan (no blurs, minimal text shaping)
              self._paint_vector(painter, cw, ch, z, px, py, interacting=True)
              self._paint_pin_accordances(painter, cw, ch)
+             self._paint_toast(painter, cw, ch)
              return
 
         # Settled state: reuse exact viewport QPixmap
@@ -1405,6 +1407,9 @@ class TreemapCanvas(QWidget):
         painter.drawPixmap(0, 0, self._settled_pixmap)
 
         self._paint_pin_accordances(painter, cw, ch)
+        # Drawn over the cached pixmap, never into it: the toast is transient,
+        # so baking it into the settled cache would make it outlive its timer.
+        self._paint_toast(painter, cw, ch)
 
         if self._hovered_id is not None:
             for tb, _, _, _ in self._tile_cache:
