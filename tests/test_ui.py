@@ -537,9 +537,9 @@ def test_window_buttons_are_comfortably_sized(tmp_path):
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
     try:
         for btn in (win.min_btn, win.max_btn, win.close_btn):
-            assert btn.width() >= 40 and btn.height() >= 28
-        # The title bar grew to fit them without clipping
-        assert win._topbar.height() >= win.min_btn.height() + 8
+            assert btn.width() >= 46 and btn.height() >= 32
+        # Flush full-height Windows caption buttons fit cleanly inside the top bar
+        assert win._topbar.height() >= win.min_btn.height()
     finally:
         win.close()
 

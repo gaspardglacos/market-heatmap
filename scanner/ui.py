@@ -73,11 +73,15 @@ from scanner.te_client import TradingEconomicsClient
 from scanner.treemap import Rect, TileBox, TreemapLayout, compute_treemap
 from scanner.volume_client import fetch_dollar_volumes
 
-def _make_svg_icon(paths_svg: str, color: str = "#d8e2f3", size: int = 15) -> QIcon:
-    """Render an ultra-light precision stroke SVG into a HiDPI QIcon."""
+def _make_svg_pixmap(
+    paths_svg: str,
+    color: str = "#d8e2f3",
+    size: int = 15,
+    stroke_width: float = 1.7,
+) -> QPixmap:
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-        f'fill="none" stroke="{color}" stroke-width="1.7" '
+        f'fill="none" stroke="{color}" stroke-width="{stroke_width}" '
         f'stroke-linecap="round" stroke-linejoin="round">{paths_svg}</svg>'
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
@@ -88,7 +92,31 @@ def _make_svg_icon(paths_svg: str, color: str = "#d8e2f3", size: int = 15) -> QI
     painter = QPainter(pm)
     renderer.render(painter, QRectF(0, 0, size, size))
     painter.end()
-    return QIcon(pm)
+    return pm
+
+
+def _make_svg_icon(
+    paths_svg: str,
+    color: str = "#d8e2f3",
+    size: int = 15,
+    stroke_width: float = 1.7,
+) -> QIcon:
+    """Render a precision stroke SVG into a HiDPI QIcon."""
+    return QIcon(_make_svg_pixmap(paths_svg, color=color, size=size, stroke_width=stroke_width))
+
+
+def _make_caption_icon(paths_svg: str, size: int = 14) -> QIcon:
+    """Native Windows-style caption button icon with crisp normal & bright hover states."""
+    icon = QIcon()
+    icon.addPixmap(
+        _make_svg_pixmap(paths_svg, color="#d0d5df", size=size, stroke_width=2.1),
+        QIcon.Mode.Normal,
+    )
+    icon.addPixmap(
+        _make_svg_pixmap(paths_svg, color="#ffffff", size=size, stroke_width=2.1),
+        QIcon.Mode.Active,
+    )
+    return icon
 
 
 SVG_SIDEBAR_PANEL = '<rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/>'
@@ -102,10 +130,10 @@ SVG_PIN = '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2
 SVG_EXPAND = '<polyline points="4 9 4 4 9 4"/><polyline points="15 4 20 4 20 9"/><polyline points="20 15 20 20 15 20"/><polyline points="9 20 4 20 4 15"/>'
 SVG_COLLAPSE = '<polyline points="9 4 9 9 4 9"/><polyline points="20 9 15 9 15 4"/><polyline points="15 20 15 15 20 15"/><polyline points="4 15 9 15 9 20"/>'
 SVG_STAR = '<polygon points="12 3 14.8 8.7 21 9.6 16.5 14 17.6 20.2 12 17.2 6.4 20.2 7.5 14 3 9.6 9.2 8.7 12 3"/>'
-SVG_WIN_MIN = '<line x1="6" y1="12" x2="18" y2="12"/>'
-SVG_WIN_MAX = '<rect x="6" y="6" width="12" height="12" rx="1"/>'
-SVG_WIN_RESTORE = '<rect x="5" y="8" width="10" height="10" rx="1"/><path d="M8.5 8V6a1 1 0 0 1 1-1H18a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1H15"/>'
-SVG_WIN_CLOSE = '<line x1="6.5" y1="6.5" x2="17.5" y2="17.5"/><line x1="17.5" y1="6.5" x2="6.5" y2="17.5"/>'
+SVG_WIN_MIN = '<line x1="3.5" y1="12" x2="20.5" y2="12"/>'
+SVG_WIN_MAX = '<rect x="4" y="4" width="16" height="16" rx="1.5"/>'
+SVG_WIN_RESTORE = '<rect x="4" y="7.5" width="12.5" height="12.5" rx="1.5"/><path d="M7.5 7.5V5.5A1.5 1.5 0 0 1 9 4h9.5A1.5 1.5 0 0 1 20 5.5V15a1.5 1.5 0 0 1-1.5 1.5h-2"/>'
+SVG_WIN_CLOSE = '<line x1="4.5" y1="4.5" x2="19.5" y2="19.5"/><line x1="19.5" y1="4.5" x2="4.5" y2="19.5"/>'
 
 SVG_CAT_STOCKS = '<polyline points="3 17 9 11 13 15 21 7"/><polyline points="16 7 21 7 21 12"/>'
 SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>'
@@ -579,32 +607,40 @@ QPushButton#moverBtn[kind="lose"] {
     color: #f26c70;
 }
 
-/* ---- Window controls: flat, clean, flush to top-right -------- */
+/* ---- Window controls: native Windows 11 full-height caption buttons ---- */
 
 QPushButton#winBtn {
     background: transparent;
     border: none;
     border-radius: 0px;
-    color: #8c92a0;
+    color: #d0d5df;
     padding: 0px;
 }
 
 QPushButton#winBtn:hover {
-    background-color: #2a2f3b;
+    background-color: #2d323e;
     color: #ffffff;
+}
+
+QPushButton#winBtn:pressed {
+    background-color: #252a35;
 }
 
 QPushButton#winCloseBtn {
     background: transparent;
     border: none;
     border-radius: 0px;
-    color: #8c92a0;
+    color: #d0d5df;
     padding: 0px;
 }
 
 QPushButton#winCloseBtn:hover {
-    background-color: #e03e44;
+    background-color: #e81123;
     color: #ffffff;
+}
+
+QPushButton#winCloseBtn:pressed {
+    background-color: #c4101e;
 }
 
 /* ---- Scrollbars: ultra-thin, flat, no arrows ----------------- */
@@ -2785,33 +2821,40 @@ class MainWindow(QMainWindow):
         self._tb_sep_right = self._separator()
         tb_layout.addWidget(self._tb_sep_right)
 
-        # Clean SVG-stroked window controls flush to the top-right edge
+        # Native Windows-style caption buttons (46x38, zero inter-button gap,
+        # flush top-right; parented directly to topbar via nested QHBoxLayout).
+        win_ctrl_layout = QHBoxLayout()
+        win_ctrl_layout.setContentsMargins(0, 0, 0, 0)
+        win_ctrl_layout.setSpacing(0)
+
         self.min_btn = QPushButton()
         self.min_btn.setObjectName("winBtn")
-        self.min_btn.setIcon(_make_svg_icon(SVG_WIN_MIN, color="#9399a8", size=13))
-        self.min_btn.setIconSize(QSize(13, 13))
-        self.min_btn.setFixedSize(40, 30)
+        self.min_btn.setIcon(_make_caption_icon(SVG_WIN_MIN, size=14))
+        self.min_btn.setIconSize(QSize(14, 14))
+        self.min_btn.setFixedSize(46, 38)
         self.min_btn.setToolTip("Minimize")
         self.min_btn.clicked.connect(self.showMinimized)
-        tb_layout.addWidget(self.min_btn)
+        win_ctrl_layout.addWidget(self.min_btn)
 
         self.max_btn = QPushButton()
         self.max_btn.setObjectName("winBtn")
-        self.max_btn.setIcon(_make_svg_icon(SVG_WIN_MAX, color="#9399a8", size=12))
-        self.max_btn.setIconSize(QSize(12, 12))
-        self.max_btn.setFixedSize(40, 30)
+        self.max_btn.setIcon(_make_caption_icon(SVG_WIN_MAX, size=14))
+        self.max_btn.setIconSize(QSize(14, 14))
+        self.max_btn.setFixedSize(46, 38)
         self.max_btn.setToolTip("Maximize / restore")
         self.max_btn.clicked.connect(self._toggle_maximized)
-        tb_layout.addWidget(self.max_btn)
+        win_ctrl_layout.addWidget(self.max_btn)
 
         self.close_btn = QPushButton()
         self.close_btn.setObjectName("winCloseBtn")
-        self.close_btn.setIcon(_make_svg_icon(SVG_WIN_CLOSE, color="#9399a8", size=13))
-        self.close_btn.setIconSize(QSize(13, 13))
-        self.close_btn.setFixedSize(40, 30)
+        self.close_btn.setIcon(_make_caption_icon(SVG_WIN_CLOSE, size=14))
+        self.close_btn.setIconSize(QSize(14, 14))
+        self.close_btn.setFixedSize(46, 38)
         self.close_btn.setToolTip("Close")
         self.close_btn.clicked.connect(self.close)
-        tb_layout.addWidget(self.close_btn)
+        win_ctrl_layout.addWidget(self.close_btn)
+
+        tb_layout.addLayout(win_ctrl_layout)
 
         topbar.installEventFilter(self)
         right_layout.addWidget(topbar)
@@ -3022,11 +3065,11 @@ class MainWindow(QMainWindow):
     def _toggle_maximized(self) -> None:
         if self.isMaximized():
             self.showNormal()
-            self.max_btn.setIcon(_make_svg_icon(SVG_WIN_MAX, color="#9399a8", size=12))
+            self.max_btn.setIcon(_make_caption_icon(SVG_WIN_MAX, size=14))
             self.max_btn.setToolTip("Maximize")
         else:
             self.showMaximized()
-            self.max_btn.setIcon(_make_svg_icon(SVG_WIN_RESTORE, color="#9399a8", size=12))
+            self.max_btn.setIcon(_make_caption_icon(SVG_WIN_RESTORE, size=14))
             self.max_btn.setToolTip("Restore down")
 
     def _edge_at(self, pos: QPoint) -> Qt.Edge | None:
@@ -4036,23 +4079,23 @@ class MainWindow(QMainWindow):
 
         show_badge = (
             self._filter_state.color_mode is ColorMode.RELATIVE_SECTOR
-            and bar_w >= 290
+            and bar_w >= 330
         )
         self.color_mode_badge.setVisible(show_badge)
         # Account for the VS SECTOR pill (~84px with spacing) so left-side
         # controls shed earlier instead of overlapping at narrow widths.
         eff_w = bar_w - (88 if show_badge else 0)
 
-        self.pin_btn.setVisible(bar_w >= 210)
-        self._tb_sep_right.setVisible(bar_w >= 210)
-        self.search_input.setVisible(eff_w >= 340)
-        self._poll_island.setVisible(eff_w >= 430)
-        self.zoom_btn.setVisible(eff_w >= 500)
-        self._tb_sep_left.setVisible(eff_w >= 500)
-        self._status_dot.setVisible(eff_w >= 540)
-        self.status_label.setVisible(eff_w >= 610)
-        self._session_dot.setVisible(eff_w >= 740)
-        self.session_label.setVisible(eff_w >= 800)
+        self.pin_btn.setVisible(bar_w >= 230)
+        self._tb_sep_right.setVisible(bar_w >= 230)
+        self.search_input.setVisible(eff_w >= 375)
+        self._poll_island.setVisible(eff_w >= 455)
+        self.zoom_btn.setVisible(eff_w >= 535)
+        self._tb_sep_left.setVisible(eff_w >= 535)
+        self._status_dot.setVisible(eff_w >= 575)
+        self.status_label.setVisible(eff_w >= 645)
+        self._session_dot.setVisible(eff_w >= 775)
+        self.session_label.setVisible(eff_w >= 835)
 
         self._legend.setVisible(bar_w >= 295)
         self.summary_label.setVisible(bar_w >= 430)
