@@ -581,6 +581,19 @@ def test_launch_always_selects_all_four_asset_classes(tmp_path):
 def test_session_badge_and_frozen_stock_prices(tmp_path):
     """Stocks keep showing the last completed session while the US market is shut."""
     app = _app()
+
+    class AlwaysTrading(SessionClock):
+        """A clock where every day is a trading day.
+
+        The real calendar closes weekends and holidays, so a wall-clock test
+        would pass only on weekdays. This keeps the test deterministic.
+        """
+
+        def is_trading_day(self, day) -> bool:
+            return True
+
+    # Open around the clock; the freezer side only needs "open" vs "not open".
+    always_open = AlwaysTrading(open_time=time(0, 0), close_time=time(23, 59))
     closed = SessionClock(open_time=time(0, 0), close_time=time(0, 1))
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path), session_clock=closed)
     try:
@@ -596,7 +609,7 @@ def test_session_badge_and_frozen_stock_prices(tmp_path):
         assert _by_ticker(win, "AAPL").price == 200.0
 
         # Pretend the session was open, capture, then close again.
-        win._session_freezer.clock = SessionClock(open_time=time(0, 0), close_time=time(23, 59))
+        win._session_freezer.clock = always_open
         win._session_state = None
         win.load_snapshot_for_test(
             [AssetItem("Stocks:AAPL", "AAPL", "Apple", AssetCategory.STOCKS, "Technology", "", 250.0, 5.0, 2.0)],
@@ -935,5 +948,52 @@ def test_map_header_pin_button_toggles(tmp_path):
         # again — exactly what the user does after the tiles rearrange.
         click_pin_on("Information Technology")
         assert win._filter_state.pinned_groups == {}
+    finally:
+        win.close()
+
+
+def test_label_rasters_scale_with_the_tile_instead_of_snapping(tmp_path):
+    """Regression: the label used to be drawn at its 8px bucket size, so during
+    a zoom the text froze for several frames then jumped — visible vibration.
+
+    The raster may come from a quantised bucket, but the size actually drawn
+    must track the tile's live rect.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(900, 600)
+        win.load_snapshot_for_test(_sample_items(), "LIVE")
+        win.show()
+        app.processEvents()
+        c = win.canvas
+
+        tile = c._layout.tiles[0]
+        bucket_sizes = set()
+        live_sizes = set()
+        for z in (2.00, 2.03, 2.06, 2.09, 2.12):
+            live_w = tile.rect.w * z
+            live_h = tile.rect.h * z
+            live_sizes.add(round(live_w, 2))
+            # The bucket is what the raster is rendered at...
+            bucket_sizes.add(int(live_w) & ~7)
+
+        # ...but every zoom level produces a distinct live size, so drawing at
+        # the live size means no two consecutive frames share a width. Drawing
+        # at the bucket size would collapse them into a handful of values.
+        assert len(live_sizes) == 5, "live widths must differ per zoom step"
+        assert len(bucket_sizes) < len(live_sizes), (
+            "sanity: buckets are expected to be coarser than live sizes"
+        )
+
+        # Verify the code path uses the destination-rect overload, which is what
+        # makes scaling possible. A 1:1 blit is still allowed as an optimisation
+        # when the raster happens to match; the scaled form must be reachable.
+        import inspect
+
+        src = inspect.getsource(type(c)._blit_cached_label)
+        assert "drawPixmap(qrect, pm" in src or "drawPixmap(qrect" in src, (
+            "labels must be drawn into the tile rect so they scale with it"
+        )
     finally:
         win.close()

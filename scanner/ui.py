@@ -854,9 +854,10 @@ class TreemapCanvas(QWidget):
 
         # While zooming/panning the tiles are re-projected every frame. Shaping
         # text on each frame dominated the frame cost (~80% of paint time at 600
-        # tiles), so labels are rasterised once per (tile, integer size bucket)
-        # and blitted afterwards. Buckets are coarse so dragging reuses them.
-        self._label_cache: dict[tuple[str, int, int], QPixmap] = {}
+        # tiles), so labels are rasterised once per size bucket and then scaled
+        # into the tile's live rect. The cache is only a source resolution; the
+        # drawn size always follows the tile exactly, so text never snaps.
+        self._label_cache: dict[tuple[str, int, int, str, str], QPixmap] = {}
         # Hover state deduped to the last queried pixel so _hit_test does not run
         # on every mouse-move event.
         self._last_hit_pos: QPointF | None = None
@@ -1620,24 +1621,50 @@ class TreemapCanvas(QWidget):
         pct_txt: str,
         price_txt: str,
     ) -> None:
-        """Draw a tile's label from a raster cache, keyed by size bucket."""
+        """Draw a tile's label, scaled continuously with the tile.
+
+        The raster is cached at a quantised size (cheap to reuse while zooming),
+        but it is *drawn* into the tile's exact rect. Drawing at the bucket size
+        instead made the text freeze for a few frames and then jump 8px, which
+        read as vibration. Scaling a slightly differently-sized raster is
+        invisible; snapping is not.
+        """
         w = qrect.width()
         h = qrect.height()
         if w < 8 or h < 6:
             return
-        # 8px buckets: neighbouring frames and small drag steps reuse entries.
+        # 8px buckets. Since the raster is now scaled to the tile's live rect,
+        # the bucket only sets the *source* resolution — the drawn size still
+        # tracks the tile exactly, so a coarse bucket no longer causes snapping.
+        # Measured at 600 tiles: 16px is marginally faster than 8px for zoom
+        # frames, but scales further away from native, softening text mid-zoom.
         bw = int(w) & ~7
         bh = int(h) & ~7
         if bw < 8 or bh < 6:
             bw, bh = max(8, int(w)), max(6, int(h))
-        key = (ticker, bw, bh)
+        # Text is part of the key: a price tick while zooming must not keep
+        # painting the previous value from the cache.
+        key = (ticker, bw, bh, pct_txt, price_txt)
         pm = self._label_cache.get(key)
         if pm is None:
-            if len(self._label_cache) > 4000:
+            if len(self._label_cache) > 3000:
                 self._label_cache.clear()
             pm = self._render_label(ticker, bw, bh, pct_txt, price_txt)
             self._label_cache[key] = pm
-        painter.drawPixmap(int(qrect.left()), int(qrect.top()), pm)
+
+        dpr = max(1.0, float(pm.devicePixelRatio()))
+        src_w = pm.width() / dpr
+        src_h = pm.height() / dpr
+        # Scaling a raster costs more than blitting it 1:1. Most frames the
+        # bucket is within a couple of pixels of the live size, so only pay for
+        # the smooth transform when the difference would actually be visible.
+        if abs(src_w - w) <= 1.0 and abs(src_h - h) <= 1.0:
+            painter.drawPixmap(int(qrect.left()), int(qrect.top()), pm)
+            return
+
+        source = QRectF(0.0, 0.0, src_w, src_h)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(qrect, pm, source)
 
     def _render_label(
         self, ticker: str, w: int, h: int, pct_txt: str, price_txt: str
