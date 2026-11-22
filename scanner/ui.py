@@ -19,7 +19,6 @@ from PySide6.QtGui import (
     QGuiApplication,
     QIcon,
     QKeySequence,
-    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPen,
@@ -39,7 +38,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
-    QSizeGrip,
     QSizePolicy,
     QToolTip,
     QVBoxLayout,
@@ -103,6 +101,11 @@ SVG_ZOOM_RESET = '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2"
 SVG_PIN = '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>'
 SVG_EXPAND = '<polyline points="4 9 4 4 9 4"/><polyline points="15 4 20 4 20 9"/><polyline points="20 15 20 20 15 20"/><polyline points="9 20 4 20 4 15"/>'
 SVG_COLLAPSE = '<polyline points="9 4 9 9 4 9"/><polyline points="20 9 15 9 15 4"/><polyline points="15 20 15 15 20 15"/><polyline points="4 15 9 15 9 20"/>'
+SVG_STAR = '<polygon points="12 3 14.8 8.7 21 9.6 16.5 14 17.6 20.2 12 17.2 6.4 20.2 7.5 14 3 9.6 9.2 8.7 12 3"/>'
+SVG_WIN_MIN = '<line x1="6" y1="12" x2="18" y2="12"/>'
+SVG_WIN_MAX = '<rect x="6" y="6" width="12" height="12" rx="1"/>'
+SVG_WIN_RESTORE = '<rect x="5" y="8" width="10" height="10" rx="1"/><path d="M8.5 8V6a1 1 0 0 1 1-1H18a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1H15"/>'
+SVG_WIN_CLOSE = '<line x1="6.5" y1="6.5" x2="17.5" y2="17.5"/><line x1="17.5" y1="6.5" x2="6.5" y2="17.5"/>'
 
 SVG_CAT_STOCKS = '<polyline points="3 17 9 11 13 15 21 7"/><polyline points="16 7 21 7 21 12"/>'
 SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>'
@@ -117,134 +120,187 @@ CATEGORY_SVGS: dict[AssetCategory, str] = {
 }
 
 
+class _ChevronComboBox(QComboBox):
+    """QComboBox with a crisp custom-drawn downward chevron."""
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor("#8e95a3"), 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0
+        painter.drawLine(QPointF(cx - 3.5, cy - 1.5), QPointF(cx, cy + 2.0))
+        painter.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 3.5, cy - 1.5))
+        painter.end()
+
+
 DARK_STYLESHEET = """
 /* ============================================================
-   Finviz-inspired dark theme.
+   Finviz-faithful modern graphite dark theme.
 
-   Design rules (kept deliberately tight so it does not drift back
-   into "glass" territory):
-   - Exactly three surfaces: app bg, panel bg, raised control bg.
-   - Exactly two radii: 6px controls, 8px panels.
-   - No gradients anywhere except the checked-state accent.
-   - Borders are a single flat hairline, never rgba fog.
+   Palette sampled from the official Finviz heatmap UI:
+   - Canvas / topbar / bottombar backdrop : #1c1f26
+   - Elevated full-height sidebar         : #22262f
+   - Recessed VIEW AS well                : #13161d
+   - Active neutral pill / row highlight  : #3d4351 / #454b5b
+   - Tactile inactive controls            : #272b35 (border #383d4a)
+   - Primary accent (Finviz cobalt)       : #3291ee
    ============================================================ */
 
-QMainWindow, QWidget#root {
-    background-color: #0a0d13;
-    color: #dfe6f2;
-    font-family: "Inter", "Segoe UI", Arial, sans-serif;
-    font-size: 13px;
+QWidget {
+    font-family: "__UI_FONT__", "Segoe UI", Arial, sans-serif;
+}
+
+QMainWindow, QFrame#root, QWidget#rightCol {
+    background-color: #1c1f26;
+    color: #d8dce4;
+    font-size: 12px;
+}
+
+QFrame#root {
+    border: 1px solid #2c313d;
+}
+
+QFrame#rootFullscreen {
+    background-color: #1c1f26;
+    border: none;
 }
 
 /* ---- Panels --------------------------------------------------- */
 
 QFrame#titlebar {
-    background-color: #12161f;
+    background-color: #1c1f26;
     border: none;
-    border-bottom: 1px solid #1e2530;
     border-radius: 0px;
 }
 
 QFrame#titleSeparator {
-    background-color: #262e3c;
+    background-color: #2f3542;
     border: none;
 }
 
 QFrame#statusbar {
-    background-color: transparent;
+    background-color: #1c1f26;
     border: none;
-    border-top: 1px solid #1a2029;
     border-radius: 0px;
 }
 
 QFrame#sidebar {
-    background-color: #12161f;
-    border-right: 1px solid #1e2530;
+    background-color: #22262f;
+    border: none;
+    border-right: 1px solid #2c313d;
 }
 
 QFrame#collapsedRail {
-    background-color: #12161f;
-    border-right: 1px solid #1e2530;
+    background-color: #22262f;
+    border: none;
+    border-right: 1px solid #2c313d;
+}
+
+QScrollArea#sidebarScroll,
+QScrollArea#sidebarScroll > QWidget,
+QWidget#sidebarInner,
+QWidget#groupsContainer {
+    background-color: #22262f;
+    border: none;
+}
+
+QFrame#sidebarFooter {
+    background-color: #22262f;
+    border: none;
+    border-top: 1px solid #2d323f;
+}
+
+QFrame#sidebarDivider {
+    background-color: #2e3340;
+    border: none;
 }
 
 QFrame#viewAsCard {
-    background-color: #161b26;
+    background-color: #13161d;
+    border: 1px solid #1b1f29;
     border-radius: 6px;
+}
+
+QFrame#viewAsCard > QWidget {
+    background: transparent;
 }
 
 QFrame#canvasFrame {
-    background-color: #0a0d13;
-    border: 1px solid #1a2029;
-    border-radius: 8px;
+    background-color: #1c1f26;
+    border: none;
+    border-radius: 0px;
 }
 
-QFrame#bottombar {
-    background-color: #12161f;
-    border: 1px solid #1e2530;
-    border-radius: 8px;
+QFrame#scaleLegend {
+    background: transparent;
+    border: none;
 }
 
 QFrame#glassIsland {
-    background-color: #1a202b;
-    border: 1px solid #262e3c;
-    border-radius: 6px;
+    background-color: #252932;
+    border: 1px solid #323744;
+    border-radius: 5px;
 }
 
-QFrame#statusPill {
-    background-color: #161b26;
-    border: 1px solid #232a36;
-    border-radius: 6px;
+QFrame#glassIsland:hover {
+    border: 1px solid #434959;
 }
 
-/* Borderless glyph buttons for the title-bar cluster. They only gain a
-   surface on hover, which is how a real title bar behaves. */
+/* Borderless glyph buttons for the title-bar icon cluster. */
 QPushButton#iconBtn {
     background: transparent;
     border: none;
     border-radius: 5px;
-    color: #93a0b5;
+    color: #8c92a0;
     font-size: 11px;
-    font-weight: 600;
-    padding: 0px;
+    font-weight: 500;
+    padding: 0px 6px;
 }
 
 QPushButton#iconBtn:hover {
-    background-color: #1f2734;
-    color: #ffffff;
+    background-color: #2a2f3b;
+    color: #f3f5f8;
 }
 
 QPushButton#iconBtn:checked {
-    background-color: #1f2734;
-    color: #4d94f0;
+    background-color: #2d3444;
+    color: #4aa3f8;
 }
 
 /* ---- Inputs --------------------------------------------------- */
 
 QLineEdit {
-    background-color: #0e1219;
-    color: #e8eef8;
-    border: 1px solid #232a36;
-    border-radius: 6px;
-    padding: 4px 10px;
-    selection-background-color: #2f6fd0;
+    background-color: #252932;
+    color: #e4e8f0;
+    border: 1px solid #323744;
+    border-radius: 5px;
+    padding: 3px 10px;
+    font-size: 12px;
+    selection-background-color: #3291ee;
 }
 
 QLineEdit:hover {
-    border: 1px solid #303849;
+    border: 1px solid #434959;
 }
 
 QLineEdit:focus {
-    border: 1px solid #3d7fe0;
-    background-color: #0b0f16;
+    border: 1px solid #3291ee;
+    background-color: #20242d;
 }
 
 QLineEdit#pollInput {
     background: transparent;
     border: none;
     border-radius: 0px;
-    padding: 2px 2px;
+    padding: 1px 2px;
+    font-size: 11px;
     font-weight: 600;
-    color: #e8eef8;
+    color: #dce0e8;
 }
 
 QLineEdit#pollInput:focus {
@@ -253,234 +309,286 @@ QLineEdit#pollInput:focus {
 }
 
 QComboBox#finvizSelect {
-    background-color: #161b26;
-    color: #e8eef8;
-    border: 1px solid #232a36;
-    border-radius: 6px;
-    padding: 5px 10px;
+    background-color: #272b35;
+    color: #dce0e8;
+    border: 1px solid #383d4a;
+    border-radius: 5px;
+    padding: 5px 26px 5px 10px;
     font-size: 12px;
     font-weight: 500;
 }
 
 QComboBox#finvizSelect:hover {
-    background-color: #1c2230;
-    border: 1px solid #303849;
+    background-color: #2f3441;
+    border: 1px solid #495061;
+    color: #ffffff;
 }
 
 QComboBox#finvizSelect::drop-down {
     border: none;
-    width: 22px;
+    width: 24px;
+    background: transparent;
+}
+
+QComboBox#finvizSelect::down-arrow {
+    image: none;
+    width: 0px;
+    height: 0px;
 }
 
 QComboBox QAbstractItemView {
-    background-color: #161b26;
-    color: #e8eef8;
-    border: 1px solid #2a3242;
+    background-color: #242832;
+    color: #dce0e8;
+    border: 1px solid #3a404e;
     border-radius: 6px;
     padding: 4px;
-    selection-background-color: #2f6fd0;
+    selection-background-color: #3291ee;
+    selection-color: #ffffff;
     outline: none;
 }
 
 /* ---- Buttons -------------------------------------------------- */
 
 QPushButton {
-    background-color: #1a202b;
-    color: #c9d3e3;
-    border: 1px solid #262e3c;
-    border-radius: 6px;
+    background-color: #272b35;
+    color: #d0d5df;
+    border: 1px solid #383d4a;
+    border-radius: 5px;
     padding: 4px 9px;
     font-weight: 500;
 }
 
 QPushButton:hover {
-    background-color: #222a38;
-    border: 1px solid #333c4d;
+    background-color: #313643;
+    border: 1px solid #495061;
     color: #ffffff;
 }
 
 QPushButton:pressed {
-    background-color: #151a24;
+    background-color: #21252e;
 }
 
 QPushButton:checked {
-    background-color: #2f6fd0;
-    border: 1px solid #3d7fe0;
+    background-color: #3291ee;
+    border: 1px solid #3291ee;
     color: #ffffff;
     font-weight: 600;
 }
 
 QPushButton:disabled {
-    color: #5a6478;
-    background-color: #141821;
-    border: 1px solid #1e2530;
+    color: #5c6372;
+    background-color: #1f232c;
+    border: 1px solid #2b303c;
 }
 
 QPushButton#dockBtn {
-    background-color: #1a202b;
-    border: 1px solid #262e3c;
-    border-radius: 6px;
+    background: transparent;
+    border: none;
+    border-radius: 5px;
     padding: 0px;
 }
 
 QPushButton#dockBtn:hover {
-    background-color: #222a38;
-    border: 1px solid #333c4d;
+    background-color: #303542;
 }
 
 QPushButton#dockBtn:checked {
-    background-color: #1a202b;
-    border: 1px solid #262e3c;
+    background: transparent;
+    border: none;
+}
+
+QPushButton#dockBtn:checked:hover {
+    background-color: #303542;
 }
 
 QPushButton#viewAsBtn {
     background: transparent;
     border: none;
-    border-radius: 6px;
-    color: #96a2b8;
+    border-radius: 5px;
+    color: #7d8494;
     text-align: left;
-    padding: 5px 10px;
+    padding: 4px 9px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
 }
 
 QPushButton#viewAsBtn:hover {
-    background-color: #1c2230;
-    color: #e8eef8;
+    background-color: #232833;
+    color: #e4e8f0;
 }
 
 QPushButton#viewAsBtn:checked {
-    background-color: #1f2734;
+    background-color: #343a47;
     border: none;
-    color: #ffffff;
+    color: #f4f6fa;
+    font-weight: 500;
+}
+
+QPushButton#viewAsBtn:checked:hover {
+    background-color: #3d4351;
 }
 
 QPushButton#sizePillBtn {
-    background-color: #161b26;
-    border: 1px solid #232a36;
-    border-radius: 6px;
-    color: #c1cbdc;
-    padding: 5px 8px;
+    background-color: #272b35;
+    border: 1px solid #383d4a;
+    border-radius: 5px;
+    color: #cfd4de;
+    padding: 4px 8px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
 }
 
 QPushButton#sizePillBtn:hover {
-    background-color: #1c2230;
-    border: 1px solid #303849;
+    background-color: #313643;
+    border: 1px solid #495061;
     color: #ffffff;
 }
 
 QPushButton#sizePillBtn:checked {
-    background-color: #2f6fd0;
-    border: 1px solid #3d7fe0;
+    background-color: #3291ee;
+    border: 1px solid #3291ee;
     color: #ffffff;
-}
-
-QPushButton#dollarVolBtn {
-    background-color: #161b26;
-    border: 1px solid #232a36;
-    border-radius: 6px;
-    color: #c1cbdc;
-    padding: 5px 10px;
-    font-size: 12px;
     font-weight: 600;
 }
 
+QPushButton#sizePillBtn:checked:hover {
+    background-color: #3f9bf5;
+    border: 1px solid #3f9bf5;
+}
+
+QPushButton#dollarVolBtn {
+    background-color: #272b35;
+    border: 1px solid #383d4a;
+    border-radius: 5px;
+    color: #cfd4de;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
 QPushButton#dollarVolBtn:hover {
-    background-color: #1c2230;
-    border: 1px solid #303849;
+    background-color: #313643;
+    border: 1px solid #495061;
     color: #ffffff;
 }
 
 QPushButton#dollarVolBtn:checked {
-    background-color: #2f6fd0;
-    border: 1px solid #3d7fe0;
+    background-color: #3291ee;
+    border: 1px solid #3291ee;
     color: #ffffff;
+    font-weight: 600;
+}
+
+QPushButton#dollarVolBtn:checked:hover {
+    background-color: #3f9bf5;
+    border: 1px solid #3f9bf5;
 }
 
 QPushButton#mapFilterBtn {
     background: transparent;
     border: none;
-    border-radius: 6px;
-    color: #808b9f;
+    border-radius: 5px;
+    color: #cfd4de;
     text-align: left;
-    padding: 5px 10px;
+    padding: 4px 8px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 400;
 }
 
 QPushButton#mapFilterBtn:hover {
-    background-color: #1c2230;
-    color: #e8eef8;
+    background-color: #2d323e;
+    color: #ffffff;
 }
 
 QPushButton#mapFilterBtn:checked {
-    background-color: #1f2734;
+    background: transparent;
     border: none;
+    color: #dce0e8;
+}
+
+QPushButton#mapFilterBtn:checked:hover {
+    background-color: #2d323e;
+}
+
+QPushButton#mapFilterBtn[pinned="true"] {
+    background-color: #454b5b;
     color: #ffffff;
+}
+
+QPushButton#mapFilterBtn[pinned="true"]:hover {
+    background-color: #4f5668;
 }
 
 QPushButton#rowPinBtn {
     background: transparent;
     border: none;
     border-radius: 4px;
-    color: #6f7a8d;
-    font-size: 12px;
-    font-weight: 700;
+    color: #6b7282;
+    font-size: 11px;
+    font-weight: 600;
     padding: 0px;
 }
 
 QPushButton#rowPinBtn:hover {
-    background-color: #2f6fd0;
+    background-color: #3291ee;
     color: #ffffff;
+}
+
+QPushButton#rowPinBtn[pinned="true"] {
+    color: #55a8ff;
 }
 
 QPushButton#linkBtn {
     background: transparent;
     border: none;
-    color: #4d94f0;
-    padding: 2px 5px;
-    font-size: 11px;
+    color: #7c8496;
+    padding: 1px 5px;
+    font-size: 10px;
     font-weight: 600;
 }
 
 QPushButton#linkBtn:hover {
-    color: #ffffff;
-    background-color: #1c2230;
+    color: #e4e8f0;
+    background-color: #2e3340;
     border-radius: 4px;
 }
 
 QPushButton#moverBtn {
     background: transparent;
     border: none;
-    color: #b3c0d4;
+    color: #c7cdd8;
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 500;
     text-align: left;
-    padding: 0 2px;
+    padding: 1px 4px;
+    border-radius: 4px;
 }
 
 QPushButton#moverBtn:hover {
     color: #ffffff;
-    background-color: #1c2230;
-    border-radius: 4px;
+    background-color: #2d323e;
 }
 
-/* ---- Window controls: square, flat, no rounding ------------- */
+QPushButton#moverBtn[kind="gain"] {
+    color: #56d47a;
+}
+
+QPushButton#moverBtn[kind="lose"] {
+    color: #f26c70;
+}
+
+/* ---- Window controls: flat, clean, flush to top-right -------- */
 
 QPushButton#winBtn {
     background: transparent;
     border: none;
     border-radius: 0px;
-    color: #8b97ab;
-    font-size: 14px;
-    font-weight: 600;
+    color: #8c92a0;
     padding: 0px;
 }
 
 QPushButton#winBtn:hover {
-    background-color: #1f2734;
+    background-color: #2a2f3b;
     color: #ffffff;
 }
 
@@ -488,54 +596,47 @@ QPushButton#winCloseBtn {
     background: transparent;
     border: none;
     border-radius: 0px;
-    color: #8b97ab;
-    font-size: 14px;
-    font-weight: 600;
+    color: #8c92a0;
     padding: 0px;
 }
 
 QPushButton#winCloseBtn:hover {
-    background-color: #e01b24;
+    background-color: #e03e44;
     color: #ffffff;
 }
 
-/* ---- Scrollbars: thin, flat, no arrows ---------------------- */
-
-QScrollArea, QScrollArea > QWidget, QWidget#groupsContainer {
-    border: none;
-    background: transparent;
-}
+/* ---- Scrollbars: ultra-thin, flat, no arrows ----------------- */
 
 QScrollBar:vertical {
     background: transparent;
-    width: 8px;
-    margin: 0px;
+    width: 5px;
+    margin: 2px 1px 2px 0px;
 }
 
 QScrollBar::handle:vertical {
-    background: #2b3444;
-    border-radius: 4px;
+    background: #353b48;
+    border-radius: 2px;
     min-height: 28px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: #3d495d;
+    background: #4b5264;
 }
 
 QScrollBar:horizontal {
     background: transparent;
-    height: 8px;
+    height: 5px;
     margin: 0px;
 }
 
 QScrollBar::handle:horizontal {
-    background: #2b3444;
-    border-radius: 4px;
+    background: #353b48;
+    border-radius: 2px;
     min-width: 28px;
 }
 
 QScrollBar::handle:horizontal:hover {
-    background: #3d495d;
+    background: #4b5264;
 }
 
 QScrollBar::add-line, QScrollBar::sub-line {
@@ -550,13 +651,18 @@ QScrollBar::add-page, QScrollBar::sub-page {
 }
 
 QToolTip {
-    background-color: #10141c;
-    color: #e8eef8;
-    border: 1px solid #2a3242;
+    background-color: #181b22;
+    color: #e6eaf2;
+    border: 1px solid #353b48;
     border-radius: 6px;
     padding: 6px 8px;
 }
 """
+
+
+def _build_stylesheet() -> str:
+    """Resolve the active UI font family so Qt never falls back to a condensed font."""
+    return DARK_STYLESHEET.replace("__UI_FONT__", _ui_font_family())
 
 
 class VolumeWorker(QThread):
@@ -743,17 +849,17 @@ _FONT_PCT: dict[int, QFont] = {}
 _FONT_PRICE: dict[int, QFont] = {}
 _FM_TICKER: dict[int, QFontMetrics] = {}
 
-_CLR_BG = QColor("#0a0d13")
-_CLR_CAT_BG = QColor("#11151d")
-_CLR_CAT_HDR = QColor("#0d1119")
-_CLR_CAT_TXT = QColor("#7f8ca3")
-_CLR_GRP_HDR = QColor("#161b25")
-_CLR_GRP_TXT = QColor("#b9c4d6")
+_CLR_BG = QColor("#1c1f26")
+_CLR_CAT_BG = QColor("#1c1f26")
+_CLR_CAT_HDR = QColor("#1c1f26")
+_CLR_CAT_TXT = QColor("#d0d5e0")
+_CLR_GRP_HDR = QColor("#232730")
+_CLR_GRP_TXT = QColor("#b8bfcc")
 _CLR_WHITE = QColor("#ffffff")
 _CLR_PCT_TXT = QColor("#f2f5fa")
 _CLR_PRICE_TXT = QColor("#cdd7e6")
 _CLR_SHADOW = QColor(0, 0, 0, 150)
-_PEN_BORDER = QPen(QColor("#080a10"), 1.0)
+_PEN_BORDER = QPen(QColor("#1c1f26"), 1.0)
 _PEN_HOVER = QPen(QColor("#ffffff"), 2.0)
 _CLR_STAR = QColor("#ffd24a")
 # Deliberately a different hue from the star: a tile can be both starred and
@@ -2045,7 +2151,7 @@ class MainWindow(QMainWindow):
             self.resize(1440, 860)
         self.setMinimumSize(280, 200)
         self.setMaximumSize(16777215, 16777215)
-        self.setStyleSheet(DARK_STYLESHEET)
+        self.setStyleSheet(_build_stylesheet())
         # Frameless windows get no OS edge resizing; track it ourselves.
         self.setMouseTracking(True)
         self._resize_edge: Qt.Edge | None = None
@@ -2117,205 +2223,23 @@ class MainWindow(QMainWindow):
             self._vol_worker.start()
 
     def _build_ui(self, poll_interval: float) -> None:
-        root = QWidget()
+        root = QFrame()
         root.setObjectName("root")
-        # The frameless window has no OS border to grab, so the root widget's
-        # exposed margin is the resize handle. It must report mouse movement
-        # (hover -> resize cursor) and forward presses to the window.
         root.setMouseTracking(True)
         root.installEventFilter(self)
         self.setCentralWidget(root)
 
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(10, 8, 10, 8)
-        outer.setSpacing(8)
+        # Full-bleed Finviz layout: elevated full-height sidebar on the left,
+        # seamless graphite map column (topbar + canvas + bottombar) on the right.
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
         self._outer_layout = outer
+        self._center_area = root
+        self._center_layout = outer
 
-        # Title bar: flush with the window, no floating card, no side margin.
-        topbar = QFrame()
-        topbar.setObjectName("titlebar")
-        topbar.setFixedHeight(38)
-        topbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._topbar = topbar
-        tb_layout = QHBoxLayout(topbar)
-        tb_layout.setContentsMargins(10, 0, 6, 0)
-        tb_layout.setSpacing(7)
-
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search ticker or asset...")
-        self.search_input.setClearButtonEnabled(True)
-        self.search_input.addAction(
-            _make_svg_icon(SVG_SEARCH, color="#8fa0bc", size=14),
-            QLineEdit.ActionPosition.LeadingPosition,
-        )
-        # A floor, not just a preference: at 40px the box collapsed to a sliver
-        # with an unreadable placeholder. It may shrink, but only to the point
-        # of still being a search field.
-        self.search_input.setMinimumWidth(140)
-        self.search_input.setMaximumWidth(300)
-        self.search_input.setFixedHeight(26)
-        self.search_input.textChanged.connect(self._on_search_changed)
-        tb_layout.addWidget(self.search_input, 1)
-
-        # Compact glass island for manual polling interval (seconds + Enter)
-        self._poll_island = QFrame()
-        self._poll_island.setObjectName("glassIsland")
-        self._poll_island.setFixedHeight(28)
-        pi_layout = QHBoxLayout(self._poll_island)
-        pi_layout.setContentsMargins(7, 2, 7, 2)
-        pi_layout.setSpacing(4)
-
-        poll_icon_lbl = QLabel()
-        poll_icon_lbl.setPixmap(_make_svg_icon(SVG_CLOCK, color="#93a8c9", size=13).pixmap(13, 13))
-        poll_icon_lbl.setToolTip("Refresh interval in seconds (press Enter to apply)")
-        pi_layout.addWidget(poll_icon_lbl)
-
-        self.poll_input = QLineEdit()
-        self.poll_input.setObjectName("pollInput")
-        default_sec_str = f"{int(poll_interval)}" if float(poll_interval).is_integer() else f"{poll_interval:g}"
-        self.poll_input.setText(default_sec_str)
-        self.poll_input.setPlaceholderText("5")
-        self.poll_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.poll_input.setFixedWidth(28)
-        self.poll_input.setToolTip("Refresh interval in seconds — type a number and press Enter")
-        self.poll_input.returnPressed.connect(self._on_manual_poll_changed)
-        pi_layout.addWidget(self.poll_input)
-
-        poll_unit = QLabel("s")
-        poll_unit.setStyleSheet("color: #7c8da8; font-size: 11px; font-weight: 600;")
-        pi_layout.addWidget(poll_unit)
-        tb_layout.addWidget(self._poll_island)
-
-        tb_layout.addStretch(1)
-
-        # Says which scale the colours are on when it is not the obvious one.
-        # Vs Sector can paint a tile green while it prints a negative number,
-        # which looks like a bug unless the mode is stated on screen.
-        self.color_mode_badge = QLabel("VS SECTOR")
-        self.color_mode_badge.setStyleSheet(
-            "color: #0a0d13; background-color: #4d94f0; border-radius: 4px;"
-            " font-size: 9px; font-weight: 800; padding: 2px 6px;"
-            " margin-right: 8px;"
-        )
-        self.color_mode_badge.setToolTip(
-            "Colors show how far each asset is from its sector average.\n"
-            "The percentage on each tile is still its real move."
-        )
-        self.color_mode_badge.setVisible(False)
-        tb_layout.addWidget(self.color_mode_badge)
-
-        # ---- Status: plain text, no container -------------------------------
-        # Two bordered pills for two dots was heavy; the dot carries the state
-        # and the border was doing nothing but adding boxes.
-        self._status_dot = QLabel("●")
-        self._status_dot.setStyleSheet("color: #f59e0b; font-size: 8px;")
-        tb_layout.addWidget(self._status_dot)
-
-        self.status_label = QLabel("Connecting...")
-        self.status_label.setStyleSheet("color: #8f9cb0; font-size: 11px;")
-        # Shrink and elide rather than forcing the topbar wider than the window.
-        self.status_label.setMinimumWidth(0)
-        self.status_label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
-        )
-        tb_layout.addWidget(self.status_label, 0)
-
-        self._status_pill = QFrame()
-        self._status_pill.setVisible(False)
-        self._status_pill.setFixedSize(0, 0)
-
-        tb_layout.addSpacing(10)
-
-        self._session_dot = QLabel("●")
-        self._session_dot.setStyleSheet("color: #6b7280; font-size: 8px;")
-        tb_layout.addWidget(self._session_dot)
-
-        self.session_label = QLabel("US —")
-        self.session_label.setMinimumWidth(0)
-        self.session_label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
-        )
-        self.session_label.setStyleSheet("color: #8f9cb0; font-size: 11px;")
-        tb_layout.addWidget(self.session_label)
-
-        self._session_pill = QFrame()
-        self._session_pill.setVisible(False)
-        self._session_pill.setFixedSize(0, 0)
-
-        tb_layout.addStretch(1)
-
-        # ---- Icon cluster: borderless, hover-only background ----------------
-        tb_layout.addWidget(self._separator())
-
-        self.zoom_btn = QPushButton("1.0x")
-        self.zoom_btn.setObjectName("iconBtn")
-        self.zoom_btn.setIcon(_make_svg_icon(SVG_ZOOM_RESET, size=13))
-        self.zoom_btn.setIconSize(QSize(13, 13))
-        self.zoom_btn.setFixedHeight(30)
-        self.zoom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.zoom_btn.setToolTip("Mouse wheel on map to zoom in/out; click or Ctrl+0 to reset")
-        self.zoom_btn.clicked.connect(lambda: self.canvas.reset_zoom())
-        tb_layout.addWidget(self.zoom_btn)
-
-        self.pin_btn = QPushButton()
-        self.pin_btn.setObjectName("iconBtn")
-        self.pin_btn.setIcon(_make_svg_icon(SVG_PIN, size=15))
-        self.pin_btn.setIconSize(QSize(15, 15))
-        self.pin_btn.setCheckable(True)
-        self.pin_btn.setFixedSize(30, 30)
-        self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pin_btn.setToolTip("Pin window always on top (corner mode)")
-        self.pin_btn.toggled.connect(self._toggle_pin_on_top)
-        tb_layout.addWidget(self.pin_btn)
-
-        # Map-only fullscreen: hides topbar, sidebar and legend so the treemap
-        # fills the whole display (F11, Esc to leave).
-        self.fullscreen_btn = QPushButton()
-        self.fullscreen_btn.setObjectName("iconBtn")
-        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, size=15))
-        self.fullscreen_btn.setIconSize(QSize(15, 15))
-        self.fullscreen_btn.setFixedSize(30, 30)
-        self.fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
-        self.fullscreen_btn.clicked.connect(self._toggle_map_fullscreen)
-        tb_layout.addWidget(self.fullscreen_btn)
-
-        # ---- Window controls: flush to the window edge ----------------------
-        self.min_btn = QPushButton("–")
-        self.min_btn.setObjectName("winBtn")
-        self.min_btn.setFixedSize(40, 30)
-        self.min_btn.setToolTip("Minimize")
-        self.min_btn.clicked.connect(self.showMinimized)
-        tb_layout.addWidget(self.min_btn)
-
-        self.max_btn = QPushButton("□")
-        self.max_btn.setObjectName("winBtn")
-        self.max_btn.setFixedSize(40, 30)
-        self.max_btn.setToolTip("Maximize / restore")
-        self.max_btn.clicked.connect(self._toggle_maximized)
-        tb_layout.addWidget(self.max_btn)
-
-        self.close_btn = QPushButton("✕")
-        self.close_btn.setObjectName("winCloseBtn")
-        self.close_btn.setFixedSize(40, 30)
-        self.close_btn.setToolTip("Close")
-        self.close_btn.clicked.connect(self.close)
-        tb_layout.addWidget(self.close_btn)
-
-        # The topbar is our title bar: drag empty areas to move the window.
-        topbar.installEventFilter(self)
-        self._topbar = topbar
-
-        outer.addWidget(topbar)
-
-        # Center area: Finviz-style sidebar + slim collapsed hover rail + treemap bezel
-        self._center_area = QWidget()
-        self._center_layout = QHBoxLayout(self._center_area)
-        self._center_layout.setContentsMargins(0, 0, 0, 0)
-        self._center_layout.setSpacing(6)
-
-        # Slim left strip visible only when sidebar is collapsed (hovering pops out sidebar)
-        self.collapsed_rail = QFrame(self._center_area)
+        # Slim left strip visible only when sidebar is collapsed (hovering peeks)
+        self.collapsed_rail = QFrame(root)
         self.collapsed_rail.setObjectName("collapsedRail")
         self.collapsed_rail.setFixedWidth(26)
         self.collapsed_rail.setMouseTracking(True)
@@ -2325,34 +2249,25 @@ class MainWindow(QMainWindow):
 
         self.rail_dock_btn = QPushButton()
         self.rail_dock_btn.setObjectName("dockBtn")
-        self.rail_dock_btn.setIcon(_make_svg_icon(SVG_SIDEBAR_PANEL, color="#cbd5e1", size=14))
+        self.rail_dock_btn.setIcon(_make_svg_icon(SVG_SIDEBAR_PANEL, color="#9aa1b0", size=14))
         self.rail_dock_btn.setIconSize(QSize(14, 14))
         self.rail_dock_btn.setFixedSize(22, 24)
+        self.rail_dock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.rail_dock_btn.setToolTip("Pin sidebar open (hover rail to peek)")
         self.rail_dock_btn.clicked.connect(lambda: self._set_sidebar_pinned(True))
         rail_layout.addWidget(self.rail_dock_btn, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         rail_layout.addStretch(1)
         self.collapsed_rail.hide()
-        self._center_layout.addWidget(self.collapsed_rail)
+        outer.addWidget(self.collapsed_rail)
 
-        # Finviz-style sidebar.
-        # Narrower than it was (292 -> 264) while still fitting its content.
-        # The floor is the "Dollar Volume" / "Watchlist only" buttons, whose text
-        # plus icon needs ~97-100px, and the two-pill rows. 264 leaves room for
-        # the scrollbar and the 22px margins with no clipping, measured with the
-        # system fonts loaded. Below ~256 the right-hand pill starts to elide.
-        self._sidebar_width = 264
-        self.sidebar = QFrame(self._center_area)
+        # Full-height Finviz-style sidebar (#22262f) with single scrollable body
+        # and a permanently pinned bottom timeframe footer.
+        self._sidebar_width = 248
+        self.sidebar = QFrame(root)
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(self._sidebar_width)
         self.sidebar.setMouseTracking(True)
 
-        # The sidebar content lives inside a scroll area. Without one, a plain
-        # QVBoxLayout squeezes its children BELOW their minimum size when the
-        # window is short: the VIEW AS card has a 134px minimum but collapsed to
-        # 15px at h=480 while its four 30px buttons kept their height, so they
-        # painted on top of each other. Scrolling keeps every row at its real
-        # size and simply lets the user reach the rest.
         self.sb_scroll = QScrollArea()
         self.sb_scroll.setObjectName("sidebarScroll")
         self.sb_scroll.setWidgetResizable(True)
@@ -2363,54 +2278,50 @@ class MainWindow(QMainWindow):
         self.sb_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
+        self.sb_scroll.viewport().setMouseTracking(True)
 
         sb_inner = QWidget()
         sb_inner.setObjectName("sidebarInner")
-        # Keep the content at its natural HEIGHT so the scroll area has
-        # something to scroll, but never let it grow wider than the viewport:
-        # with an Ignored horizontal policy on its children the inner widget
-        # kept a stale 296px width inside a 240px viewport, which clipped the
-        # right-hand button of every paired row.
         sb_inner.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
         )
         sb_layout = QVBoxLayout(sb_inner)
-        sb_layout.setContentsMargins(12, 8, 10, 12)
-        sb_layout.setSpacing(8)
+        sb_layout.setContentsMargins(10, 8, 10, 10)
+        sb_layout.setSpacing(7)
         self.sb_scroll.setWidget(sb_inner)
 
-        # The scroll area must be laid out inside the sidebar, or it becomes an
-        # unmanaged child that keeps whatever geometry it happened to get.
         sb_outer = QVBoxLayout(self.sidebar)
         sb_outer.setContentsMargins(0, 0, 0, 0)
         sb_outer.setSpacing(0)
-        sb_outer.addWidget(self.sb_scroll)
+        sb_outer.addWidget(self.sb_scroll, 1)
 
-        # Top row with right-aligned collapse dock icon button.
+        # ---- 1. VIEW AS (Finviz recessed well) ------------------------------
         hdr_row = QHBoxLayout()
         hdr_row.setContentsMargins(2, 0, 0, 0)
         view_hdr = QLabel("VIEW AS")
-        view_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px;")
+        view_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;"
+        )
         hdr_row.addWidget(view_hdr)
         hdr_row.addStretch(1)
 
         self.sidebar_btn = QPushButton()
         self.sidebar_btn.setObjectName("dockBtn")
-        self.sidebar_btn.setIcon(_make_svg_icon(SVG_SIDEBAR_PANEL, color="#cbd5e1", size=14))
+        self.sidebar_btn.setIcon(_make_svg_icon(SVG_SIDEBAR_PANEL, color="#9aa1b0", size=14))
         self.sidebar_btn.setIconSize(QSize(14, 14))
         self.sidebar_btn.setCheckable(True)
         self.sidebar_btn.setChecked(True)
-        self.sidebar_btn.setFixedSize(26, 26)
+        self.sidebar_btn.setFixedSize(24, 24)
+        self.sidebar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_btn.setToolTip("Collapse / Pin sidebar")
         self.sidebar_btn.toggled.connect(self._toggle_sidebar)
         hdr_row.addWidget(self.sidebar_btn)
         sb_layout.addLayout(hdr_row)
 
-        # ASSET CLASSES inset card (Finviz VIEW AS style)
         view_card = QFrame()
         view_card.setObjectName("viewAsCard")
         vc_layout = QVBoxLayout(view_card)
-        vc_layout.setContentsMargins(4, 4, 4, 4)
+        vc_layout.setContentsMargins(4, 4, 6, 4)
         vc_layout.setSpacing(2)
 
         self.category_checks: dict[AssetCategory, QPushButton] = {}
@@ -2423,11 +2334,11 @@ class MainWindow(QMainWindow):
             row_l.setSpacing(4)
             btn = QPushButton(f"  {cat.value}")
             btn.setObjectName("viewAsBtn")
-            btn.setIcon(_make_svg_icon(CATEGORY_SVGS[cat], color="#c8d2e4", size=14))
-            btn.setIconSize(QSize(14, 14))
+            btn.setIcon(_make_svg_icon(CATEGORY_SVGS[cat], color="#c2c8d4", size=13))
+            btn.setIconSize(QSize(13, 13))
             btn.setCheckable(True)
             btn.setChecked(True)
-            btn.setFixedHeight(30)
+            btn.setFixedHeight(28)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.toggled.connect(self._on_category_toggled)
             self.category_checks[cat] = btn
@@ -2442,59 +2353,31 @@ class MainWindow(QMainWindow):
             vc_layout.addWidget(row)
         sb_layout.addWidget(view_card)
 
-        # TOP MOVERS strip (recomputed per snapshot for the active timeframe)
-        movers_hdr = QLabel("TOP MOVERS")
-        movers_hdr.setStyleSheet(
-            "color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;"
-        )
-        sb_layout.addWidget(movers_hdr)
-
-        self._movers_rows: dict[str, list[QPushButton]] = {"gain": [], "lose": []}
-        movers_cols = QHBoxLayout()
-        movers_cols.setSpacing(8)
-        for kind, glyph in (("gain", "▲ Gainers"), ("lose", "▼ Losers")):
-            col = QVBoxLayout()
-            col.setSpacing(1)
-            col_lbl = QLabel(glyph)
-            col_lbl.setStyleSheet("color: #7e889c; font-size: 9px; font-weight: 700;")
-            col.addWidget(col_lbl)
-            for i in range(5):
-                b = QPushButton("—")
-                b.setObjectName("moverBtn")
-                b.setFixedHeight(20)
-                b.setCursor(Qt.CursorShape.PointingHandCursor)
-                b.setVisible(False)
-                b.clicked.connect(
-                    lambda _=False, kind=kind, idx=i: self._on_mover_clicked(kind, idx)
-                )
-                col.addWidget(b)
-                self._movers_rows[kind].append(b)
-            movers_cols.addLayout(col, 1)
-        sb_layout.addLayout(movers_cols)
-
-        # SIZE BY section (two side-by-side rounded outlined pills)
+        # ---- 2. SIZE BY (Finviz rhythm right below VIEW AS) -----------------
         size_hdr = QLabel("SIZE BY")
-        size_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        size_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; margin-top: 4px;"
+        )
         sb_layout.addWidget(size_hdr)
 
         size_row = QHBoxLayout()
-        size_row.setSpacing(8)
+        size_row.setSpacing(6)
         self.size_cap_btn = QPushButton(" Market")
         self.size_cap_btn.setObjectName("sizePillBtn")
-        self.size_cap_btn.setIcon(_make_svg_icon(SVG_TREEMAP, color="#dce4f2", size=14))
-        self.size_cap_btn.setIconSize(QSize(14, 14))
+        self.size_cap_btn.setIcon(_make_svg_icon(SVG_TREEMAP, color="#d0d5df", size=13))
+        self.size_cap_btn.setIconSize(QSize(13, 13))
         self.size_cap_btn.setCheckable(True)
         self.size_cap_btn.setChecked(True)
-        self.size_cap_btn.setFixedHeight(32)
+        self.size_cap_btn.setFixedHeight(30)
         self.size_cap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.size_cap_btn.setToolTip("Size boxes by Market Cap")
 
         self.size_eq_btn = QPushButton(" Equal")
         self.size_eq_btn.setObjectName("sizePillBtn")
-        self.size_eq_btn.setIcon(_make_svg_icon(SVG_EQUAL_GLOBE, color="#dce4f2", size=14))
-        self.size_eq_btn.setIconSize(QSize(14, 14))
+        self.size_eq_btn.setIcon(_make_svg_icon(SVG_EQUAL_GLOBE, color="#d0d5df", size=13))
+        self.size_eq_btn.setIconSize(QSize(13, 13))
         self.size_eq_btn.setCheckable(True)
-        self.size_eq_btn.setFixedHeight(32)
+        self.size_eq_btn.setFixedHeight(30)
         self.size_eq_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.size_eq_btn.setToolTip("Equal box sizes")
 
@@ -2506,35 +2389,73 @@ class MainWindow(QMainWindow):
 
         self.size_dv_btn = QPushButton(" Dollar Volume")
         self.size_dv_btn.setObjectName("dollarVolBtn")
-        self.size_dv_btn.setIcon(_make_svg_icon(SVG_DOLLAR, color="#e6eefb", size=14))
-        self.size_dv_btn.setIconSize(QSize(14, 14))
+        self.size_dv_btn.setIcon(_make_svg_icon(SVG_DOLLAR, color="#dce0e8", size=13))
+        self.size_dv_btn.setIconSize(QSize(13, 13))
         self.size_dv_btn.setCheckable(True)
         self.size_dv_btn.setChecked(False)
-        self.size_dv_btn.setFixedHeight(32)
+        self.size_dv_btn.setFixedHeight(30)
         self.size_dv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.size_dv_btn.setToolTip("Size boxes by daily Dollar Volume (Price × Shares Traded)")
         self.size_dv_btn.clicked.connect(lambda: self._set_size_mode(SizeMode.DOLLAR_VOLUME))
         sb_layout.addWidget(self.size_dv_btn)
 
-        # COLOR BY section. Independent of SIZE BY: size asks "how big", this
-        # asks "what does the colour mean".
+        # ---- 3. MAP FILTER (Finviz airy sector list — no nested scroll) -----
+        grp_hdr_row = QHBoxLayout()
+        grp_hdr_row.setContentsMargins(0, 6, 0, 0)
+        grp_hdr = QLabel("MAP FILTER")
+        grp_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;"
+        )
+        grp_hdr_row.addWidget(grp_hdr)
+        grp_hdr_row.addStretch(1)
+        all_btn = QPushButton("All")
+        all_btn.setObjectName("linkBtn")
+        all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        all_btn.clicked.connect(lambda: self._set_all_groups(True))
+        none_btn = QPushButton("None")
+        none_btn.setObjectName("linkBtn")
+        none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        none_btn.clicked.connect(lambda: self._set_all_groups(False))
+        grp_hdr_row.addWidget(all_btn)
+        grp_hdr_row.addWidget(none_btn)
+        sb_layout.addLayout(grp_hdr_row)
+
+        self._groups_container = QWidget()
+        self._groups_container.setObjectName("groupsContainer")
+        self._groups_layout = QVBoxLayout(self._groups_container)
+        self._groups_layout.setContentsMargins(0, 0, 0, 0)
+        self._groups_layout.setSpacing(1)
+        self._groups_layout.addStretch(1)
+        sb_layout.addWidget(self._groups_container)
+
+        # Subtle divider between core Finviz navigation and screening tools
+        sb_div = QFrame()
+        sb_div.setObjectName("sidebarDivider")
+        sb_div.setFixedHeight(1)
+        sb_layout.addSpacing(4)
+        sb_layout.addWidget(sb_div)
+        sb_layout.addSpacing(2)
+
+        # ---- 4. COLOR BY ----------------------------------------------------
         color_hdr = QLabel("COLOR BY")
-        color_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        color_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;"
+        )
         sb_layout.addWidget(color_hdr)
 
         color_row = QHBoxLayout()
-        color_row.setSpacing(8)
-        self.color_pct_btn = QPushButton(" Percent")
+        color_row.setSpacing(6)
+        self.color_pct_btn = QPushButton("Percent")
         self.color_pct_btn.setObjectName("sizePillBtn")
         self.color_pct_btn.setCheckable(True)
         self.color_pct_btn.setChecked(True)
-        self.color_pct_btn.setFixedHeight(32)
+        self.color_pct_btn.setFixedHeight(29)
         self.color_pct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.color_pct_btn.setToolTip("Colour by the asset's own move")
-        self.color_sector_btn = QPushButton(" Vs Sector")
+        self.color_sector_btn = QPushButton("Vs Sector")
         self.color_sector_btn.setObjectName("sizePillBtn")
         self.color_sector_btn.setCheckable(True)
-        self.color_sector_btn.setFixedHeight(32)
+        self.color_sector_btn.setFixedHeight(29)
         self.color_sector_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.color_sector_btn.setToolTip(
             "Colour by move versus the sector average (tiles still show the real move)"
@@ -2547,27 +2468,32 @@ class MainWindow(QMainWindow):
         color_row.addWidget(self.color_sector_btn, 1)
         sb_layout.addLayout(color_row)
 
-        # WATCHLIST section. Ctrl+click a tile to star it; starring alone never
-        # changes the map, so the feature is invisible until this is enabled.
+        # ---- 5. WATCHLIST ---------------------------------------------------
         watch_hdr = QLabel("WATCHLIST")
-        watch_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        watch_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; margin-top: 3px;"
+        )
         sb_layout.addWidget(watch_hdr)
 
         self.watch_only_btn = QPushButton(" Watchlist only")
         self.watch_only_btn.setObjectName("dollarVolBtn")
+        self.watch_only_btn.setIcon(_make_svg_icon(SVG_STAR, color="#d0d5df", size=13))
+        self.watch_only_btn.setIconSize(QSize(13, 13))
         self.watch_only_btn.setCheckable(True)
         self.watch_only_btn.setChecked(False)
-        self.watch_only_btn.setFixedHeight(32)
+        self.watch_only_btn.setFixedHeight(29)
         self.watch_only_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.watch_only_btn.setToolTip("Show only starred assets (Ctrl+click a tile to star)")
         self.watch_only_btn.toggled.connect(self._on_watch_only_toggled)
         sb_layout.addWidget(self.watch_only_btn)
 
-        # ALERTS section. Rings tiles whose move exceeds the chosen percent, so
-        # outliers stay findable once the map is dense.
+        # ---- 6. ALERTS ------------------------------------------------------
         alert_hdr_row = QHBoxLayout()
+        alert_hdr_row.setContentsMargins(0, 3, 0, 0)
         alert_hdr = QLabel("ALERTS")
-        alert_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px; margin-top: 4px;")
+        alert_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;"
+        )
         alert_hdr_row.addWidget(alert_hdr)
         alert_hdr_row.addStretch(1)
         self.alert_off_btn = QPushButton("Off")
@@ -2579,13 +2505,13 @@ class MainWindow(QMainWindow):
         sb_layout.addLayout(alert_hdr_row)
 
         alert_row = QHBoxLayout()
-        alert_row.setSpacing(6)
+        alert_row.setSpacing(5)
         self._alert_buttons: dict[float, QPushButton] = {}
         for pct in (1.0, 2.0, 3.0, 5.0):
             b = QPushButton(f"±{int(pct)}%")
             b.setObjectName("sizePillBtn")
             b.setCheckable(True)
-            b.setFixedHeight(28)
+            b.setFixedHeight(27)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip(f"Ring tiles moving more than {int(pct)}% at the active timeframe")
             b.clicked.connect(lambda _=False, p=pct: self._set_alert_threshold(p))
@@ -2593,42 +2519,55 @@ class MainWindow(QMainWindow):
             self._alert_buttons[pct] = b
         sb_layout.addLayout(alert_row)
 
-        # SECTORS / GROUPS list (Finviz MAP FILTER style)
-        grp_hdr_row = QHBoxLayout()
-        grp_hdr_row.setContentsMargins(0, 6, 0, 0)
-        grp_hdr = QLabel("MAP FILTER")
-        grp_hdr.setStyleSheet("color: #8b95a8; font-size: 10px; font-weight: 700; letter-spacing: 0.9px;")
-        grp_hdr_row.addWidget(grp_hdr)
-        grp_hdr_row.addStretch(1)
-        all_btn = QPushButton("All")
-        all_btn.setObjectName("linkBtn")
-        all_btn.clicked.connect(lambda: self._set_all_groups(True))
-        none_btn = QPushButton("None")
-        none_btn.setObjectName("linkBtn")
-        none_btn.clicked.connect(lambda: self._set_all_groups(False))
-        grp_hdr_row.addWidget(all_btn)
-        grp_hdr_row.addWidget(none_btn)
-        sb_layout.addLayout(grp_hdr_row)
+        # ---- 7. TOP MOVERS (color-coded gainers / losers) -------------------
+        movers_hdr = QLabel("TOP MOVERS")
+        movers_hdr.setStyleSheet(
+            "color: #7e8594; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; margin-top: 4px;"
+        )
+        sb_layout.addWidget(movers_hdr)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        self._groups_container = QWidget()
-        self._groups_container.setObjectName("groupsContainer")
-        self._groups_layout = QVBoxLayout(self._groups_container)
-        self._groups_layout.setContentsMargins(0, 0, 2, 0)
-        self._groups_layout.setSpacing(2)
-        self._groups_layout.addStretch(1)
-        scroll.setWidget(self._groups_container)
-        # A fixed height, not a flexible one. Nesting a stretchy Expanding
-        # scroll area inside the sidebar's own scroll area made the two resize
-        # each other forever and hung window construction. The outer sidebar
-        # scroll provides the flexibility now, so this list just needs a
-        # sensible fixed window onto its rows.
-        scroll.setFixedHeight(178)
-        sb_layout.addWidget(scroll)
+        self._movers_rows: dict[str, list[QPushButton]] = {"gain": [], "lose": []}
+        movers_cols = QHBoxLayout()
+        movers_cols.setSpacing(6)
+        for kind, glyph, hdr_color in (
+            ("gain", "▲ Gainers", "#42c967"),
+            ("lose", "▼ Losers", "#e8585c"),
+        ):
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            col_lbl = QLabel(glyph)
+            col_lbl.setStyleSheet(
+                f"color: {hdr_color}; font-size: 9px; font-weight: 600; padding-left: 4px;"
+            )
+            col.addWidget(col_lbl)
+            for i in range(5):
+                b = QPushButton("—")
+                b.setObjectName("moverBtn")
+                b.setProperty("kind", kind)
+                b.setFixedHeight(20)
+                b.setMinimumWidth(0)
+                b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setVisible(False)
+                b.clicked.connect(
+                    lambda _=False, kind=kind, idx=i: self._on_mover_clicked(kind, idx)
+                )
+                col.addWidget(b)
+                self._movers_rows[kind].append(b)
+            movers_cols.addLayout(col, 1)
+        sb_layout.addLayout(movers_cols)
+        sb_layout.addStretch(1)
 
-        # Bottom timeframe dropdown (matches Finviz "1-Day Performance" select)
-        self.tf_combo = QComboBox()
+        # ---- Pinned Sidebar Footer: Timeframe selector (always reachable) ---
+        sb_footer = QFrame(self.sidebar)
+        sb_footer.setObjectName("sidebarFooter")
+        sb_footer.setMouseTracking(True)
+        self._sb_footer = sb_footer
+        sf_layout = QVBoxLayout(sb_footer)
+        sf_layout.setContentsMargins(10, 8, 10, 10)
+        sf_layout.setSpacing(0)
+
+        self.tf_combo = _ChevronComboBox()
         self.tf_combo.setObjectName("finvizSelect")
         tf_labels = {
             Timeframe.D1: "1-Day Performance",
@@ -2639,10 +2578,7 @@ class MainWindow(QMainWindow):
         }
         for tf in Timeframe:
             self.tf_combo.addItem(tf_labels[tf], tf.value)
-        self.tf_combo.setFixedHeight(34)
-        # Its widest item ("1-Day Performance") gives a 274px sizeHint, which
-        # forced the whole sidebar content wider than the viewport and clipped
-        # the right-hand button of every paired row. Shrink and elide instead.
+        self.tf_combo.setFixedHeight(32)
         self.tf_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -2653,18 +2589,9 @@ class MainWindow(QMainWindow):
         self.tf_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.tf_combo.setToolTip("Performance timeframe")
         self.tf_combo.currentIndexChanged.connect(self._on_timeframe_changed)
-        sb_layout.addWidget(self.tf_combo)
+        sf_layout.addWidget(self.tf_combo)
+        sb_outer.addWidget(sb_footer, 0)
 
-        # Paired rows ("Market"/"Equal", "Percent"/"Vs Sector", the four alert
-        # buttons) each ask for their natural width. On a narrow sidebar that
-        # exceeds the viewport and the right-hand button gets clipped, so let
-        # them shrink and elide instead of overflowing. Declared here, after
-        # every button exists, and only for buttons laid out in pairs.
-        #
-        # Horizontal policy is Ignored, not Preferred: Preferred still reports a
-        # fixed sizeHint, which pinned the content minimum high and is what
-        # forced the sidebar to stay at 292. Ignored lets the pills compress, so
-        # the sidebar can be narrower while every label still fits.
         for _btn in (
             self.size_cap_btn,
             self.size_eq_btn,
@@ -2678,16 +2605,202 @@ class MainWindow(QMainWindow):
             _btn.setSizePolicy(
                 QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
             )
+            _btn.setMaximumWidth(10_000)
 
+        outer.addWidget(self.sidebar)
 
-        self._center_layout.addWidget(self.sidebar)
+        # ---- Right Column: Seamless Topbar + Borderless Map + Bottombar -----
+        self._right_col = QWidget(root)
+        self._right_col.setObjectName("rightCol")
+        self._right_col.setMouseTracking(True)
+        right_layout = QVBoxLayout(self._right_col)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
 
-        canvas_frame = QFrame(self._center_area)
+        # Seamless Finviz-style top bar (#1c1f26)
+        topbar = QFrame(self._right_col)
+        topbar.setObjectName("titlebar")
+        topbar.setFixedHeight(38)
+        topbar.setMouseTracking(True)
+        topbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._topbar = topbar
+        tb_layout = QHBoxLayout(topbar)
+        tb_layout.setContentsMargins(10, 0, 0, 0)
+        tb_layout.setSpacing(6)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search ticker or asset...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.search_input.addAction(
+            _make_svg_icon(SVG_SEARCH, color="#7e8594", size=13),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.search_input.setMinimumWidth(110)
+        self.search_input.setMaximumWidth(270)
+        self.search_input.setFixedHeight(26)
+        self.search_input.textChanged.connect(self._on_search_changed)
+        tb_layout.addWidget(self.search_input, 1)
+
+        # Subtle pill for manual polling interval (seconds + Enter)
+        self._poll_island = QFrame()
+        self._poll_island.setObjectName("glassIsland")
+        self._poll_island.setFixedHeight(26)
+        pi_layout = QHBoxLayout(self._poll_island)
+        pi_layout.setContentsMargins(7, 0, 7, 0)
+        pi_layout.setSpacing(3)
+
+        poll_icon_lbl = QLabel()
+        poll_icon_lbl.setPixmap(_make_svg_icon(SVG_CLOCK, color="#7e8594", size=12).pixmap(12, 12))
+        poll_icon_lbl.setToolTip("Refresh interval in seconds (press Enter to apply)")
+        pi_layout.addWidget(poll_icon_lbl)
+
+        self.poll_input = QLineEdit()
+        self.poll_input.setObjectName("pollInput")
+        default_sec_str = f"{int(poll_interval)}" if float(poll_interval).is_integer() else f"{poll_interval:g}"
+        self.poll_input.setText(default_sec_str)
+        self.poll_input.setPlaceholderText("5")
+        self.poll_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.poll_input.setFixedWidth(24)
+        self.poll_input.setToolTip("Refresh interval in seconds — type a number and press Enter")
+        self.poll_input.returnPressed.connect(self._on_manual_poll_changed)
+        pi_layout.addWidget(self.poll_input)
+
+        poll_unit = QLabel("s")
+        poll_unit.setStyleSheet("color: #7e8594; font-size: 11px; font-weight: 500;")
+        pi_layout.addWidget(poll_unit)
+        tb_layout.addWidget(self._poll_island)
+
+        tb_layout.addSpacing(4)
+
+        self.color_mode_badge = QLabel("VS SECTOR")
+        self.color_mode_badge.setFixedHeight(20)
+        self.color_mode_badge.setStyleSheet(
+            "color: #ffffff; background-color: #3291ee; border-radius: 4px;"
+            " font-size: 9px; font-weight: 700; padding: 0px 6px;"
+            " margin-right: 4px;"
+        )
+        self.color_mode_badge.setToolTip(
+            "Colors show how far each asset is from its sector average.\n"
+            "The percentage on each tile is still its real move."
+        )
+        self.color_mode_badge.setVisible(False)
+        tb_layout.addWidget(self.color_mode_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._status_dot = QLabel("●")
+        self._status_dot.setStyleSheet("color: #f59e0b; font-size: 7px;")
+        tb_layout.addWidget(self._status_dot)
+
+        self.status_label = QLabel("Connecting...")
+        self.status_label.setStyleSheet("color: #8c92a0; font-size: 11px; font-weight: 400;")
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
+        tb_layout.addWidget(self.status_label, 0)
+
+        self._status_pill = QFrame()
+        self._status_pill.setVisible(False)
+        self._status_pill.setFixedSize(0, 0)
+
+        tb_layout.addSpacing(6)
+
+        self._session_dot = QLabel("●")
+        self._session_dot.setStyleSheet("color: #6b7280; font-size: 7px;")
+        tb_layout.addWidget(self._session_dot)
+
+        self.session_label = QLabel("US —")
+        self.session_label.setMinimumWidth(0)
+        self.session_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
+        self.session_label.setStyleSheet("color: #8c92a0; font-size: 11px; font-weight: 400;")
+        tb_layout.addWidget(self.session_label)
+
+        self._session_pill = QFrame()
+        self._session_pill.setVisible(False)
+        self._session_pill.setFixedSize(0, 0)
+
+        tb_layout.addStretch(1)
+
+        # Quiet Finviz-style right icon cluster
+        self._tb_sep_left = self._separator()
+        tb_layout.addWidget(self._tb_sep_left)
+
+        self.zoom_btn = QPushButton("1.0x")
+        self.zoom_btn.setObjectName("iconBtn")
+        self.zoom_btn.setIcon(_make_svg_icon(SVG_ZOOM_RESET, color="#8c92a0", size=13))
+        self.zoom_btn.setIconSize(QSize(13, 13))
+        self.zoom_btn.setFixedHeight(28)
+        self.zoom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_btn.setToolTip("Mouse wheel on map to zoom in/out; click or Ctrl+0 to reset")
+        self.zoom_btn.clicked.connect(lambda: self.canvas.reset_zoom())
+        tb_layout.addWidget(self.zoom_btn)
+
+        self.pin_btn = QPushButton()
+        self.pin_btn.setObjectName("iconBtn")
+        self.pin_btn.setIcon(_make_svg_icon(SVG_PIN, color="#8c92a0", size=14))
+        self.pin_btn.setIconSize(QSize(14, 14))
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setFixedSize(28, 28)
+        self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pin_btn.setToolTip("Pin window always on top (corner mode)")
+        self.pin_btn.toggled.connect(self._toggle_pin_on_top)
+        tb_layout.addWidget(self.pin_btn)
+
+        self.fullscreen_btn = QPushButton()
+        self.fullscreen_btn.setObjectName("iconBtn")
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, color="#8c92a0", size=14))
+        self.fullscreen_btn.setIconSize(QSize(14, 14))
+        self.fullscreen_btn.setFixedSize(28, 28)
+        self.fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
+        self.fullscreen_btn.clicked.connect(self._toggle_map_fullscreen)
+        tb_layout.addWidget(self.fullscreen_btn)
+
+        self._tb_sep_right = self._separator()
+        tb_layout.addWidget(self._tb_sep_right)
+
+        # Clean SVG-stroked window controls flush to the top-right edge
+        self.min_btn = QPushButton()
+        self.min_btn.setObjectName("winBtn")
+        self.min_btn.setIcon(_make_svg_icon(SVG_WIN_MIN, color="#9399a8", size=13))
+        self.min_btn.setIconSize(QSize(13, 13))
+        self.min_btn.setFixedSize(40, 30)
+        self.min_btn.setToolTip("Minimize")
+        self.min_btn.clicked.connect(self.showMinimized)
+        tb_layout.addWidget(self.min_btn)
+
+        self.max_btn = QPushButton()
+        self.max_btn.setObjectName("winBtn")
+        self.max_btn.setIcon(_make_svg_icon(SVG_WIN_MAX, color="#9399a8", size=12))
+        self.max_btn.setIconSize(QSize(12, 12))
+        self.max_btn.setFixedSize(40, 30)
+        self.max_btn.setToolTip("Maximize / restore")
+        self.max_btn.clicked.connect(self._toggle_maximized)
+        tb_layout.addWidget(self.max_btn)
+
+        self.close_btn = QPushButton()
+        self.close_btn.setObjectName("winCloseBtn")
+        self.close_btn.setIcon(_make_svg_icon(SVG_WIN_CLOSE, color="#9399a8", size=13))
+        self.close_btn.setIconSize(QSize(13, 13))
+        self.close_btn.setFixedSize(40, 30)
+        self.close_btn.setToolTip("Close")
+        self.close_btn.clicked.connect(self.close)
+        tb_layout.addWidget(self.close_btn)
+
+        topbar.installEventFilter(self)
+        right_layout.addWidget(topbar)
+
+        # Borderless treemap container sitting flush on #1c1f26
+        canvas_frame = QFrame(self._right_col)
         canvas_frame.setObjectName("canvasFrame")
+        canvas_frame.setMouseTracking(True)
         self._canvas_frame = canvas_frame
         cf_layout = QVBoxLayout(canvas_frame)
-        cf_layout.setContentsMargins(1, 1, 1, 1)
+        cf_layout.setContentsMargins(6, 2, 6, 2)
         cf_layout.setSpacing(0)
+        self._canvas_frame_layout = cf_layout
 
         self.canvas = TreemapCanvas()
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
@@ -2695,8 +2808,53 @@ class MainWindow(QMainWindow):
         self.canvas.asset_activated.connect(self._on_asset_activated)
         self.canvas.watch_toggled.connect(self._toggle_watch)
         cf_layout.addWidget(self.canvas)
-        self._center_layout.addWidget(canvas_frame, 1)
-        outer.addWidget(self._center_area, 1)
+        right_layout.addWidget(canvas_frame, 1)
+
+        # Seamless Finviz-style bottom bar (#1c1f26) with discrete 7-chip legend
+        bottombar = QFrame(self._right_col)
+        bottombar.setObjectName("statusbar")
+        bottombar.setMouseTracking(True)
+        self._bottombar = bottombar
+        bottombar.setFixedHeight(32)
+        bottombar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        bb_layout = QHBoxLayout(bottombar)
+        bb_layout.setContentsMargins(10, 0, 8, 2)
+        bb_layout.setSpacing(8)
+
+        self.summary_label = QLabel("Waiting for data...")
+        self.summary_label.setStyleSheet("color: #7e8594; font-size: 11px; font-weight: 400;")
+        self.summary_label.setMinimumWidth(0)
+        self.summary_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        bb_layout.addWidget(self.summary_label, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        # Official Finviz discrete 7-chip legend drawn live from color_stops()
+        self._legend = QFrame(bottombar)
+        self._legend.setObjectName("scaleLegend")
+        self._legend.setToolTip("Color scale — move percent at the active timeframe")
+        leg_layout = QHBoxLayout(self._legend)
+        leg_layout.setContentsMargins(0, 0, 0, 0)
+        leg_layout.setSpacing(2)
+
+        self._legend_chips: list[QLabel] = []
+        for _ in range(len(color_stops())):
+            chip = QLabel()
+            chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chip.setFixedHeight(19)
+            chip.setMinimumWidth(34)
+            leg_layout.addWidget(chip)
+            self._legend_chips.append(chip)
+
+        self._legend_lo = self._legend_chips[0]
+        self._legend_mid = self._legend_chips[len(self._legend_chips) // 2]
+        self._legend_hi = self._legend_chips[-1]
+
+        bb_layout.addWidget(self._legend, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._refresh_legend_labels(self._filter_state.timeframe)
+
+        right_layout.addWidget(bottombar)
+        outer.addWidget(self._right_col, 1)
 
         # Smooth slide-in / slide-out animation for collapsed hover drawer
         self._drawer_anim = QVariantAnimation(self)
@@ -2708,10 +2866,24 @@ class MainWindow(QMainWindow):
         self._hover_leave_timer.setInterval(90)
         self._hover_leave_timer.timeout.connect(self._check_hover_drawer_leave)
 
-        self.collapsed_rail.installEventFilter(self)
-        self.sidebar.installEventFilter(self)
+        # Install event filters on edge-touching widgets so 0px full-bleed
+        # margins stay smoothly resizable along all 8 edges and corners.
+        self._edge_widgets = (
+            root,
+            self.collapsed_rail,
+            self.sidebar,
+            self.sb_scroll.viewport(),
+            self._sb_footer,
+            self._right_col,
+            self._topbar,
+            self._canvas_frame,
+            self.canvas,
+            self._bottombar,
+        )
+        for w in self._edge_widgets:
+            w.installEventFilter(self)
 
-        # Keyboard zoom shortcuts
+        # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self.canvas.zoom_toward(1.25))
         QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self.canvas.zoom_toward(1.25))
         QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.canvas.zoom_toward(1.0 / 1.25))
@@ -2719,62 +2891,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_map_fullscreen)
         QShortcut(QKeySequence("Escape"), self, activated=self._escape)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_screenshot)
-
-        # Bottom status strip: thin, flat, no card. A hairline divider is enough.
-        bottombar = QFrame()
-        bottombar.setObjectName("statusbar")
-        self._bottombar = bottombar
-        bottombar.setFixedHeight(30)
-        bottombar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        bb_layout = QHBoxLayout(bottombar)
-        bb_layout.setContentsMargins(10, 0, 8, 0)
-        bb_layout.setSpacing(8)
-
-        self.summary_label = QLabel("Waiting for data...")
-        self.summary_label.setStyleSheet("color: #7d889b; font-size: 11px;")
-        # Shrink and elide rather than forcing the bottombar wider than the
-        # window; the counts are the first thing that can afford to truncate.
-        self.summary_label.setMinimumWidth(0)
-        self.summary_label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
-        )
-        bb_layout.addWidget(self.summary_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        bb_layout.addStretch(1)
-
-        # Continuous scale strip drawn from the live color stops, so it can
-        # never advertise a palette the tiles no longer use. Labels sit in a
-        # row underneath, aligned to the strip's ends and midpoint.
-        legend_box = QVBoxLayout()
-        legend_box.setContentsMargins(0, 0, 0, 0)
-        legend_box.setSpacing(2)
-
-        self._legend = QLabel()
-        self._legend.setObjectName("scaleLegend")
-        self._legend.setFixedSize(196, 10)
-        self._legend.setToolTip("Color scale — move percent at the active timeframe")
-        legend_box.addWidget(self._legend, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        labels_row = QHBoxLayout()
-        labels_row.setContentsMargins(0, 0, 0, 0)
-        labels_row.setSpacing(0)
-        self._legend_lo = QLabel("-3%")
-        self._legend_mid = QLabel("0")
-        self._legend_hi = QLabel("+3%")
-        for lbl in (self._legend_lo, self._legend_mid, self._legend_hi):
-            lbl.setStyleSheet("color: #6f7a8d; font-size: 9px; font-weight: 500;")
-        self._legend_lo.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self._legend_mid.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._legend_hi.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        labels_row.addWidget(self._legend_lo, 1)
-        labels_row.addWidget(self._legend_mid, 1)
-        labels_row.addWidget(self._legend_hi, 1)
-        legend_box.addLayout(labels_row)
-
-        bb_layout.addLayout(legend_box)
-        self._refresh_legend_labels(self._filter_state.timeframe)
-
-        bb_layout.addWidget(QSizeGrip(self))
-        outer.addWidget(bottombar)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
 
         # Flip the session badge at the bell even if snapshots stall (e.g. closed
         # market, quiet feed). 30s is well inside any meaningful boundary.
@@ -2792,7 +2909,7 @@ class MainWindow(QMainWindow):
         """Thin vertical rule used to group the title-bar icon cluster."""
         line = QFrame()
         line.setObjectName("titleSeparator")
-        line.setFixedSize(1, 18)
+        line.setFixedSize(1, 14)
         return line
 
     def _set_sidebar_pinned(self, pinned: bool) -> None:
@@ -2818,6 +2935,7 @@ class MainWindow(QMainWindow):
             self._center_layout.removeWidget(self.sidebar)
             self.sidebar.hide()
             self.collapsed_rail.show()
+        self._update_responsive_chrome()
 
     def _show_hover_drawer(self) -> None:
         if self._sidebar_pinned or self._drawer_target_open:
@@ -2875,16 +2993,16 @@ class MainWindow(QMainWindow):
 
     # ---- Frameless window: drag to move, edges to resize, double-click to maximize ----
 
-    _EDGE_MARGIN = 8
+    _EDGE_MARGIN = 6
 
     def _toggle_maximized(self) -> None:
         if self.isMaximized():
             self.showNormal()
-            self.max_btn.setText("□")
+            self.max_btn.setIcon(_make_svg_icon(SVG_WIN_MAX, color="#9399a8", size=12))
             self.max_btn.setToolTip("Maximize")
         else:
             self.showMaximized()
-            self.max_btn.setText("❐")
+            self.max_btn.setIcon(_make_svg_icon(SVG_WIN_RESTORE, color="#9399a8", size=12))
             self.max_btn.setToolTip("Restore down")
 
     def _edge_at(self, pos: QPoint) -> Qt.Edge | None:
@@ -3005,6 +3123,44 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
         et = event.type()
+
+        # Edge-to-edge frameless resize: any edge-touching widget reports
+        # pointer activity within _EDGE_MARGIN of the outer window perimeter.
+        if (
+            watched in getattr(self, "_edge_widgets", ())
+            and not self.isMaximized()
+            and not getattr(self, "_map_fullscreen", False)
+        ):
+            if et == QEvent.Type.MouseMove:
+                if self._resize_edge is not None and self._resize_start_geo is not None:
+                    self._apply_resize(event.globalPosition().toPoint())
+                    return True
+                wpos = watched.mapTo(self, event.position().toPoint())
+                edge = self._edge_at(wpos)
+                if watched is self.centralWidget():
+                    self._update_edge_cursor(wpos)
+                elif edge is not None:
+                    self._update_edge_cursor(wpos)
+                elif self._resize_edge is None:
+                    self.unsetCursor()
+            elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                wpos = watched.mapTo(self, event.position().toPoint())
+                edge = self._edge_at(wpos)
+                if edge is not None:
+                    handle = self.windowHandle()
+                    if handle is not None and handle.startSystemResize(edge):
+                        return True
+                    self._resize_edge = edge
+                    self._resize_start_geo = self.geometry()
+                    self._resize_start_pos = event.globalPosition().toPoint()
+                    return True
+            elif et == QEvent.Type.MouseButtonRelease and self._resize_edge is not None:
+                self._resize_edge = None
+                self._resize_start_geo = None
+                self._resize_start_pos = None
+                self.unsetCursor()
+                return True
+
         if watched is getattr(self, "_topbar", None):
             # The topbar is the title bar: drag empty space, double-click maximizes.
             if et == QEvent.Type.MouseButtonPress:
@@ -3029,29 +3185,6 @@ class MainWindow(QMainWindow):
         elif et == QEvent.Type.Leave and watched is getattr(self, "sidebar", None):
             if not self._sidebar_pinned and self._drawer_target_open:
                 self._hover_leave_timer.start()
-        elif watched is self.centralWidget():
-            # The exposed margin of the frameless window is its resize border.
-            if et == QEvent.Type.MouseMove:
-                if self._resize_edge is None:
-                    self._update_edge_cursor(event.position().toPoint())
-            elif et == QEvent.Type.MouseButtonPress:
-                if event.button() == Qt.MouseButton.LeftButton:
-                    edge = self._edge_at(event.position().toPoint())
-                    if edge is not None:
-                        handle = self.windowHandle()
-                        if handle is not None and handle.startSystemResize(edge):
-                            return True
-                        self._resize_edge = edge
-                        self._resize_start_geo = self.geometry()
-                        self._resize_start_pos = event.globalPosition().toPoint()
-                        return True
-            elif et == QEvent.Type.MouseButtonRelease:
-                if self._resize_edge is not None:
-                    self._resize_edge = None
-                    self._resize_start_geo = None
-                    self._resize_start_pos = None
-                    self.unsetCursor()
-                    return True
         return super().eventFilter(watched, event)
 
     def _on_zoom_changed(self, zoom: float) -> None:
@@ -3111,8 +3244,13 @@ class MainWindow(QMainWindow):
         the message as a brief on-canvas toast there.
         """
         self.status_label.setText(message)
-        if getattr(self, "_map_fullscreen", False) or self.width() < 640:
+        if getattr(self, "_map_fullscreen", False) or not self.status_label.isVisible():
             self.canvas.show_toast(message)
+
+    def _focus_search(self) -> None:
+        if self.search_input.isVisible():
+            self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            self.search_input.selectAll()
 
     def _escape(self) -> None:
         """Esc leaves fullscreen only; otherwise it clears the search box."""
@@ -3139,11 +3277,17 @@ class MainWindow(QMainWindow):
         self.sidebar.hide()
         self._outer_layout.setContentsMargins(0, 0, 0, 0)
         self._outer_layout.setSpacing(0)
+        self._canvas_frame_layout.setContentsMargins(0, 0, 0, 0)
+        root = self.centralWidget()
+        if root is not None:
+            root.setObjectName("rootFullscreen")
+            root.style().unpolish(root)
+            root.style().polish(root)
         self._canvas_frame.setObjectName("canvasFrameFullscreen")
         self._canvas_frame.setStyleSheet(
-            "QFrame#canvasFrameFullscreen { border: none; border-radius: 0px; background: #0a0d13; }"
+            "QFrame#canvasFrameFullscreen { border: none; border-radius: 0px; background: #1c1f26; }"
         )
-        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_COLLAPSE, size=14))
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_COLLAPSE, color="#8c92a0", size=14))
         self.fullscreen_btn.setToolTip("Exit fullscreen (Esc)")
         self.showFullScreen()
         self.canvas.reset_zoom()
@@ -3157,13 +3301,22 @@ class MainWindow(QMainWindow):
             self.setGeometry(self._pre_fs_geometry)
         self._topbar.show()
         self._bottombar.show()
-        self._outer_layout.setContentsMargins(10, 8, 10, 8)
-        self._outer_layout.setSpacing(8)
+        self._outer_layout.setContentsMargins(0, 0, 0, 0)
+        self._outer_layout.setSpacing(0)
+        self._canvas_frame_layout.setContentsMargins(6, 2, 6, 2)
+        root = self.centralWidget()
+        if root is not None:
+            root.setObjectName("root")
+            root.style().unpolish(root)
+            root.style().polish(root)
         self._canvas_frame.setStyleSheet("")
         self._canvas_frame.setObjectName("canvasFrame")
         self._set_sidebar_pinned(self._pre_fs_pinned)
-        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, size=14))
+        if not self._pre_fs_pinned:
+            self.collapsed_rail.show()
+        self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, color="#8c92a0", size=14))
         self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
+        self._update_responsive_chrome()
 
     def _set_size_mode(self, mode: SizeMode) -> None:
         self._filter_state.size_mode = mode
@@ -3174,6 +3327,9 @@ class MainWindow(QMainWindow):
 
     def _on_watch_only_toggled(self, checked: bool) -> None:
         self._filter_state.watch_only = checked
+        self.watch_only_btn.setIcon(
+            _make_svg_icon(SVG_STAR, color="#ffd24a" if checked else "#d0d5df", size=13)
+        )
         self._apply_filters()
 
     def _set_color_mode(self, mode: ColorMode) -> None:
@@ -3201,45 +3357,49 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_legend_labels(self, timeframe: Timeframe) -> None:
-        """Re-render the scale strip and its end labels for the active timeframe.
+        """Update Finviz's 7 discrete legend chips from the live color stops.
 
         In relative mode the scale measures percentage POINTS against a sector
-        average, not raw percent, so the labels have to say so — otherwise the
-        legend advertises a ±3% window while tiles are coloured on a
-        sector-relative one.
+        average, not raw percent, so the chips reflect that window directly.
         """
+        stops = color_stops()
+        n = len(stops)
         if self.canvas.color_mode is ColorMode.RELATIVE_SECTOR:
             window = self.canvas._last_relative_scale or RELATIVE_COLOR_FLOOR
-            self._legend_lo.setText(f"{-window:.1f}pp")
-            self._legend_mid.setText("avg")
-            self._legend_hi.setText(f"+{window:.1f}pp")
+            labels: list[str] = []
+            for idx, (val, _) in enumerate(stops):
+                scaled = (val / 3.0) * window
+                if idx == 0:
+                    labels.append(f"-{window:.1f}pp")
+                elif idx == n - 1:
+                    labels.append(f"+{window:.1f}pp")
+                elif val == 0.0:
+                    labels.append("avg")
+                else:
+                    labels.append(f"{scaled:+.1f}")
             self._legend.setToolTip(
                 "Colour scale — percentage points vs sector average"
             )
         else:
             scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
-            self._legend_lo.setText(f"{-int(scale)}%")
-            self._legend_mid.setText("0")
-            self._legend_hi.setText(f"+{int(scale)}%")
+            labels = []
+            for val, _ in stops:
+                scaled = round((val / 3.0) * scale)
+                if scaled == 0:
+                    labels.append("0%")
+                else:
+                    labels.append(f"{scaled:+d}%")
             self._legend.setToolTip(
                 "Color scale — move percent at the active timeframe"
             )
 
-        stops = color_stops()
-        span = stops[-1][0] - stops[0][0]
-        grad = QLinearGradient(0, 0, self._legend.width(), 0)
-        for value, rgb in stops:
-            pos = (value - stops[0][0]) / span if span else 0.0
-            grad.setColorAt(max(0.0, min(1.0, pos)), QColor(*rgb))
-        pm = QPixmap(self._legend.size())
-        pm.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pm)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(grad)
-        painter.drawRoundedRect(QRectF(0, 0, self._legend.width(), self._legend.height()), 3, 3)
-        painter.end()
-        self._legend.setPixmap(pm)
+        for chip, label, (_, rgb) in zip(self._legend_chips, labels, stops):
+            chip.setText(label)
+            chip.setStyleSheet(
+                f"background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]});"
+                " color: #ffffff; border-radius: 2px;"
+                " font-size: 10px; font-weight: 600; padding: 0px 5px;"
+            )
 
     def _on_timeframe_changed(self) -> None:
         raw = self.tf_combo.currentData()
@@ -3414,7 +3574,7 @@ class MainWindow(QMainWindow):
             self._poll_island.setStyleSheet("")
         except ValueError:
             self._poll_island.setStyleSheet(
-                "QFrame#glassIsland { border: 1px solid rgba(246, 53, 56, 210); background: rgba(246, 53, 56, 28); border-radius: 9px; }"
+                "QFrame#glassIsland { border: 1px solid rgba(246, 53, 56, 210); background: rgba(246, 53, 56, 28); border-radius: 5px; }"
             )
 
     def _on_search_changed(self, text: str) -> None:
@@ -3430,11 +3590,40 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _update_group_row_style(self, group: str, checked: bool) -> None:
+        category = self._pin_group_for(group)
+        pinned = (
+            category is not None
+            and self._filter_state.pinned_groups.get(category) == group
+        )
+        btn = self._group_checkboxes.get(group)
+        if btn is not None:
+            btn.setProperty("pinned", pinned)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        pin_btn = self._group_pin_buttons.get(group)
+        if pin_btn is not None:
+            pin_btn.setProperty("pinned", pinned)
+            pin_btn.style().unpolish(pin_btn)
+            pin_btn.style().polish(pin_btn)
         nl = self._group_name_labels.get(group)
         if nl is not None:
-            nl.setStyleSheet(
-                f"background: transparent; color: {'#ffffff' if checked else '#8b95a8'}; font-weight: 600; font-size: 12px;"
-            )
+            if pinned:
+                nl.setStyleSheet(
+                    "background: transparent; color: #ffffff; font-weight: 500; font-size: 12px;"
+                )
+            elif checked:
+                nl.setStyleSheet(
+                    "background: transparent; color: #d6dbe4; font-weight: 400; font-size: 12px;"
+                )
+            else:
+                nl.setStyleSheet(
+                    "background: transparent; color: #5b6270; font-weight: 400; font-size: 12px;"
+                    " text-decoration: line-through;"
+                )
+        cl = self._group_count_labels.get(group)
+        if cl is not None:
+            cnt_color = "#c0c7d6" if pinned else ("#6c7382" if checked else "#4b515e")
+            cl.setStyleSheet(f"background: transparent; color: {cnt_color}; font-size: 11px;")
 
     def _set_all_groups(self, checked: bool) -> None:
         for grp, cb in self._group_checkboxes.items():
@@ -3479,6 +3668,9 @@ class MainWindow(QMainWindow):
                     )
                     pin_btn.setText("⊙" if active else "+")
                     pin_btn.setToolTip(f"Unpin {grp}" if active else f"Show only {grp}")
+                cb = self._group_checkboxes.get(grp)
+                if cb is not None:
+                    self._update_group_row_style(grp, cb.isChecked())
             return
 
         # Clear existing widgets except trailing stretch
@@ -3497,17 +3689,17 @@ class MainWindow(QMainWindow):
             btn.setObjectName("mapFilterBtn")
             btn.setCheckable(True)
             btn.setChecked(is_checked)
-            btn.setFixedHeight(28)
+            btn.setFixedHeight(26)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
             row_l = QHBoxLayout(btn)
-            row_l.setContentsMargins(10, 0, 4, 0)
+            row_l.setContentsMargins(8, 0, 4, 0)
             row_l.setSpacing(6)
             name_lbl = QLabel(grp)
             name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             cnt_lbl = QLabel(str(group_counts[grp]))
             cnt_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            cnt_lbl.setStyleSheet("background: transparent; color: #7e889c; font-size: 11px;")
+            cnt_lbl.setStyleSheet("background: transparent; color: #6c7382; font-size: 11px;")
             row_l.addWidget(name_lbl, 1)
             row_l.addWidget(cnt_lbl)
 
@@ -3789,19 +3981,35 @@ class MainWindow(QMainWindow):
     def load_snapshot_for_test(self, items: list[AssetItem], status: str = "SNAPSHOT") -> None:
         self._on_snapshot(items, status)
 
+    def _update_responsive_chrome(self) -> None:
+        """Show/hide secondary topbar & bottombar elements based on map-column width."""
+        left_w = (
+            self._sidebar_width
+            if self._sidebar_pinned
+            else (0 if getattr(self, "_map_fullscreen", False) else self.collapsed_rail.width())
+        )
+        bar_w = max(0, self.width() - left_w)
+
+        self.pin_btn.setVisible(bar_w >= 210)
+        self._tb_sep_right.setVisible(bar_w >= 210)
+        self.search_input.setVisible(bar_w >= 330)
+        self._poll_island.setVisible(bar_w >= 415)
+        self.zoom_btn.setVisible(bar_w >= 485)
+        self._tb_sep_left.setVisible(bar_w >= 485)
+        self._status_dot.setVisible(bar_w >= 520)
+        self.status_label.setVisible(bar_w >= 580)
+        self._session_dot.setVisible(bar_w >= 710)
+        self.session_label.setVisible(bar_w >= 760)
+        self.color_mode_badge.setVisible(
+            self._filter_state.color_mode is ColorMode.RELATIVE_SECTOR and bar_w >= 290
+        )
+
+        self._legend.setVisible(bar_w >= 295)
+        self.summary_label.setVisible(bar_w >= 430)
+
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        # Narrow layouts shed the least essential chrome first: the status text,
-        # then the zoom readout, then the legend and summary.
-        self.status_label.setVisible(self.width() >= 640)
-        self._status_dot.setVisible(self.width() >= 560)
-        self.session_label.setVisible(self.width() >= 780)
-        self._session_dot.setVisible(self.width() >= 700)
-        self.zoom_btn.setVisible(self.width() >= 490)
-        self.summary_label.setVisible(self.width() >= 580)
-        self._legend.setVisible(self.width() >= 700)
-        for lbl in (self._legend_lo, self._legend_mid, self._legend_hi):
-            lbl.setVisible(self.width() >= 700)
+        self._update_responsive_chrome()
         if not self._sidebar_pinned and self.sidebar.isVisible():
             h = max(120, self._center_area.height())
             self.sidebar.setGeometry(self.sidebar.x(), 0, self._sidebar_width, h)
@@ -3834,6 +4042,7 @@ def run_app(
     session_clock: SessionClock | None = None,
 ) -> int:
     app = QApplication.instance() or QApplication([])
+    app.setFont(QFont(_ui_font_family(), 9))
     win = MainWindow(
         obscura_bin=obscura_bin,
         poll_interval=poll_interval,

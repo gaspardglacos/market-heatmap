@@ -161,13 +161,13 @@ def test_legend_labels_track_timeframe_scale(tmp_path):
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
     try:
         assert win._legend_lo.text() == "-3%"
-        assert win._legend_mid.text() == "0"
+        assert win._legend_mid.text() == "0%"
         assert win._legend_hi.text() == "+3%"
 
         win.tf_combo.setCurrentIndex(win.tf_combo.findData(Timeframe.YTD.value))
         app.processEvents()
         assert win._legend_lo.text() == "-25%"
-        assert win._legend_mid.text() == "0"
+        assert win._legend_mid.text() == "0%"
         assert win._legend_hi.text() == "+25%"
         assert win._filter_state.timeframe == Timeframe.YTD
     finally:
@@ -177,38 +177,31 @@ def test_legend_labels_track_timeframe_scale(tmp_path):
 def test_legend_strip_uses_the_live_map_palette(tmp_path):
     """Regression: the legend once hardcoded a palette the tiles no longer used.
 
-    The strip is rasterised, so assert against its pixels: the left end must be
-    the map's strong red and the right end its bright green.
+    Render the discrete Finviz chips and assert each chip's interior fill matches
+    the live color_stops() / change_to_rgb palette.
     """
     app = _app()
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
     try:
+        win.resize(1200, 760)
+        win.show()
+        app.processEvents()
         stops = color_stops()
-        pm = win._legend.pixmap()
-        assert not pm.isNull() and pm.width() > 0
-        img = pm.toImage()
-        mid_y = img.height() // 2
-        w = img.width()
+        assert len(win._legend_chips) == len(stops)
 
-        # The strip is a continuous gradient, so a pixel is only an exact stop
-        # colour at a stop position. What matters is parity with the function
-        # the tiles use: sample several positions and compare against
-        # change_to_rgb at the percentage each position represents.
-        lo, hi = stops[0][0], stops[-1][0]
-        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-            x = min(w - 1, max(0, int(round(frac * (w - 1)))))
-            if x < 4 or x > w - 5:
-                continue  # skip the antialiased rounded corners
-            pct = lo + frac * (hi - lo)
+        for chip, (pct, _) in zip(win._legend_chips, stops):
+            img = chip.grab().toImage()
+            assert img.width() >= 20 and img.height() >= 14
+            # Sample near the top interior edge to avoid the centered white label text.
+            got = img.pixelColor(img.width() // 2, 2)
             expect = change_to_rgb(pct, AssetCategory.STOCKS, Timeframe.D1)
-            got = img.pixelColor(x, mid_y)
             assert all(
-                abs(a - b) <= 12 for a, b in zip((got.red(), got.green(), got.blue()), expect)
-            ), f"{pct:+.2f}% legend {(got.red(), got.green(), got.blue())} vs map {expect}"
+                abs(a - b) <= 6 for a, b in zip((got.red(), got.green(), got.blue()), expect)
+            ), f"{pct:+.2f}% chip {(got.red(), got.green(), got.blue())} vs map {expect}"
 
-        # Direction sanity: red on the left, green on the right, grey in between.
-        left_px = img.pixelColor(6, mid_y)
-        right_px = img.pixelColor(w - 7, mid_y)
+        # Direction sanity: red on the left, green on the right.
+        left_px = win._legend_lo.grab().toImage().pixelColor(4, 2)
+        right_px = win._legend_hi.grab().toImage().pixelColor(4, 2)
         assert left_px.red() > left_px.green()
         assert right_px.green() > right_px.red()
     finally:
@@ -677,7 +670,9 @@ def test_map_fullscreen_hides_chrome_and_restores(tmp_path):
         assert win._topbar.isVisible()
         assert win._bottombar.isVisible()
         assert win.sidebar.isVisible()
-        assert win._outer_layout.contentsMargins().left() == 10
+        assert win._outer_layout.contentsMargins().left() == 0
+        assert win._canvas_frame_layout.contentsMargins().left() == 6
+        assert win.centralWidget().objectName() == "root"
         assert win.size() == start_size
     finally:
         win.close()
@@ -2198,7 +2193,7 @@ def test_sidebar_controls_never_overlap_at_any_height(tmp_path):
 
 
 def test_sidebar_content_is_scrollable_when_it_does_not_fit(tmp_path):
-    """Short windows must SCROLL, not crush."""
+    """Short windows must SCROLL, not crush, while keeping timeframe pinned."""
     app = _app()
     win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
     try:
@@ -2209,17 +2204,49 @@ def test_sidebar_content_is_scrollable_when_it_does_not_fit(tmp_path):
         for _ in range(3):
             app.processEvents()
 
+        # Timeframe dropdown stays permanently pinned & visible at the bottom of the sidebar.
+        tf_bottom = win.tf_combo.mapTo(win.sidebar, win.tf_combo.rect().bottomLeft()).y()
+        assert win.tf_combo.isVisible()
+        assert 0 <= tf_bottom <= win.sidebar.height()
+
         bar = win.sb_scroll.verticalScrollBar()
         assert bar.maximum() > 0, "short window should need scrolling"
 
-        # Everything below the fold must be reachable.
+        # Everything below the fold in the scrollable body must be reachable.
         bar.setValue(bar.maximum())
         app.processEvents()
         inner = win.sb_scroll.widget()
         vp = win.sb_scroll.viewport()
         assert inner.height() > vp.height() or bar.maximum() == 0
-        bottom = win.tf_combo.mapTo(vp, win.tf_combo.rect().bottomLeft()).y()
-        assert bottom <= vp.height(), "timeframe selector unreachable by scrolling"
+        last_alert = list(win._alert_buttons.values())[-1]
+        alert_bottom = last_alert.mapTo(vp, last_alert.rect().bottomLeft()).y()
+        assert alert_bottom <= vp.height(), "lower sidebar controls unreachable by scrolling"
+    finally:
+        win.close()
+
+
+def test_sidebar_background_is_dark_finviz_slate(tmp_path):
+    """Regression: unstyled sidebarInner once leaked a bright #f0f0f0 background."""
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1400, 860)
+        win._set_sidebar_pinned(True)
+        win.load_snapshot_for_test(_tier1_items(), "LIVE")
+        win.show()
+        for _ in range(3):
+            app.processEvents()
+
+        img = win.sidebar.grab().toImage()
+        # Sample background pixels along the left padding margin (x=3) across the height.
+        dark_samples = 0
+        for y in range(20, img.height() - 20, 20):
+            c = img.pixelColor(3, y)
+            assert max(c.red(), c.green(), c.blue()) < 80, (
+                f"bright leak in sidebar at (3, {y}): rgb({c.red()},{c.green()},{c.blue()})"
+            )
+            dark_samples += 1
+        assert dark_samples >= 10
     finally:
         win.close()
 
