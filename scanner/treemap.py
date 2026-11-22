@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from scanner.models import AssetCategory, AssetItem, SizeMode
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Rect:
     x: float
     y: float
@@ -17,19 +17,19 @@ class Rect:
     def inset(self, pad_x: float, pad_top: float, pad_right: float = 0.0, pad_bottom: float = 0.0) -> Rect:
         nx = self.x + pad_x
         ny = self.y + pad_top
-        nw = max(0.0, self.w - pad_x - pad_right)
-        nh = max(0.0, self.h - pad_top - pad_bottom)
-        return Rect(nx, ny, nw, nh)
+        nw = self.w - pad_x - pad_right
+        nh = self.h - pad_top - pad_bottom
+        return Rect(nx, ny, nw if nw > 0.0 else 0.0, nh if nh > 0.0 else 0.0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CategoryBox:
     category: AssetCategory
     rect: Rect
     header_rect: Rect
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GroupBox:
     category: AssetCategory
     title: str
@@ -37,101 +37,118 @@ class GroupBox:
     header_rect: Rect
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TileBox:
     item: AssetItem
     rect: Rect
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TreemapLayout:
     categories: list[CategoryBox]
     groups: list[GroupBox]
     tiles: list[TileBox]
 
 
-def _worst_aspect(row: list[float], short_side: float) -> float:
-    if not row or short_side <= 0:
-        return float("inf")
-    s = sum(row)
-    if s <= 0:
-        return float("inf")
-    s2 = s * s
-    w2 = short_side * short_side
-    r_max = max(row)
-    r_min = min(row)
-    return max((w2 * r_max) / s2, s2 / (w2 * r_min))
+def _layout_row_indexed(
+    row: list[tuple[int, float]],
+    row_sum: float,
+    bounds: Rect,
+    out: list[Rect | None],
+) -> Rect:
+    bx, by, bw, bh = bounds.x, bounds.y, bounds.w, bounds.h
+    if row_sum <= 0.0 or bw <= 0.0 or bh <= 0.0:
+        zero = Rect(bx, by, 0.0, 0.0)
+        for r_idx, _ in row:
+            out[r_idx] = zero
+        return bounds
 
-
-def _layout_row(row: list[float], bounds: Rect) -> tuple[list[Rect], Rect]:
-    s = sum(row)
-    rects: list[Rect] = []
-    if s <= 0 or bounds.w <= 0 or bounds.h <= 0:
-        return [Rect(bounds.x, bounds.y, 0.0, 0.0) for _ in row], bounds
-
-    if bounds.w >= bounds.h:
-        # Place row as a vertical strip on the left edge
-        strip_w = s / bounds.h
-        cy = bounds.y
-        for area in row:
-            rh = area / strip_w if strip_w > 0 else 0.0
-            rects.append(Rect(bounds.x, cy, strip_w, rh))
+    if bw >= bh:
+        strip_w = row_sum / bh
+        inv_w = 1.0 / strip_w if strip_w > 0.0 else 0.0
+        cy = by
+        for r_idx, area in row:
+            rh = area * inv_w
+            out[r_idx] = Rect(bx, cy, strip_w, rh)
             cy += rh
-        rem = Rect(bounds.x + strip_w, bounds.y, max(0.0, bounds.w - strip_w), bounds.h)
-    else:
-        # Place row as a horizontal strip on the top edge
-        strip_h = s / bounds.w
-        cx = bounds.x
-        for area in row:
-            rw = area / strip_h if strip_h > 0 else 0.0
-            rects.append(Rect(cx, bounds.y, rw, strip_h))
-            cx += rw
-        rem = Rect(bounds.x, bounds.y + strip_h, bounds.w, max(0.0, bounds.h - strip_h))
-    return rects, rem
+        rem_w = bw - strip_w
+        return Rect(bx + strip_w, by, rem_w if rem_w > 0.0 else 0.0, bh)
+
+    strip_h = row_sum / bw
+    inv_h = 1.0 / strip_h if strip_h > 0.0 else 0.0
+    cx = bx
+    for r_idx, area in row:
+        rw = area * inv_h
+        out[r_idx] = Rect(cx, by, rw, strip_h)
+        cx += rw
+    rem_h = bh - strip_h
+    return Rect(bx, by + strip_h, bw, rem_h if rem_h > 0.0 else 0.0)
 
 
 def squarify_rects(weights: list[float], bounds: Rect) -> list[Rect]:
     """Squarified treemap returning one Rect per input weight in the original order."""
     n = len(weights)
-    if n == 0 or bounds.w <= 0 or bounds.h <= 0:
+    if n == 0 or bounds.w <= 0.0 or bounds.h <= 0.0:
         return [Rect(bounds.x, bounds.y, 0.0, 0.0) for _ in weights]
+    if n == 1:
+        return [bounds]
 
     total_area = bounds.w * bounds.h
-    safe_weights = [max(w, 1e-9) for w in weights]
-    total_w = sum(safe_weights)
-    scale = total_area / total_w
+    safe_weights = [w if w > 1e-9 else 1e-9 for w in weights]
+    scale = total_area / sum(safe_weights)
 
-    indexed = sorted(
-        [(i, safe_weights[i] * scale) for i in range(n)],
-        key=lambda pair: pair[1],
-        reverse=True,
-    )
+    indexed = [(i, safe_weights[i] * scale) for i in range(n)]
+    indexed.sort(key=lambda pair: pair[1], reverse=True)
 
     out: list[Rect | None] = [None] * n
     rem_bounds = bounds
     row: list[tuple[int, float]] = []
+    row_sum = 0.0
+    row_max = 0.0
+    row_min = 0.0
 
     for idx, area in indexed:
-        short_side = min(rem_bounds.w, rem_bounds.h)
-        if short_side <= 0:
+        short_side = rem_bounds.w if rem_bounds.w < rem_bounds.h else rem_bounds.h
+        if short_side <= 0.0:
             out[idx] = Rect(rem_bounds.x, rem_bounds.y, 0.0, 0.0)
             continue
 
-        current_areas = [a for _, a in row]
-        if not row or _worst_aspect(current_areas + [area], short_side) <= _worst_aspect(current_areas, short_side):
+        if not row:
             row.append((idx, area))
+            row_sum = area
+            row_max = area
+            row_min = area
+            continue
+
+        # Since indexed is sorted descending, area <= row_min <= row_max -> O(1) aspect check.
+        w2 = short_side * short_side
+        s2 = row_sum * row_sum
+        a1 = (w2 * row_max) / s2
+        b1 = s2 / (w2 * row_min)
+        cur_worst = a1 if a1 > b1 else b1
+
+        ns = row_sum + area
+        ns2 = ns * ns
+        a2 = (w2 * row_max) / ns2
+        b2 = ns2 / (w2 * area)
+        new_worst = a2 if a2 > b2 else b2
+
+        if new_worst <= cur_worst:
+            row.append((idx, area))
+            row_sum = ns
+            row_min = area
         else:
-            row_rects, rem_bounds = _layout_row(current_areas, rem_bounds)
-            for (r_idx, _), rect in zip(row, row_rects):
-                out[r_idx] = rect
+            rem_bounds = _layout_row_indexed(row, row_sum, rem_bounds, out)
             row = [(idx, area)]
+            row_sum = area
+            row_max = area
+            row_min = area
 
     if row:
-        row_rects, _ = _layout_row([a for _, a in row], rem_bounds)
-        for (r_idx, _), rect in zip(row, row_rects):
-            out[r_idx] = rect
+        _layout_row_indexed(row, row_sum, rem_bounds, out)
 
-    return [r if r is not None else Rect(bounds.x, bounds.y, 0.0, 0.0) for r in out]
+    zero = Rect(bounds.x, bounds.y, 0.0, 0.0)
+    return [r if r is not None else zero for r in out]
 
 
 # Compressed relative FX turnover weights (informed by BIS Triennial survey)
@@ -273,22 +290,32 @@ def compute_treemap(
         if content_cat.w <= 1 or content_cat.h <= 1:
             continue
 
-        # Fallback metric within category for items missing market_cap / dollar_volume
-        if size_mode == SizeMode.DOLLAR_VOLUME:
+        # Fallback metric within category for items missing market_cap / dollar_volume.
+        # Skip scanning & sorting completely for Equal / Currencies / Commodities modes.
+        if (
+            size_mode is SizeMode.EQUAL
+            or cat is AssetCategory.CURRENCIES
+            or cat is AssetCategory.COMMODITIES
+        ):
+            fallback_cap = 1.0
+        elif size_mode is SizeMode.DOLLAR_VOLUME:
             vals = [i.dollar_volume for i in cat_items if i.dollar_volume is not None and i.dollar_volume > 0]
+            fallback_cap = (sorted(vals)[len(vals) // 2]) if vals else 1.0
         else:
             vals = [i.market_cap for i in cat_items if i.market_cap is not None and i.market_cap > 0]
-        fallback_cap = (sorted(vals)[len(vals) // 2]) if vals else 1.0
+            fallback_cap = (sorted(vals)[len(vals) // 2]) if vals else 1.0
 
         by_group: dict[str, list[AssetItem]] = defaultdict(list)
         for it in cat_items:
             by_group[it.group or cat.value].append(it)
 
         group_names = list(by_group.keys())
-        group_weights = [
-            sum(_item_weight(it, size_mode, fallback_cap) for it in by_group[g])
+        # Compute item weights once per item instead of twice (group sum + tile squarify).
+        grp_item_weights: list[list[float]] = [
+            [_item_weight(it, size_mode, fallback_cap) for it in by_group[g]]
             for g in group_names
         ]
+        group_weights = [sum(ws) for ws in grp_item_weights]
         group_rects = squarify_rects(group_weights, content_cat)
         # Header bands are only informative when a category holds several
         # groups — except when a group is pinned. A pinned sector's header is
@@ -296,7 +323,7 @@ def compute_treemap(
         is_pinned = cat in pinned_groups
         show_group_headers = len(group_names) > 1 or is_pinned
 
-        for gname, grect in zip(group_names, group_rects):
+        for gname, grect, item_weights in zip(group_names, group_rects, grp_item_weights):
             g_items = by_group[gname]
             g_pad = 1.5 if show_group_headers else 0.0
             inner_grp = grect.inset(g_pad, g_pad, g_pad, g_pad)
@@ -314,7 +341,6 @@ def compute_treemap(
             if tile_area.w <= 0.5 or tile_area.h <= 0.5:
                 continue
 
-            item_weights = [_item_weight(it, size_mode, fallback_cap) for it in g_items]
             t_rects = squarify_rects(item_weights, tile_area)
             for it, trect in zip(g_items, t_rects):
                 tile_boxes.append(TileBox(item=it, rect=trect))

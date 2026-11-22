@@ -9,7 +9,7 @@ only. Other asset classes are deliberately unaffected.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from zoneinfo import ZoneInfo
@@ -159,7 +159,7 @@ def session_label(state: SessionState, clock: SessionClock, moment: datetime) ->
     return f"US closed · last close {last_close:%d %b}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FrozenQuote:
     """A stock's last observed price/pct while the market was open."""
 
@@ -183,12 +183,13 @@ class SessionFreezer:
 
     def _freeze(self, items: list[AssetItem], moment: datetime) -> None:
         stamp = self.clock._local(moment)
+        frozen_map = self._frozen
         for item in items:
             if item.category is not AssetCategory.STOCKS:
                 continue
             if item.price is None and item.pct_1d is None:
                 continue
-            self._frozen[item.id] = FrozenQuote(
+            frozen_map[item.id] = FrozenQuote(
                 price=item.price,
                 change=item.change,
                 pct_1d=item.pct_1d,
@@ -200,23 +201,49 @@ class SessionFreezer:
         if self.clock.is_open(moment):
             self._freeze(items, moment)
             return items
+        if not self._frozen:
+            return items
 
+        frozen_map = self._frozen
         out: list[AssetItem] = []
+        append = out.append
         for item in items:
             if item.category is not AssetCategory.STOCKS:
-                out.append(item)
+                append(item)
                 continue
-            frozen = self._frozen.get(item.id)
+            frozen = frozen_map.get(item.id)
             if frozen is None:
-                # Never observed during this session; report what TE has.
-                out.append(item)
+                append(item)
                 continue
-            out.append(
-                replace(
-                    item,
-                    price=frozen.price if frozen.price is not None else item.price,
-                    change=frozen.change if frozen.change is not None else item.change,
-                    pct_1d=frozen.pct_1d if frozen.pct_1d is not None else item.pct_1d,
+            new_price = frozen.price if frozen.price is not None else item.price
+            new_change = frozen.change if frozen.change is not None else item.change
+            new_pct_1d = frozen.pct_1d if frozen.pct_1d is not None else item.pct_1d
+            if (
+                new_price == item.price
+                and new_change == item.change
+                and new_pct_1d == item.pct_1d
+            ):
+                append(item)
+                continue
+            append(
+                AssetItem(
+                    id=item.id,
+                    ticker=item.ticker,
+                    name=item.name,
+                    category=item.category,
+                    group=item.group,
+                    subgroup=item.subgroup,
+                    price=new_price,
+                    change=new_change,
+                    pct_1d=new_pct_1d,
+                    pct_1w=item.pct_1w,
+                    pct_1m=item.pct_1m,
+                    pct_ytd=item.pct_ytd,
+                    pct_yoy=item.pct_yoy,
+                    market_cap=item.market_cap,
+                    dollar_volume=item.dollar_volume,
+                    url=item.url,
+                    unit=item.unit,
                 )
             )
         return out

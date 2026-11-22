@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import time
@@ -1860,12 +1859,39 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _merge_dollar_volumes(self, items: list[AssetItem]) -> list[AssetItem]:
-        if not self._dollar_volumes:
+        vols = self._dollar_volumes
+        if not vols:
             return items
-        return [
-            replace(it, dollar_volume=self._dollar_volumes.get(it.id, it.dollar_volume))
-            for it in items
-        ]
+        out: list[AssetItem] = []
+        changed = False
+        for it in items:
+            dv = vols.get(it.id)
+            if dv is None or dv == it.dollar_volume:
+                out.append(it)
+            else:
+                changed = True
+                out.append(
+                    AssetItem(
+                        id=it.id,
+                        ticker=it.ticker,
+                        name=it.name,
+                        category=it.category,
+                        group=it.group,
+                        subgroup=it.subgroup,
+                        price=it.price,
+                        change=it.change,
+                        pct_1d=it.pct_1d,
+                        pct_1w=it.pct_1w,
+                        pct_1m=it.pct_1m,
+                        pct_ytd=it.pct_ytd,
+                        pct_yoy=it.pct_yoy,
+                        market_cap=it.market_cap,
+                        dollar_volume=dv,
+                        url=it.url,
+                        unit=it.unit,
+                    )
+                )
+        return out if changed else items
 
     def _on_volumes_ready(self, vols: dict[str, float]) -> None:
         self._dollar_volumes.update(vols)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import heapq
 import math
 
 
@@ -67,7 +68,7 @@ class ColorMode(str, Enum):
     RELATIVE_SECTOR = "Vs Sector"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AssetItem:
     id: str
     ticker: str
@@ -94,15 +95,15 @@ class AssetItem:
     unit: str = ""
 
     def pct_for(self, timeframe: Timeframe) -> float | None:
-        if timeframe == Timeframe.D1:
+        if timeframe is Timeframe.D1:
             return self.pct_1d
-        if timeframe == Timeframe.W1:
+        if timeframe is Timeframe.W1:
             return self.pct_1w
-        if timeframe == Timeframe.M1:
+        if timeframe is Timeframe.M1:
             return self.pct_1m
-        if timeframe == Timeframe.YTD:
+        if timeframe is Timeframe.YTD:
             return self.pct_ytd
-        if timeframe == Timeframe.YOY:
+        if timeframe is Timeframe.YOY:
             return self.pct_yoy
         return self.pct_1d
 
@@ -231,41 +232,57 @@ def change_to_rgb(
         # range (identity for 1D, so 1D rendering is unchanged).
         scaled *= 3.0 / TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
 
-    clamped = max(-3.0, min(3.0, scaled))
-    for i in range(len(_COLOR_STOPS) - 1):
-        x0, c0 = _COLOR_STOPS[i]
-        x1, c1 = _COLOR_STOPS[i + 1]
-        if x0 <= clamped <= x1:
-            t = (clamped - x0) / (x1 - x0) if x1 != x0 else 0.0
-            r = round(c0[0] + (c1[0] - c0[0]) * t)
-            g = round(c0[1] + (c1[1] - c0[1]) * t)
-            b = round(c0[2] + (c1[2] - c0[2]) * t)
-            return (r, g, b)
-    return _COLOR_STOPS[-1][1]
+    clamped = -3.0 if scaled < -3.0 else (3.0 if scaled > 3.0 else scaled)
+    pos = clamped + 3.0
+    idx = int(pos)
+    if idx >= 6:
+        return _COLOR_STOPS[6][1]
+    t = pos - idx
+    if t == 0.0:
+        return _COLOR_STOPS[idx][1]
+    c0 = _COLOR_STOPS[idx][1]
+    c1 = _COLOR_STOPS[idx + 1][1]
+    return (
+        round(c0[0] + (c1[0] - c0[0]) * t),
+        round(c0[1] + (c1[1] - c0[1]) * t),
+        round(c0[2] + (c1[2] - c0[2]) * t),
+    )
 
 
 def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
     q = state.search_query.strip().lower()
     fx_ccy = (state.fx_currency or "").strip().upper()
+    enabled = state.enabled_categories
+    watch_only = state.watch_only
+    watchlist = state.watchlist
+    pinned_groups = state.pinned_groups
+    has_pins = bool(pinned_groups)
+    excluded = state.excluded_groups
+    has_excl = bool(excluded)
     result: list[AssetItem] = []
+    append = result.append
     for item in items:
-        if item.category not in state.enabled_categories:
+        cat = item.category
+        if cat not in enabled:
             continue
         if fx_ccy:
-            if item.category is not AssetCategory.CURRENCIES:
+            if cat is not AssetCategory.CURRENCIES:
                 continue
             code = item.ticker.strip().upper()
             if len(code) != 6 or (code[:3] != fx_ccy and code[3:] != fx_ccy):
                 continue
-        if state.watch_only and item.id not in state.watchlist:
+        if watch_only and item.id not in watchlist:
             continue
         # A pin overrides the group exclusion: pinning a sector means "show me
         # only this", so it should win over stale MAP FILTER checkboxes.
-        pinned = state.pinned_groups.get(item.category)
-        if pinned is not None:
-            if item.group != pinned:
+        if has_pins:
+            pinned = pinned_groups.get(cat)
+            if pinned is not None:
+                if item.group != pinned:
+                    continue
+            elif has_excl and item.group in excluded:
                 continue
-        elif item.group in state.excluded_groups:
+        elif has_excl and item.group in excluded:
             continue
         if q:
             if (
@@ -275,7 +292,7 @@ def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]
                 and q not in item.subgroup.lower()
             ):
                 continue
-        result.append(item)
+        append(item)
     return result
 
 
@@ -286,13 +303,19 @@ def compute_top_movers(
 
     Ties break deterministically by ticker. Losses sort worst-first.
     """
+    if n <= 0 or not items:
+        return [], []
+    isfinite = math.isfinite
     scored: list[tuple[float, str, AssetItem]] = []
+    append = scored.append
     for item in items:
         pct = item.pct_for(timeframe)
-        if pct is not None and math.isfinite(pct):
-            scored.append((pct, item.ticker, item))
-    gainers = [it for _, _, it in sorted(scored, key=lambda s: (-s[0], s[1]))[:n]]
-    losers = [it for _, _, it in sorted(scored, key=lambda s: (s[0], s[1]))[:n]]
+        if pct is not None and isfinite(pct):
+            append((pct, item.ticker, item))
+    if not scored:
+        return [], []
+    gainers = [it for _, _, it in heapq.nsmallest(n, scored, key=lambda s: (-s[0], s[1]))]
+    losers = [it for _, _, it in heapq.nsmallest(n, scored, key=lambda s: (s[0], s[1]))]
     return gainers, losers
 
 
