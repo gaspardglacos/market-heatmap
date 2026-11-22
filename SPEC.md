@@ -2,35 +2,48 @@
 
 ## Capability Map
 
-| Module id | Responsibility | Depends on |
+| Module | Responsibility | Depends on |
 |---|---|---|
-| `te-data-engine` | Persistent Obscura (`--stealth`) CDP tab pool scraping `/shares/treemap`, `/stocks/treemap`, `/crypto/treemap`, and `/bonds` every 5–10s with blue-green renewal & rate-limit backoff | — |
-| `treemap-layout` | Pure-Python squarified treemap geometry engine with balanced per-category partitioning, Sector/Industry hierarchy, and Market Cap / Equal sizing | — |
-| `desktop-ui` | PySide6 dark Finviz-style window: collapsible filter sidebar, top search/filter bar, Always-on-Top pin, QPainter treemap canvas, instant hover tooltip, color scale legend | `te-data-engine`, `treemap-layout` |
-
-Build order: `te-data-engine` + `treemap-layout` (parallel) → `desktop-ui`
+| `scanner/models.py` | Immutable `AssetItem`, 6-class `AssetCategory`, `FilterState`, Finviz color ramp (`change_to_rgb`, `color_stops`), `compute_top_movers`, `compute_fx_strength`, formatters & TE URLs | — |
+| `scanner/te_client.py` | Persistent Obscura (`--stealth`) CDP tab pool reading `/shares/treemap`, `/stocks/treemap`, `/crypto/treemap`, `/bonds`, `/currencies` (28 G8 pairs via triangular cross-rates), and `/commodities` (90 physical contracts) with concurrent staggered opens, blue-green renewal & rate-limit backoff | `models` |
+| `scanner/treemap.py` | Pure-Python squarified treemap layout with balanced `sqrt(count)` category partitioning, sector/group headers, Market Cap / Dollar Volume / Equal sizing, and FX/Commodity prominence weights | `models` |
+| `scanner/session.py` | Pure US regular equity session clock (NYSE/Nasdaq hours & holidays) and in-memory close-state quote freezing for Stocks only | `models` |
+| `scanner/volume_client.py` | Optional background `yfinance` batch fetcher enriching Stocks & Cryptos with daily Dollar Volume | `models` |
+| `scanner/win_native.py` | Native Windows 11 DWM rounded corners, `#2c313d` border, and drop shadow via `ctypes` (graceful no-op off Windows / offscreen / maximized / fullscreen) | — |
+| `scanner/theme.py` | Finviz graphite dark stylesheet, HiDPI SVG icon helpers, cached font/metrics pools, `_ChevronComboBox`, `_FxStrengthPill` | `models` |
+| `scanner/workers.py` | Background `QThread` workers (`ScannerWorker`, `VolumeWorker`) bridging async Obscura CDP & yfinance into thread-safe Qt signals | `models`, `te_client`, `volume_client` |
+| `scanner/canvas.py` | High-FPS `QPainter` `TreemapCanvas` with settled-pixmap & label caching, smooth scroll-zoom/pan, sector pin affordances, watchlist stars, alert rings, `Vs Sector` coloring, and hover tooltips | `models`, `treemap`, `theme` |
+| `scanner/ui.py` | Frameless `MainWindow`: collapsible Finviz sidebar, native Windows 11 caption buttons, live 8-currency FX Strength Meter strip, responsive top/bottom chrome, `F11` fullscreen, `Ctrl+S` PNG export, `QSettings` persistence | `models`, `session`, `theme`, `workers`, `canvas`, `win_native` |
 
 ---
 
 ## Objective
 
-Build a pure-Python desktop heatmap scanner styled after the Finviz S&P 500 map, powered by Obscura (`--stealth`) reading live market data from Trading Economics (`Stocks`, `Indexes`, `Cryptos`, `Bonds`).
+A standalone pure-Python desktop market heatmap scanner styled after the official Finviz S&P 500 heatmap, powered by local Obscura (`--stealth`) reading live Socket.IO-updated Trading Economics overview pages across **6 asset classes**: `Stocks`, `Indexes`, `Cryptos`, `Bonds`, `Currencies`, and `Commodities`.
 
-### Core User Requirements
-- **Standalone Python Desktop Window:** Launch a single script (`python market_scanner.py`) that opens a dark desktop window designed to sit cleanly in a corner of the screen or expand full-width.
-- **Zero-Rate-Limit Live Refresh (5–10s):** Keep only the 4 Trading Economics overview/treemap tabs open inside a single `obscura serve --stealth --quiet` instance (`/shares/treemap`, `/stocks/treemap`, `/crypto/treemap`, `/bonds`), reading live Socket.IO-updated DOM/D3 values every 5–10s (configurable `5s` / `10s` / `30s`) rather than hammering hundreds of individual ticker URLs.
-- **Polite Resilience:** Reuse the blue-green background tab renewal (`--refresh-minutes`), HTTP `403`/`429`/`503` detection with exponential backoff + jitter, and periodic browser process recycling (`--recycle-hours`).
-- **Category & Sector Filtering:** Show/hide asset classes (`Stocks`, `Indexes`, `Cryptos`, `Bonds`), filter by sector/region/sub-group, and filter in real time via a top ticker/name search bar.
-- **Balanced Box Sizing:** Partition the treemap across enabled asset classes proportionally so `$65T` Indexes do not crush `$5T` Stocks, `$1.4T` Cryptos, or `Bonds`; size boxes inside each group by Market Cap (`value`) or Equal size (`Size By: Market Cap | Equal` toggle), with Bonds sized equally within the Bonds group.
-- **Finviz Color Nuances & Timeframes:** Dark-neutral (`0%`) scaling smoothly to bright green (`+3%`) and bright red (`-3%`) for Stocks/Indexes/Cryptos, plus tighter basis-point/percentage scaling (`±0.5%` / yield change) for Bonds so bond moves remain visually distinct. Includes timeframe selector (`1D`, `1W`, `1M`, `YTD`, `YoY`).
-- **No Click Popups / Zero Animations:** Clicking a box does **not** open modals, charts, or animations; hovering displays an instant static tooltip (Ticker, Name, Sector/Class, Price/Yield, Change, % Change, Market Cap).
-- **Corner Ergonomics:** Collapsible left sidebar (toggle button so the map fills a small corner window cleanly) + `Pin On Top` (Always-on-Top) toggle in the top bar.
+### Core Capabilities
+- **6 Live Asset Classes (Single Persistent Obscura Instance):** Keeps at most 6 overview tabs open inside one `obscura serve --stealth --quiet` process:
+  - **Stocks** (`/shares/treemap`), **Indexes** (`/stocks/treemap`), **Cryptos** (`/crypto/treemap`, excluding pegged stablecoins `USDT`/`USDC`)
+  - **Bonds** (`/bonds`, 10Y sovereign yields by region)
+  - **Currencies** (`/currencies`, all **28 G8 major forex pairs** — 7 live USD majors + 21 exact triangular USD cross-rates across all 5 timeframes)
+  - **Commodities** (`/commodities`, **90 physical commodities** across `Energy & Fuels`, `Metals`, `Agricultural`, `Industrial`, and `Livestock`, excluding composite indexes and day-ahead electricity auctions)
+- **Zero-Rate-Limit Live Refresh & Resilience:** Reads live DOM/D3 values on a fixed cadence (default `5s`, configurable in topbar or `--interval`), with polite `0.5s`-staggered concurrent tab opens, blue-green background tab renewal (`--refresh-minutes`), HTTP `403`/`429`/`503` detection with exponential backoff + jitter, ad/tracker URL blocking, and periodic browser recycling (`--recycle-hours`).
+- **8-Currency G8 FX Strength Meter:** Derives live relative strength across all 8 G8 currencies (`EUR`, `GBP`, `AUD`, `NZD`, `USD`, `CAD`, `CHF`, `JPY`) directly from the live `Currencies` pairs in memory for the active timeframe. Displayed as a ranked horizontal strip (`FX · <TF>`) above the canvas; clicking any currency pill isolates strictly its 7 forex pairs (click again or `Esc` to clear).
+- **Sizing, Color & Screening:**
+  - **Size By:** `Market Cap`, `Equal`, or `Dollar Volume` (enriched via `yfinance` for Stocks/Cryptos; BIS-style liquidity weights for FX and market prominence weights for Commodities).
+  - **Color By:** `Percent` (timeframe-aware Finviz red → neutral charcoal → green ramp with tighter sensitivity for Bonds & FX) or `Vs Sector` (relative percentage-point spread vs unfiltered sector average).
+  - **Timeframes:** `1D`, `1W`, `1M`, `YTD`, `YoY` in a permanently pinned sidebar footer dropdown.
+  - **Screening Tools:** `MAP FILTER` group toggles & per-category sector pinning, `Watchlist` (`Ctrl+click` to star, `Watchlist only` toggle), `Alerts` (`±1%` / `±2%` / `±3%` / `±5%` tile rings), `Top Movers` gainers/losers strip, and real-time search (`Ctrl+F`).
+  - **US Equity Session Freezing:** Automatically freezes Stock quotes at the last observed US regular session close while NYSE/Nasdaq are closed, leaving the other 5 asset classes live.
+- **Zero Click Popups & Native Ergonomics:**
+  - Left-clicking a tile never opens modals or popups (hover for instant rich tooltip with exact price/yield/rate/unit and multi-timeframe returns; double-click to open on Trading Economics; `Ctrl+click` to star).
+  - Frameless Finviz graphite chrome with 8-edge resize, native Windows 11 `46×38px` caption buttons, native Windows 11 DWM rounded corners & drop shadow, collapsible hover-peek sidebar, Always-on-Top corner pin, smooth scroll-zoom/pan (`Ctrl+0` reset), `F11` map fullscreen, and `Ctrl+S` PNG screenshot export.
 
 ---
 
 ## Tech Stack
 
-- **Language:** Python 3.14 (`PySide6` 6.12.0, `websockets` 16.0 — both already installed)
+- **Language:** Python 3.14 (`PySide6` 6.12.0, `websockets` 16.0, optional `yfinance` 1.5.1)
 - **Browser Engine:** Local `obscura.exe` (`v0.2.6`, `serve --stealth --quiet --ready-file`)
 - **Testing:** `pytest` 9.1.1 + `pytest-asyncio` 1.4.0
 
@@ -48,8 +61,8 @@ python market_scanner.py --interval 5 --verbose
 # Install pinned dependencies
 pip install -r requirements.txt
 
-# Run automated unit & integration tests
-python -m pytest tests/ -v
+# Run automated unit & UI tests (headless offscreen)
+$env:QT_QPA_PLATFORM="offscreen"; python -m pytest tests/ -v
 ```
 
 ---
@@ -57,82 +70,37 @@ python -m pytest tests/ -v
 ## Project Structure
 
 ```text
-C:\Users\gaspa\Desktop\obscura_test\
-├── SPEC.md                 → Approved specification
-├── crypto_stream.py        → Existing standalone CLI crypto ticker streamer
-├── market_scanner.py       → Entry point launching QApplication + main window
+obscura_test/
+├── SPEC.md                 → Living project specification
+├── market_scanner.py       → CLI entry point launching QApplication + MainWindow
+├── requirements.txt        → Pinned runtime & test dependencies
 ├── scanner/
 │   ├── __init__.py
-│   ├── models.py           → AssetItem dataclass, AssetCategory enum, FilterState, ColorScale
-│   ├── te_client.py        → ObscuraInstance + multi-tab Trading Economics live DOM/D3 extractor
-│   ├── treemap.py          → Squarified treemap layout algorithm + hierarchical group packer
-│   └── ui.py               → PySide6 Finviz-style dark UI, collapsible sidebar, QPainter canvas
+│   ├── models.py           → AssetItem, AssetCategory, FilterState, color ramp, FX strength & movers
+│   ├── session.py          → US regular session clock, holiday calendar & close-state freezer
+│   ├── te_client.py        → Obscura CDP multi-tab Trading Economics live extractor & parsers
+│   ├── treemap.py          → Squarified treemap geometry & category/group/tile weights
+│   ├── volume_client.py    → Optional background yfinance dollar-volume enrichment
+│   ├── win_native.py       → Windows 11 DWM rounded corners, dark border & drop shadow (ctypes)
+│   ├── theme.py            → Finviz graphite QSS, SVG icons, font caches & compact widgets
+│   ├── workers.py          → ScannerWorker & VolumeWorker QThreads
+│   ├── canvas.py           → QPainter TreemapCanvas with zoom/pan, caching & hover tooltips
+│   └── ui.py               → MainWindow chrome, sidebar, FX Strength Meter & settings persistence
 └── tests/
-    ├── test_treemap.py     → Unit tests for squarify geometry, Market Cap vs Equal, empty/tiny rects
-    ├── test_models.py      → Unit tests for color gradient mapping, Bond scaling, filtering
-    └── test_te_parser.py   → Live/fixture tests for Trading Economics data parsing
+    ├── test_models.py      → Color scaling, filtering, pins, top movers, G8 FX strength math
+    ├── test_session.py     → US session clock, holidays, close freezing
+    ├── test_te_client.py   → Concurrent tab open/extract, health/staleness, backoff
+    ├── test_te_parser.py   → Treemap, Bonds, 28-pair Currencies & Commodities parsers
+    ├── test_treemap.py     → Squarify geometry, category balance, FX & Commodity weighting
+    ├── test_ui.py          → Offscreen GUI, pixel regressions, responsive chrome, FX meter
+    ├── test_volume.py      → yfinance symbol mapping & Dollar Volume sizing
+    └── test_win_native.py  → Win32 COLORREF & DWM frame calls / fallback behavior
 ```
-
----
-
-## Code Style
-
-- Typed Python (`from __future__ import annotations`, `@dataclass`, `Enum`), small pure functions for geometry/color/filtering separated cleanly from Qt widgets and CDP async I/O.
-- Background Obscura polling runs in a dedicated `QThread` running an `asyncio` event loop; thread-safe Qt signals (`snapshot_ready`, `status_changed`) push immutable lists of `AssetItem` to the UI thread with zero blocking on paint.
-
-```python
-@dataclass(frozen=True)
-class AssetItem:
-    id: str
-    ticker: str
-    name: str
-    category: AssetCategory  # STOCKS | INDEXES | CRYPTOS | BONDS
-    group: str               # Sector / Region / "Sovereign Bonds"
-    subgroup: str            # Industry / Country / ""
-    price: float | None
-    change: float | None
-    pct_1d: float | None
-    pct_1w: float | None
-    pct_1m: float | None
-    pct_ytd: float | None
-    pct_yoy: float | None
-    market_cap: float | None
-```
-
----
-
-## Testing Strategy
-
-1. **Unit tests (`tests/test_treemap.py`, `tests/test_models.py`):**
-   - Squarified treemap fills 100% of bounding box with non-overlapping positive rects and handles zero/missing market caps gracefully.
-   - Balanced category partitioning prevents `$65T` Indexes from starving `$1T` Cryptos or `Bonds`.
-   - Color interpolation produces dark neutral at `0%`, saturated bright green at `>= +3%`, saturated bright red at `<= -3%`, and tighter Bond scaling.
-   - Filtering by category, sector, and ticker/name substring works deterministically.
-2. **Parser & Obscura integration test (`tests/test_te_parser.py`):**
-   - Verifies live extraction from all 4 Trading Economics pages via Obscura CDP returns valid `AssetItem` records across Stocks, Indexes, Cryptos, and Bonds.
-3. **GUI smoke test:**
-   - Instantiates `MainWindow` offscreen/visible in PySide6, feeds snapshot data, verifies paint, filter toggles, sidebar collapse, resize, and clean shutdown with zero leftover `obscura` processes.
 
 ---
 
 ## Boundaries
 
-- **Always:** Keep `obscura` process cleanup guaranteed on window close / `Ctrl+C`; ignore unrelated third-party ad/CDN 403s; render without animations or modal popups on box click.
+- **Always:** Guarantee `obscura` child process cleanup on window close / `Ctrl+C`; ignore unrelated third-party ad/CDN 403s; keep plain tile left-click free of popups or modal charts; verify UI tests under both headless offscreen and Windows system fonts.
 - **Ask first:** Adding new external Python package dependencies or scraping non–Trading Economics sites.
-- **Never:** Poll individual ticker pages in loops; block the Qt UI thread on network/CDP I/O; leave orphaned `obscura.exe` worker processes behind.
-
----
-
-## Success Criteria
-
-1. Running `python market_scanner.py` opens a dark Finviz-style treemap window showing live Stocks, Indexes, Cryptos, and Bonds from Trading Economics.
-2. Boxes update smoothly every 5–10s via persistent Obscura `--stealth` tabs without triggering rate limits (`403`/`429`).
-3. Users can toggle Stocks / Bonds / Cryptos / Indexes (and specific sectors), search by ticker/name, switch `Market Cap` vs `Equal` box sizing, switch timeframe (`1D`/`1W`/`1M`/`YTD`/`YoY`), collapse the sidebar, and pin Always-on-Top for corner-of-screen use.
-4. Clicking a box triggers no popup or animation; hovering shows an instant static tooltip with exact metrics; colors scale smoothly from bright red through neutral dark to bright green.
-5. All unit tests (`pytest tests/`) pass and window close terminates all child `obscura` processes cleanly.
-
----
-
-## Open Questions
-
-None remaining — ready for user approval to begin planning and implementation.
+- **Never:** Poll individual asset pages in loops; block the Qt UI thread on network/CDP I/O; leave orphaned `obscura.exe` processes behind.
