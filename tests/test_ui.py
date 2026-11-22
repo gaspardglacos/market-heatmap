@@ -997,3 +997,96 @@ def test_label_rasters_scale_with_the_tile_instead_of_snapping(tmp_path):
         )
     finally:
         win.close()
+
+
+def test_double_click_on_a_tile_opens_its_trading_economics_page(tmp_path):
+    """Double-clicking a tile emits the asset; the window opens its TE page."""
+    app = _app()
+    opened: list[str] = []
+
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        item = AssetItem(
+            "Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS,
+            "Information Technology", "Semis", 166.2, -7.5, -4.3,
+            None, None, None, None, 5e12, None, "/nvda:us",
+        )
+        win.load_snapshot_for_test([item], "LIVE")
+        win.resize(1000, 700)
+        win.show()
+        app.processEvents()
+
+        # Capture the URL the handler would hand to the browser.
+        import scanner.ui as ui_mod
+
+        real_open = ui_mod.QDesktopServices.openUrl
+        ui_mod.QDesktopServices.openUrl = staticmethod(
+            lambda url: opened.append(url.toString()) or True
+        )
+        try:
+            c = win.canvas
+            tile = c._layout.tiles[0]
+            r = c._to_view_rect(tile.rect)
+            point = QPointF(r.center())
+            c.mouseDoubleClickEvent(
+                QMouseEvent(
+                    QEvent.Type.MouseButtonDblClick,
+                    point,
+                    point,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            app.processEvents()
+        finally:
+            ui_mod.QDesktopServices.openUrl = real_open
+
+        assert opened == ["https://tradingeconomics.com/nvda:us"]
+    finally:
+        win.close()
+
+
+def test_double_click_without_a_link_does_not_open_anything(tmp_path):
+    """Assets whose page published no link must not open a fabricated URL."""
+    app = _app()
+    opened: list[str] = []
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        item = AssetItem(
+            "Stocks:XYZ", "XYZ", "NoLink Corp", AssetCategory.STOCKS,
+            "Information Technology", "", 10.0, 0.1, 1.0,
+        )
+        win.load_snapshot_for_test([item], "LIVE")
+        win.resize(1000, 700)
+        win.show()
+        app.processEvents()
+
+        import scanner.ui as ui_mod
+
+        real_open = ui_mod.QDesktopServices.openUrl
+        ui_mod.QDesktopServices.openUrl = staticmethod(
+            lambda url: opened.append(url.toString()) or True
+        )
+        try:
+            c = win.canvas
+            r = c._to_view_rect(c._layout.tiles[0].rect)
+            point = QPointF(r.center())
+            c.mouseDoubleClickEvent(
+                QMouseEvent(
+                    QEvent.Type.MouseButtonDblClick,
+                    point,
+                    point,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+            )
+            app.processEvents()
+        finally:
+            ui_mod.QDesktopServices.openUrl = real_open
+
+        assert opened == []
+        assert "No page available" in win.status_label.text()
+    finally:
+        win.close()

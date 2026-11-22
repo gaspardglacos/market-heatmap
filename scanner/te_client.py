@@ -198,6 +198,7 @@ def parse_treemap_records(
                 pct_ytd=ytd,
                 pct_yoy=yoy,
                 market_cap=market_cap,
+                url=str(node.get("url") or "").strip(),
             )
         )
     return items
@@ -257,6 +258,7 @@ def parse_bonds_records(raw_tables: list[dict[str, Any]]) -> list[AssetItem]:
                 pct_ytd=parse_number(row.get("ytd")),
                 pct_yoy=parse_number(row.get("yoy")),
                 market_cap=None,
+                url=str(row.get("url") or "").strip(),
             )
     return list(items_by_symbol.values())
 
@@ -295,6 +297,7 @@ TREEMAP_EXTRACT_JS = r"""
       monthly: d.monthly,
       ytd: d.ytd,
       yoy: d.yoy,
+      url: d.url,
       live_pct: livePct,
       title_text: titleEl ? titleEl.textContent : ''
     });
@@ -314,6 +317,7 @@ BONDS_EXTRACT_JS = r"""
     for (const tr of tbl.querySelectorAll('tbody tr')) {
       const tds = Array.from(tr.querySelectorAll('td'));
       if (tds.length < 8) continue;
+      const anchor = tr.querySelector('a');
       rows.push({
         symbol: tr.getAttribute('data-symbol') || '',
         country: tds[1].innerText.trim(),
@@ -322,7 +326,8 @@ BONDS_EXTRACT_JS = r"""
         weekly: tds[4].innerText.trim(),
         monthly: tds[5].innerText.trim(),
         ytd: tds[6].innerText.trim(),
-        yoy: tds[7].innerText.trim()
+        yoy: tds[7].innerText.trim(),
+        url: anchor ? (anchor.getAttribute('href') || '') : ''
       });
     }
     if (rows.length > 0) {

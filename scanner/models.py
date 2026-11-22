@@ -42,6 +42,10 @@ class AssetItem:
     pct_yoy: float | None = None
     market_cap: float | None = None
     dollar_volume: float | None = None
+    # Path on tradingeconomics.com for this asset, e.g. "/nvda:us",
+    # "/united-states/government-bond-yield". Empty when the source page
+    # exposed no link, in which case no page can be opened for it.
+    url: str = ""
 
     def pct_for(self, timeframe: Timeframe) -> float | None:
         if timeframe == Timeframe.D1:
@@ -235,3 +239,24 @@ def format_market_cap(val: float | None) -> str:
     if val >= 1e6:
         return f"${val / 1e6:.0f}M"
     return f"${val:,.0f}"
+
+
+TE_BASE_URL = "https://tradingeconomics.com"
+
+
+def asset_page_url(item: AssetItem) -> str | None:
+    """Absolute tradingeconomics.com page for an asset, or None.
+
+    Every category exposes a real path on the source page — stocks and cryptos
+    as ``/<ticker>:<exchange>``, indexes as ``/<country>/stock-market`` and
+    bonds as ``/<country>/government-bond-yield`` — so nothing is synthesised
+    from a ticker here. If the page gave no link, there is no page to open.
+    """
+    path = (item.url or "").strip()
+    if not path:
+        return None
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    if not path.startswith("/"):
+        path = "/" + path
+    return TE_BASE_URL + path

@@ -7,6 +7,7 @@ from scanner.models import (
     SizeMode,
     Timeframe,
     apply_pins,
+    asset_page_url,
     change_to_rgb,
     color_stops,
     compute_top_movers,
@@ -32,6 +33,7 @@ def make_item(
     pct_ytd: float | None = 10.0,
     pct_yoy: float | None = 15.0,
     market_cap: float | None = 3_000_000_000_000.0,
+    url: str = "",
 ) -> AssetItem:
     return AssetItem(
         id=f"{category.value}:{ticker}",
@@ -48,6 +50,7 @@ def make_item(
         pct_ytd=pct_ytd,
         pct_yoy=pct_yoy,
         market_cap=market_cap,
+        url=url,
     )
 
 
@@ -293,3 +296,27 @@ def test_formatting_helpers():
     assert format_price(71478.99) == "71,478.99"
     assert format_price(0.17341) == "0.1734"
     assert format_price(None) == "—"
+
+
+def test_asset_page_url_builds_absolute_links_from_real_paths():
+    # Paths exactly as the Trading Economics pages expose them.
+    stock = make_item(url="/nvda:us")
+    assert asset_page_url(stock) == "https://tradingeconomics.com/nvda:us"
+
+    index = make_item(url="/united-states/stock-market")
+    assert asset_page_url(index) == "https://tradingeconomics.com/united-states/stock-market"
+
+    bond = make_item(url="/united-states/government-bond-yield")
+    assert asset_page_url(bond) == "https://tradingeconomics.com/united-states/government-bond-yield"
+
+
+def test_asset_page_url_tolerates_missing_slash_and_absolute_urls():
+    assert asset_page_url(make_item(url="nvda:us")) == "https://tradingeconomics.com/nvda:us"
+    # An absolute URL is passed through untouched.
+    absolute = "https://tradingeconomics.com/x"
+    assert asset_page_url(make_item(url=absolute)) == absolute
+
+
+def test_asset_page_url_returns_none_when_no_link_was_published():
+    assert asset_page_url(make_item(url="")) is None
+    assert asset_page_url(make_item(url="   ")) is None

@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 import threading
 import time
 
-from PySide6.QtCore import QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QVariantAnimation, Signal
+from PySide6.QtCore import QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
+    QDesktopServices,
     QFont,
     QFontDatabase,
     QFontMetrics,
@@ -49,6 +50,7 @@ from scanner.models import (
     SizeMode,
     Timeframe,
     TIMEFRAME_COLOR_SCALE,
+    asset_page_url,
     change_to_rgb,
     color_stops,
     compute_top_movers,
@@ -790,6 +792,8 @@ class TreemapCanvas(QWidget):
     zoom_changed = Signal(float)
     # (category, group) — the window decides how to apply the pin.
     pin_toggled = Signal(object, str)
+    # Double-clicked tile; the window resolves and opens its page.
+    asset_activated = Signal(object)
 
     MIN_ZOOM = 1.0
     MAX_ZOOM = 10.0
@@ -1260,6 +1264,24 @@ class TreemapCanvas(QWidget):
             self.update()
         event.accept()
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Open the asset's Trading Economics page in the system browser.
+
+        Double-click is the only map gesture that leaves the app; single click
+        still does nothing, and it is ignored when it lands on a header or
+        after a drag so panning never triggers a stray page load.
+        """
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        if self._drag_moved or self._group_header_at(event.position()) is not None:
+            event.accept()
+            return
+        hit = self._hit_test(event.position())
+        if hit is not None:
+            self.asset_activated.emit(hit.item)
+        event.accept()
+
     def _format_tooltip(self, item: AssetItem) -> str:
         unit = "%" if item.category == AssetCategory.BONDS else ""
         price_str = format_price(item.price) + unit
@@ -1279,6 +1301,10 @@ class TreemapCanvas(QWidget):
         if self._session_note and item.category is AssetCategory.STOCKS:
             lines.append(
                 f"<span style='color:#f59e0b'>{self._session_note}</span>"
+            )
+        if item.url:
+            lines.append(
+                "<span style='color:#6f7a8d'>Double-click to open on Trading Economics</span>"
             )
         return "<br>".join(lines)
 
@@ -2250,6 +2276,7 @@ class MainWindow(QMainWindow):
         self.canvas = TreemapCanvas()
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
         self.canvas.pin_toggled.connect(self._on_pin_toggled)
+        self.canvas.asset_activated.connect(self._on_asset_activated)
         cf_layout.addWidget(self.canvas)
         self._center_layout.addWidget(canvas_frame, 1)
         outer.addWidget(self._center_area, 1)
@@ -3068,6 +3095,16 @@ class MainWindow(QMainWindow):
         self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
         self._rebuild_group_checkboxes()
         self._apply_filters()
+
+    def _on_asset_activated(self, item: AssetItem) -> None:
+        """Open the asset's Trading Economics page in the default browser."""
+        url = asset_page_url(item)
+        if not url:
+            # The source page exposed no link for this asset; nothing to open.
+            self.status_label.setText(f"No page available for {item.ticker}")
+            return
+        QDesktopServices.openUrl(QUrl(url))
+        self.status_label.setText(f"Opened {item.ticker} on Trading Economics")
 
     def _apply_filters(self) -> None:
         visible = filter_assets(self._all_items, self._filter_state)
