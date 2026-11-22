@@ -107,6 +107,11 @@ def _squarify_sorted_fracs(
 
         f = fracs[i]
         k = (short_side * short_side) / total_area
+        if k <= 0.0 or f <= 0.0 or f_min <= 0.0:
+            z = Rect(bx, by, 0.0, 0.0)
+            for _ in range(row_start, n):
+                append(z)
+            return out
         s2 = f_sum * f_sum
         a1 = (k * f_max) / s2
         b1 = s2 / (k * f_min)
@@ -211,6 +216,11 @@ def _squarify_tiles_into(
 
         f = fracs[i]
         k = (short_side * short_side) / total_area
+        if k <= 0.0 or f <= 0.0 or f_min <= 0.0:
+            z = Rect(bx, by, 0.0, 0.0)
+            for j in range(row_start, n):
+                append(TileBox(item=items[j], rect=z))
+            return
         s2 = f_sum * f_sum
         a1 = (k * f_max) / s2
         b1 = s2 / (k * f_min)
@@ -322,8 +332,14 @@ def squarify_rects(weights: list[float], bounds: Rect) -> list[Rect]:
         return [bounds]
 
     total_area = bounds.w * bounds.h
-    safe_weights = [w if w > 1e-9 else 1e-9 for w in weights]
-    scale = total_area / sum(safe_weights)
+    safe_weights = [
+        w if (math.isfinite(w) and w > 1e-9) else 1e-9 for w in weights
+    ]
+    w_sum = sum(safe_weights)
+    if not math.isfinite(w_sum) or w_sum <= 0.0:
+        safe_weights = [1.0] * n
+        w_sum = float(n)
+    scale = total_area / w_sum
 
     indexed = [(i, safe_weights[i] * scale) for i in range(n)]
     indexed.sort(key=lambda pair: pair[1], reverse=True)
@@ -337,7 +353,8 @@ def squarify_rects(weights: list[float], bounds: Rect) -> list[Rect]:
 
     for idx, area in indexed:
         short_side = rem_bounds.w if rem_bounds.w < rem_bounds.h else rem_bounds.h
-        if short_side <= 0.0:
+        w2 = short_side * short_side
+        if short_side <= 0.0 or w2 <= 0.0:
             out[idx] = Rect(rem_bounds.x, rem_bounds.y, 0.0, 0.0)
             continue
 
@@ -349,7 +366,9 @@ def squarify_rects(weights: list[float], bounds: Rect) -> list[Rect]:
             continue
 
         # Since indexed is sorted descending, area <= row_min <= row_max -> O(1) aspect check.
-        w2 = short_side * short_side
+        if area <= 0.0 or row_min <= 0.0:
+            out[idx] = Rect(rem_bounds.x, rem_bounds.y, 0.0, 0.0)
+            continue
         s2 = row_sum * row_sum
         a1 = (w2 * row_max) / s2
         b1 = s2 / (w2 * row_min)
@@ -466,25 +485,32 @@ def _item_weight(item: AssetItem, size_mode: SizeMode, fallback_val: float) -> f
     if item.category == AssetCategory.COMMODITIES:
         return COMMODITY_WEIGHTS.get(item.ticker.upper(), 1.0)
     if size_mode == SizeMode.DOLLAR_VOLUME:
-        if item.dollar_volume is not None and item.dollar_volume > 0:
+        if item.dollar_volume is not None and math.isfinite(item.dollar_volume) and item.dollar_volume > 0:
             return float(item.dollar_volume)
-        if item.market_cap is not None and item.market_cap > 0:
+        if item.market_cap is not None and math.isfinite(item.market_cap) and item.market_cap > 0:
             return float(item.market_cap)
         return fallback_val
-    if item.market_cap is not None and item.market_cap > 0:
+    if item.market_cap is not None and math.isfinite(item.market_cap) and item.market_cap > 0:
         return float(item.market_cap)
     return fallback_val
 
 
 def _norm_sorted_pairs(pairs: list[tuple[Any, float]]) -> tuple[list[Any], list[float]]:
     """Sort (obj, weight) descending and normalize weights to fractions summing to 1.0."""
-    pairs.sort(key=lambda p: p[1], reverse=True)
+    n = len(pairs)
+    clean = [
+        (obj, w if (math.isfinite(w) and w > 1e-9) else 1e-9) for obj, w in pairs
+    ]
+    clean.sort(key=lambda p: p[1], reverse=True)
     total = 0.0
-    for _, w in pairs:
-        total += w if w > 1e-9 else 1e-9
+    for _, w in clean:
+        total += w
+    objs = [p[0] for p in clean]
+    if not math.isfinite(total) or total <= 0.0:
+        eq = 1.0 / n if n > 0 else 0.0
+        return objs, [eq] * n
     inv = 1.0 / total
-    objs = [p[0] for p in pairs]
-    fracs = [(p[1] if p[1] > 1e-9 else 1e-9) * inv for p in pairs]
+    fracs = [p[1] * inv for p in clean]
     return objs, fracs
 
 
@@ -516,10 +542,18 @@ def prepare_treemap_plan(
         ):
             fallback_cap = 1.0
         elif size_mode is SizeMode.DOLLAR_VOLUME:
-            vals = [i.dollar_volume for i in cat_items if i.dollar_volume is not None and i.dollar_volume > 0]
+            vals = [
+                i.dollar_volume
+                for i in cat_items
+                if i.dollar_volume is not None and math.isfinite(i.dollar_volume) and i.dollar_volume > 0
+            ]
             fallback_cap = (sorted(vals)[len(vals) // 2]) if vals else 1.0
         else:
-            vals = [i.market_cap for i in cat_items if i.market_cap is not None and i.market_cap > 0]
+            vals = [
+                i.market_cap
+                for i in cat_items
+                if i.market_cap is not None and math.isfinite(i.market_cap) and i.market_cap > 0
+            ]
             fallback_cap = (sorted(vals)[len(vals) // 2]) if vals else 1.0
 
         by_group: dict[str, list[AssetItem]] = defaultdict(list)
@@ -532,14 +566,19 @@ def prepare_treemap_plan(
             g_sum = 0.0
             for it in g_items:
                 w = _item_weight(it, size_mode, fallback_cap)
-                w_safe = w if w > 1e-9 else 1e-9
+                w_safe = w if (math.isfinite(w) and w > 1e-9) else 1e-9
                 g_sum += w_safe
                 ipairs.append((it, w_safe))
             if size_mode is not SizeMode.EQUAL:
                 ipairs.sort(key=lambda p: p[1], reverse=True)
-            inv_g = 1.0 / g_sum
             s_items = [p[0] for p in ipairs]
-            s_fracs = [p[1] * inv_g for p in ipairs]
+            if not math.isfinite(g_sum) or g_sum <= 0.0:
+                eq = 1.0 / len(ipairs)
+                s_fracs = [eq] * len(ipairs)
+                g_sum = float(len(ipairs))
+            else:
+                inv_g = 1.0 / g_sum
+                s_fracs = [p[1] * inv_g for p in ipairs]
             grp_pairs.append((_GroupPlan(title=gname, items=s_items, fracs=s_fracs), g_sum))
 
         group_plans, group_fracs = _norm_sorted_pairs(grp_pairs)

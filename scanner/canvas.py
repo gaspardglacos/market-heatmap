@@ -365,24 +365,34 @@ class TreemapCanvas(QWidget):
         new_tiles = new_layout.tiles
         old_cache = self._tile_cache
 
-        # Fast order-matched rebind (plan always emits tiles in deterministic sorted order)
+        # Rebind latest live AssetItem objects from old_cache onto the newly
+        # squarified Rects (because _treemap_plan is geometry-only and may hold
+        # earlier AssetItem instances after live price/pct ticks).
         if len(new_tiles) == len(old_cache) and (
-            not new_tiles or new_tiles[0].item is old_cache[0][0].item
+            not new_tiles or new_tiles[0].item.id == old_cache[0][0].item.id
         ):
-            new_cache = [
-                (tb, clr, pct_txt, price_txt)
-                for tb, (_, clr, pct_txt, price_txt) in zip(new_tiles, old_cache)
-            ]
+            fresh_tiles: list[TileBox] = []
+            new_cache: list[tuple[TileBox, QColor, str, str]] = []
+            for tb, (old_tb, clr, pct_txt, price_txt) in zip(new_tiles, old_cache):
+                ftb = TileBox(item=old_tb.item, rect=tb.rect)
+                fresh_tiles.append(ftb)
+                new_cache.append((ftb, clr, pct_txt, price_txt))
+            new_layout = TreemapLayout(
+                categories=new_layout.categories,
+                groups=new_layout.groups,
+                tiles=fresh_tiles,
+            )
             # _tile_render_sig order is identical — no rebuild needed!
         else:
             old_appearance = {
-                tb.item.id: (clr, pct_txt, price_txt)
+                tb.item.id: (tb.item, clr, pct_txt, price_txt)
                 for tb, clr, pct_txt, price_txt in old_cache
             }
             old_sigs = {
                 tb.item.id: sig
                 for (tb, _, _, _), sig in zip(old_cache, self._tile_render_sig)
             }
+            fresh_tiles = []
             new_cache = []
             new_sigs = []
             for tb in new_tiles:
@@ -392,8 +402,15 @@ class TreemapCanvas(QWidget):
                     self._geom_key = None
                     self._recompute()
                     return
-                new_cache.append((tb, app[0], app[1], app[2]))
+                ftb = TileBox(item=app[0], rect=tb.rect)
+                fresh_tiles.append(ftb)
+                new_cache.append((ftb, app[1], app[2], app[3]))
                 new_sigs.append(old_sigs[iid])
+            new_layout = TreemapLayout(
+                categories=new_layout.categories,
+                groups=new_layout.groups,
+                tiles=fresh_tiles,
+            )
             self._tile_render_sig = new_sigs
 
         self._layout = new_layout
@@ -883,7 +900,7 @@ class TreemapCanvas(QWidget):
     def _flush_pending_tooltip(self) -> None:
         pending = self._pending_tooltip
         self._pending_tooltip = None
-        if pending is None or self._drag_active:
+        if pending is None or self._drag_active or not self.isVisible():
             return
         gpos, kind, target = pending
         if kind == "header":
@@ -897,11 +914,14 @@ class TreemapCanvas(QWidget):
             QToolTip.showText(gpos, html, self)
             self._tooltip_visible = True
             return
-        item = target  # type: ignore[assignment]
-        iid = item.id  # type: ignore[attr-defined]
+        iid = str(target)
+        tb = self._tile_by_id.get(iid)
+        if tb is None:
+            self._hide_tooltip_now()
+            return
         if self._cached_tooltip_id != iid:
             self._cached_tooltip_id = iid
-            self._cached_tooltip_html = self._format_tooltip(item)  # type: ignore[arg-type]
+            self._cached_tooltip_html = self._format_tooltip(tb.item)
         QToolTip.showText(gpos, self._cached_tooltip_html, self)
         self._tooltip_visible = True
 
@@ -971,7 +991,7 @@ class TreemapCanvas(QWidget):
                 self.update(old_r)
             if hit is not None:
                 self._last_tooltip_pos = QPointF(pos)
-                self._schedule_tooltip(event.globalPosition().toPoint(), "tile", hit.item)
+                self._schedule_tooltip(event.globalPosition().toPoint(), "tile", new_id)
             else:
                 self._last_tooltip_pos = None
                 self._hide_tooltip_now()
@@ -982,8 +1002,12 @@ class TreemapCanvas(QWidget):
                 or (pos - self._last_tooltip_pos).manhattanLength() >= 8.0
             ):
                 self._last_tooltip_pos = QPointF(pos)
-                self._schedule_tooltip(event.globalPosition().toPoint(), "tile", hit.item)
+                self._schedule_tooltip(event.globalPosition().toPoint(), "tile", new_id)
         super().mouseMoveEvent(event)
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._hide_tooltip_now()
+        super().hideEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         dirty = self._tile_view_dirty_rect(self._hovered_id)
@@ -1094,7 +1118,9 @@ class TreemapCanvas(QWidget):
 
     def set_session_note(self, note: str) -> None:
         """Explain frozen stock values in the tooltip; empty string clears it."""
-        self._session_note = note
+        if note != self._session_note:
+            self._session_note = note
+            self._cached_tooltip_id = None
 
     def show_toast(self, message: str, seconds: int = 2) -> None:
         """Show a short-lived message over the map.
@@ -1620,24 +1646,32 @@ class TreemapCanvas(QWidget):
         if w < 8 or h < 6:
             return
         # Tier-aligned geometric buckets: matches exact 1-line/2-line/3-line
-        # thresholds (w: 40/86, h: 26/54) while minimizing zoom cache misses.
+        # thresholds (w: 40/86, h: 26/54) while capping max aspect stretch <=1.22x.
         if w < 40:
-            bw = 36
+            bw = 34
+        elif w < 62:
+            bw = 52
         elif w < 86:
-            bw = 70
+            bw = 72
+        elif w < 126:
+            bw = 104
         elif w < 180:
-            bw = 140
+            bw = 150
         else:
-            bw = 280
+            bw = 260
 
         if h < 26:
-            bh = 22
+            bh = 21
+        elif h < 38:
+            bh = 32
         elif h < 54:
-            bh = 44
+            bh = 45
+        elif h < 80:
+            bh = 66
         elif h < 120:
-            bh = 90
+            bh = 98
         else:
-            bh = 180
+            bh = 172
 
         key = (ticker, bw, bh, pct_txt, price_txt)
         cache = self._label_cache

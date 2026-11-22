@@ -134,3 +134,25 @@ def test_commodities_weighted_by_prominence_and_equal_in_equal_mode():
     eq_layout = compute_treemap(items, 1000, 600, SizeMode.EQUAL)
     eq_metals = [_area(t.rect) for t in eq_layout.tiles if t.item.group == "Metals"]
     assert max(eq_metals) - min(eq_metals) < 1e-2
+
+
+def test_non_finite_and_extreme_weights_never_divide_by_zero():
+    import math
+    from scanner.treemap import layout_treemap_plan, prepare_treemap_plan
+
+    bounds = Rect(0.0, 0.0, 800.0, 600.0)
+    rects = squarify_rects([math.inf, math.nan, -5.0, 10.0], bounds)
+    assert len(rects) == 4
+    assert all(math.isfinite(r.w) and math.isfinite(r.h) for r in rects)
+
+    items = [
+        _item("INF1", AssetCategory.STOCKS, "Tech", math.inf),
+        _item("NAN1", AssetCategory.STOCKS, "Tech", math.nan),
+        _item("OK1", AssetCategory.STOCKS, "Tech", 1e12),
+        _item("BIG1", AssetCategory.STOCKS, "Tech", 1e308),
+        _item("BIG2", AssetCategory.STOCKS, "Tech", 1e308),
+    ]
+    plan = prepare_treemap_plan(items, SizeMode.MARKET_CAP)
+    layout = layout_treemap_plan(plan, 1000.0, 600.0)
+    assert len(layout.tiles) == len(items)
+    assert all(math.isfinite(t.rect.w) and math.isfinite(t.rect.h) for t in layout.tiles)

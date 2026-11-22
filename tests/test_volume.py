@@ -43,3 +43,48 @@ def test_treemap_sizes_by_dollar_volume_when_selected():
     dv_layout = compute_treemap([aapl, nvda], 1000, 600, SizeMode.DOLLAR_VOLUME)
     dv_areas = {t.item.ticker: t.rect.w * t.rect.h for t in dv_layout.tiles}
     assert dv_areas["NVDA"] > 8.0 * dv_areas["AAPL"]
+
+
+def test_volume_worker_handles_progressive_partial_snapshots_without_backoff(monkeypatch):
+    import time
+    from scanner import workers as workers_mod
+    from scanner.workers import VolumeWorker
+
+    fetched_batches: list[list[AssetCategory]] = []
+
+    def fake_fetch(items):
+        cats = sorted({it.category for it in items}, key=lambda c: c.value)
+        fetched_batches.append(cats)
+        return {it.id: 1e9 for it in items}
+
+    monkeypatch.setattr(workers_mod, "fetch_dollar_volumes", fake_fetch)
+
+    w = VolumeWorker(refresh_seconds=300.0)
+    w.set_active(True)
+    w.start()
+    try:
+        # 1. Non-yfinance partial snapshot (Bonds only) must not call fetch or trigger backoff
+        bond = AssetItem(id="Bonds:US10Y", ticker="US 10Y", name="US 10Y", category=AssetCategory.BONDS, group="America")
+        w.submit_items([bond])
+        time.sleep(0.08)
+        assert fetched_batches == []
+        assert w._fail_streak == 0
+
+        # 2. Stocks arrive -> fetched immediately
+        stock = AssetItem(id="Stocks:AAPL", ticker="AAPL", name="Apple", category=AssetCategory.STOCKS, group="Tech")
+        w.submit_items([bond, stock])
+        deadline = time.perf_counter() + 2.0
+        while len(fetched_batches) < 1 and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        assert fetched_batches == [[AssetCategory.STOCKS]]
+
+        # 3. Cryptos arrive 100ms later -> fetched immediately (only Cryptos, not starved for 300s!)
+        crypto = AssetItem(id="Cryptos:BTCUSD", ticker="BTCUSD", name="Bitcoin", category=AssetCategory.CRYPTOS, group="Cryptos")
+        w.submit_items([bond, stock, crypto])
+        deadline = time.perf_counter() + 2.0
+        while len(fetched_batches) < 2 and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        assert fetched_batches == [[AssetCategory.STOCKS], [AssetCategory.CRYPTOS]]
+    finally:
+        w.stop()
+        w.wait(2000)

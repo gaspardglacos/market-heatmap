@@ -2751,3 +2751,57 @@ def test_audit_regressions_vs_sector_narrow_topbar_and_quiet_restore(tmp_path):
                     )
     finally:
         win.close()
+
+
+def test_resize_after_live_tick_preserves_fresh_items_and_tooltip_cache_safety(tmp_path):
+    """Audit regressions:
+    1. Window resize after a live price/pct tick must not revert layout tiles to
+       stale Poll-1 AssetItem instances from _treemap_plan.
+    2. set_session_note() invalidates cached tooltip HTML and hideEvent() stops
+       any pending coalesced tooltip timer.
+    """
+    from dataclasses import replace
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1200, 700)
+        win.show()
+        app.processEvents()
+
+        items1 = _sample_items()
+        win.load_snapshot_for_test(items1, "LIVE")
+        win.canvas.repaint()
+        app.processEvents()
+
+        # Live tick mutates price & pct_1d of first stock (same market cap -> same_geom)
+        target_id = items1[0].id
+        updated_price = (items1[0].price or 100.0) + 42.50
+        updated_pct = 4.75
+        items2 = list(items1)
+        items2[0] = replace(items1[0], price=updated_price, pct_1d=updated_pct)
+        win.load_snapshot_for_test(items2, "LIVE")
+        win.canvas.repaint()
+        app.processEvents()
+
+        # Now resize -> triggers _recompute_geometry_only() via _treemap_plan
+        win.resize(1360, 780)
+        win.canvas.repaint()
+        app.processEvents()
+
+        tb = win.canvas._tile_by_id[target_id]
+        assert tb.item.price == updated_price
+        assert tb.item.pct_1d == updated_pct
+
+        # Tooltip session note invalidates cached HTML; hideEvent cancels timer
+        win.canvas._cached_tooltip_id = target_id
+        win.canvas.set_session_note("After-hours frozen")
+        assert win.canvas._cached_tooltip_id is None
+
+        win.canvas._schedule_tooltip(win.canvas.mapToGlobal(win.canvas.rect().center()), "tile", target_id)
+        assert win.canvas._tooltip_timer.isActive()
+        win.hide()
+        app.processEvents()
+        assert not win.canvas._tooltip_timer.isActive()
+    finally:
+        win.close()

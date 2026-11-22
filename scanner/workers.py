@@ -10,15 +10,16 @@ from PySide6.QtCore import QThread, Signal
 
 from scanner.models import AssetCategory, AssetItem
 from scanner.te_client import TradingEconomicsClient
-from scanner.volume_client import fetch_dollar_volumes
+from scanner.volume_client import fetch_dollar_volumes, te_to_yf_symbol
 
 
 class VolumeWorker(QThread):
     """On-demand background worker refreshing dollar volume via yfinance.
 
     Stays idle (zero network requests / zero bytes) unless activated by Dollar
-    Volume sizing mode, and uses exponential backoff on errors/empty replies so
-    rate limits or offline runs never trigger a 5-second retry storm.
+    Volume sizing mode, handles progressive partial-startup snapshots cleanly
+    (never penalizing non-yfinance categories or starving late-arriving Cryptos),
+    and uses exponential backoff on real errors so offline runs never spin.
     """
 
     volumes_ready = Signal(dict)
@@ -32,6 +33,7 @@ class VolumeWorker(QThread):
         self._active = False
         self._wake = threading.Event()
         self._has_initial = False
+        self._fetched_cats: set[AssetCategory] = set()
         self._next_fetch_at = 0.0
         self._fail_streak = 0
 
@@ -39,22 +41,30 @@ class VolumeWorker(QThread):
         with self._lock:
             was_active = self._active
             self._active = active
+            has_eligible = any(te_to_yf_symbol(it) is not None for it in self._items)
             should_wake = (
                 active
                 and not was_active
-                and bool(self._items)
+                and has_eligible
                 and time.perf_counter() >= self._next_fetch_at
             )
         if should_wake:
             self._wake.set()
 
     def submit_items(self, items: list[AssetItem]) -> None:
+        eligible_cats = {
+            it.category for it in items if te_to_yf_symbol(it) is not None
+        }
         with self._lock:
             self._items = list(items)
+            if not eligible_cats:
+                return
+            has_new_cat = not eligible_cats.issubset(self._fetched_cats)
+            if has_new_cat and self._fail_streak == 0:
+                self._next_fetch_at = 0.0
             should_wake = (
                 self._active
-                and not self._has_initial
-                and bool(items)
+                and (not self._has_initial or has_new_cat)
                 and time.perf_counter() >= self._next_fetch_at
             )
         if should_wake:
@@ -84,17 +94,29 @@ class VolumeWorker(QThread):
                 if not self._active or time.perf_counter() < self._next_fetch_at:
                     continue
                 items = list(self._items)
-            if not items:
+                fetched_cats = set(self._fetched_cats)
+                has_initial = self._has_initial
+            eligible = [it for it in items if te_to_yf_symbol(it) is not None]
+            if not eligible:
                 continue
+            # If progressive startup just added a new eligible category (e.g. Cryptos
+            # after Stocks), fetch only the newly arrived category immediately.
+            missing_cats = {it.category for it in eligible} - fetched_cats
+            batch = (
+                [it for it in eligible if it.category in missing_cats]
+                if (has_initial and missing_cats)
+                else eligible
+            )
             vols: dict[str, float] = {}
             try:
-                vols = fetch_dollar_volumes(items)
+                vols = fetch_dollar_volumes(batch)
             except Exception:
                 vols = {}
             now = time.perf_counter()
             if vols:
                 with self._lock:
                     self._has_initial = True
+                    self._fetched_cats.update(it.category for it in batch)
                     self._fail_streak = 0
                     self._next_fetch_at = now + self._refresh_seconds
                 self.volumes_ready.emit(vols)

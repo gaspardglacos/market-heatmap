@@ -225,12 +225,20 @@ _ASSET_CACHE_TTL_S = 7 * 24 * 3600.0
 
 
 class _StaticAssetCache:
-    """In-memory + on-disk cache with in-flight deduplication for immutable CDN JS."""
+    """In-memory + on-disk cache with per-loop in-flight deduplication for immutable CDN JS."""
+
+    _MAX_MEM_ENTRIES = 64
 
     def __init__(self, cache_dir: Path | None = None) -> None:
         self._dir = cache_dir or (Path(tempfile.gettempdir()) / "obscura_scanner_cdn_cache")
         self._mem: dict[str, str] = {}  # url -> base64 body
-        self._inflight: dict[str, asyncio.Future[str]] = {}
+        self._inflight: dict[tuple[int, str], asyncio.Future[str]] = {}
+
+    def _put_mem(self, url: str, b64: str) -> None:
+        if len(self._mem) >= self._MAX_MEM_ENTRIES and url not in self._mem:
+            oldest = next(iter(self._mem))
+            self._mem.pop(oldest, None)
+        self._mem[url] = b64
 
     def _disk_path(self, url: str) -> Path:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
@@ -284,30 +292,37 @@ class _StaticAssetCache:
 
         disk = self._read_disk(url)
         if disk is not None:
-            self._mem[url] = disk
+            self._put_mem(url, disk)
             return disk
 
-        existing = self._inflight.get(url)
-        if existing is not None:
-            return await existing
-
         loop = asyncio.get_running_loop()
+        ikey = (id(loop), url)
+        existing = self._inflight.get(ikey)
+        if existing is not None:
+            return await asyncio.shield(existing)
+
         fut: asyncio.Future[str] = loop.create_future()
-        self._inflight[url] = fut
+        # Prevent "Future exception was never retrieved" when sole requester fails
+        fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        self._inflight[ikey] = fut
         try:
             raw = await asyncio.to_thread(self._download_sync, url)
             b64 = base64.b64encode(raw).decode("ascii")
-            self._mem[url] = b64
+            self._put_mem(url, b64)
             self._write_disk(url, raw)
             if not fut.done():
                 fut.set_result(b64)
             return b64
-        except Exception as exc:
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
+        except BaseException as exc:
             if not fut.done():
                 fut.set_exception(exc)
             raise
         finally:
-            self._inflight.pop(url, None)
+            self._inflight.pop(ikey, None)
 
 
 _SHARED_ASSET_CACHE = _StaticAssetCache()
@@ -1007,15 +1022,27 @@ TREEMAP_DELTA_FN_JS = r"""() => {
   if (prev && prev.svg && prev.svg.isConnected && prev.gs.length === prev.n) {
     const refs = prev.refs;
     const d = [];
+    let intact = true;
     for (let i = 0; i < refs.length; i++) {
       const r = refs[i];
+      if (!r.g.isConnected || (r.el && !r.el.isConnected)) {
+        intact = false;
+        break;
+      }
       const raw = r.el ? r.el.textContent : '';
       if (raw !== r.raw) {
         r.raw = raw;
-        d.push([r.t, raw.trim()]);
+        if (r.isTitle) {
+          const m = raw.match(/([+-]?\d+(?:\.\d+)?%)/);
+          if (m) d.push([r.t, m[1]]);
+        } else {
+          d.push([r.t, raw.trim()]);
+        }
       }
     }
-    return d.length ? { d } : { u: 1 };
+    if (intact) {
+      return d.length ? { d } : { u: 1 };
+    }
   }
   const gs = document.querySelectorAll('svg g');
   const out = [];
@@ -1038,12 +1065,19 @@ TREEMAP_DELTA_FN_JS = r"""() => {
       group = p1;
     }
     const texts = g.getElementsByTagName('text');
-    const el = texts.length >= 2 ? texts[1] : null;
-    const rawPct = el ? el.textContent : '';
+    const txtEl = texts.length >= 2 ? texts[1] : null;
+    const rawPct = txtEl ? txtEl.textContent : '';
     const livePct = rawPct.trim();
-    const needTitle = !livePct || d.price == null || d.monthly == null || d.ytd == null;
+    const needTitle = !txtEl || !livePct || d.price == null || d.monthly == null || d.ytd == null;
     const titleEl = needTitle ? g.querySelector('title') : null;
-    refs.push({ t: d.ticker, el, raw: rawPct });
+    const titleText = titleEl ? titleEl.textContent : '';
+    if (txtEl) {
+      refs.push({ t: d.ticker, g, el: txtEl, raw: rawPct, isTitle: false });
+    } else if (titleEl) {
+      refs.push({ t: d.ticker, g, el: titleEl, raw: titleText, isTitle: true });
+    } else {
+      refs.push({ t: d.ticker, g, el: null, raw: '', isTitle: false });
+    }
     out.push({
       group,
       subgroup,
@@ -1059,7 +1093,7 @@ TREEMAP_DELTA_FN_JS = r"""() => {
       yoy: d.yoy,
       url: d.url,
       live_pct: livePct,
-      title_text: titleEl ? titleEl.textContent : ''
+      title_text: titleText
     });
   }
   if (treemapSvg && refs.length > 0) {
@@ -1110,24 +1144,35 @@ BONDS_DELTA_FN_JS = r"""() => {
       return { d: delta };
     }
   }
-  const tables = document.querySelectorAll('table');
+  const tables = Array.from(document.querySelectorAll('table')).map((tbl) => {
+    const ths = tbl.querySelectorAll('thead th');
+    const region = ths.length >= 2 ? ths[1].textContent.trim() : 'Sovereign';
+    return { tbl, region, isMajor: region.toLowerCase().includes('major') ? 1 : 0 };
+  });
+  // Process regional tables before Major10Y so duplicate sovereigns keep regional group
+  tables.sort((a, b) => a.isMajor - b.isMajor);
   const liveTrs = document.getElementsByTagName('tr');
   const trLen = liveTrs.length;
   const full = [];
   const refs = [];
+  const seenSym = Object.create(null);
+  const seenCtry = Object.create(null);
   for (let t = 0; t < tables.length; t++) {
-    const tbl = tables[t];
-    const ths = tbl.querySelectorAll('thead th');
-    const region = ths.length >= 2 ? ths[1].textContent.trim() : 'Sovereign';
+    const { tbl, region } = tables[t];
     const trs = tbl.querySelectorAll('tbody tr');
     const rows = [];
     for (let i = 0; i < trs.length; i++) {
       const tr = trs[i];
       const tds = tr.querySelectorAll('td');
       if (tds.length < 8) continue;
-      const symbol = tr.getAttribute('data-symbol') || '';
+      const symbol = (tr.getAttribute('data-symbol') || '').trim();
       const country = tds[1].textContent.trim();
       if (!country) continue;
+      const symKey = symbol.toLowerCase();
+      const ctryKey = country.toLowerCase();
+      if ((symKey && seenSym[symKey]) || seenCtry[ctryKey]) continue;
+      if (symKey) seenSym[symKey] = 1;
+      seenCtry[ctryKey] = 1;
       const yRaw = tds[2].textContent;
       const cRaw = tds[3].textContent;
       const anchor = tr.querySelector('a');
@@ -1330,16 +1375,30 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
   const trLen = liveTrs.length;
   const full = [];
   const refs = [];
+  const seenSym = Object.create(null);
+  const seenName = Object.create(null);
 
   const extractNameUnit = (nameTd) => {
     const anchor = nameTd ? nameTd.querySelector('a') : null;
-    const name = (anchor ? anchor.textContent : '').replace(/\s+/g, ' ').trim();
-    const unitEl = nameTd ? nameTd.querySelector('div, small') : null;
-    let unit = unitEl ? unitEl.textContent.replace(/\s+/g, ' ').trim() : '';
+    const anchorLines = (anchor ? anchor.textContent : '')
+      .split(/\r?\n/)
+      .map(s => s.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const name = anchorLines[0] || '';
+    let unit = '';
+    if (nameTd) {
+      const cands = nameTd.querySelectorAll('div, small');
+      for (let k = 0; k < cands.length; k++) {
+        const el = cands[k];
+        if (anchor && anchor.contains(el)) continue;
+        const txt = el.textContent.replace(/\s+/g, ' ').trim();
+        if (txt && txt !== name) { unit = txt; break; }
+      }
+    }
     if (!name || !unit) {
       const lines = (nameTd ? nameTd.textContent : '')
         .split(/\r?\n/)
-        .map(s => s.trim())
+        .map(s => s.replace(/\s+/g, ' ').trim())
         .filter(Boolean);
       const n2 = name || lines[0] || '';
       if (!unit && lines.length > 1 && lines[lines.length - 1] !== n2) {
@@ -1402,9 +1461,14 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
       const tdAt = (k) => (k >= 0 && k < cells.length ? cells[k] : null);
       const pTd = tdAt(idxPrice), cTd = tdAt(idxChg), pctTd = tdAt(idxPct);
       const wTd = tdAt(idxWeekly), mTd = tdAt(idxMonthly), ytdTd = tdAt(idxYtd), yoyTd = tdAt(idxYoy);
-      const symbol = tr.getAttribute('data-symbol') || '';
+      const symbol = (tr.getAttribute('data-symbol') || '').trim();
       const nameTd = idxPrice > 0 ? cells[idxPrice - 1] : cells[0];
       const [name, unit, anchor] = extractNameUnit(nameTd);
+      const symKey = symbol.toLowerCase();
+      const nameKey = name.toLowerCase();
+      if ((symKey && seenSym[symKey]) || (nameKey && seenName[nameKey])) continue;
+      if (symKey) seenSym[symKey] = 1;
+      if (nameKey) seenName[nameKey] = 1;
       const url = anchor ? (anchor.getAttribute('href') || '') : '';
       const pRaw = pTd ? pTd.textContent : '';
       const cRaw = cTd ? cTd.textContent : '';
@@ -1496,12 +1560,14 @@ class TradingEconomicsClient:
         recycle_hours: float = 6.0,
         stale_seconds: float = 60.0,
         asset_cache: _StaticAssetCache | None = None,
+        register_atexit: bool = True,
     ) -> None:
         self.obscura_bin = obscura_bin
         self.refresh_minutes = refresh_minutes
         self.recycle_hours = recycle_hours
         self.stale_seconds = stale_seconds
         self._asset_cache = asset_cache or _SHARED_ASSET_CACHE
+        self._register_atexit = register_atexit
 
         self.proc: subprocess.Popen[bytes] | None = None
         self.ready_path: str | None = None
@@ -1549,7 +1615,7 @@ class TradingEconomicsClient:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        if not self._atexit_registered:
+        if self._register_atexit and not self._atexit_registered:
             atexit.register(self.close_sync)
             self._atexit_registered = True
 
@@ -1811,6 +1877,8 @@ class TradingEconomicsClient:
             if (
                 it.price is not None
                 and it.pct_1d is not None
+                and math.isfinite(it.price)
+                and math.isfinite(it.pct_1d)
                 and abs(1.0 + it.pct_1d / 100.0) > 1e-6
             ):
                 prev_map[it.ticker] = it.price / (1.0 + it.pct_1d / 100.0)
@@ -1855,8 +1923,18 @@ class TradingEconomicsClient:
             tab.last_changed = False
             return tab.cached_items
         by_id = {it.id: it for it in delta_items}
-        new_items = [by_id.get(it.id, it) for it in tab.cached_items]
-        existing_ids = {it.id for it in tab.cached_items}
+        new_items: list[AssetItem] = []
+        existing_ids: set[str] = set()
+        for old_it in tab.cached_items:
+            existing_ids.add(old_it.id)
+            upd = by_id.get(old_it.id)
+            if upd is None:
+                new_items.append(old_it)
+            else:
+                # Preserve canonical regional group (never downgrade to "Major" on partial delta)
+                if upd.group == "Major" and old_it.group and old_it.group != "Major":
+                    upd = replace(upd, group=old_it.group)
+                new_items.append(upd)
         for it in delta_items:
             if it.id not in existing_ids:
                 new_items.append(it)
@@ -1887,7 +1965,8 @@ class TradingEconomicsClient:
             ),
             timeout=8.0,
         )
-        val = ev.get("result", {}).get("result", {}).get("value")
+        res_obj = ev.get("result") or {}
+        val = (res_obj.get("result") or {}).get("value")
 
         # Self-heal if page reloaded and cleared window.__tePoll
         if isinstance(val, dict) and val.get("m"):
@@ -1900,9 +1979,37 @@ class TradingEconomicsClient:
                 ),
                 timeout=8.0,
             )
-            val = ev.get("result", {}).get("result", {}).get("value")
+            res_obj = ev.get("result") or {}
+            val = (res_obj.get("result") or {}).get("value")
 
-        tab.poll_installed = True
+        if "exceptionDetails" not in res_obj and val is not None:
+            tab.poll_installed = True
+
+        # Self-heal if V8 has stale window.__tePrev while Python cache is empty
+        # (e.g., an earlier initial extract timed out after V8 stored __tePrev).
+        if (
+            tab.cached_items is None
+            and isinstance(val, dict)
+            and (val.get("u") or "d" in val)
+        ):
+            ev = await asyncio.wait_for(
+                self.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            "window.__tePrev = null; "
+                            f"window.__tePoll = {fn_js}; window.__tePoll()"
+                        ),
+                        "returnByValue": True,
+                    },
+                    session_id=tab.session_id,
+                ),
+                timeout=8.0,
+            )
+            res_obj = ev.get("result") or {}
+            val = (res_obj.get("result") or {}).get("value")
+            if "exceptionDetails" not in res_obj and val is not None:
+                tab.poll_installed = True
 
         # Handle delta protocol {"u": 1} / {"d": ...} / {"full": ...}
         if isinstance(val, dict):
@@ -1987,6 +2094,7 @@ class TradingEconomicsClient:
                 recycle_hours=self.recycle_hours,
                 stale_seconds=self.stale_seconds,
                 asset_cache=self._asset_cache,
+                register_atexit=False,
             )
             try:
                 await new_client.start()
@@ -2003,6 +2111,22 @@ class TradingEconomicsClient:
                 for cat, new_tab in await asyncio.gather(*recycle_tasks):
                     new_client.tabs[cat] = new_tab
 
+                # Drain any remaining fetch tasks & stop new_client's reader loop before
+                # transferring ws ownership so self._reader_loop() owns all future CDP events.
+                if new_client._fetch_tasks:
+                    pending_f = list(new_client._fetch_tasks)
+                    for ft in pending_f:
+                        ft.cancel()
+                    await asyncio.gather(*pending_f, return_exceptions=True)
+                    new_client._fetch_tasks.clear()
+                if new_client._reader_task is not None:
+                    new_client._reader_task.cancel()
+                    try:
+                        await new_client._reader_task
+                    except asyncio.CancelledError:
+                        pass
+                    new_client._reader_task = None
+
                 await self.close()
                 self.proc = new_client.proc
                 self.ready_path = new_client.ready_path
@@ -2010,16 +2134,18 @@ class TradingEconomicsClient:
                 self.ws = new_client.ws
                 self._next_id = new_client._next_id
                 self._pending = new_client._pending
-                self._reader_task = new_client._reader_task
                 self.tabs = new_client.tabs
                 self._tabs_by_sid = new_client._tabs_by_sid
                 self._ws_io_rids = new_client._ws_io_rids
-                self._fetch_tasks = new_client._fetch_tasks
+                self._fetch_tasks = set()
                 self.started_at = new_client.started_at
                 self.next_recycle_at = new_client.next_recycle_at
+                self._reader_task = asyncio.create_task(self._reader_loop())
                 new_client.proc = None
-                new_client._reader_task = None
+                new_client.ready_path = None
                 new_client.ws = None
+                new_client._pending = {}
+                new_client._tabs_by_sid = {}
             except Exception as exc:
                 await new_client.close()
                 delay = self._trigger_backoff()
@@ -2206,9 +2332,12 @@ class TradingEconomicsClient:
         return PollResult(all_items, status, health, changed=any_changed)
 
     async def close(self) -> None:
-        for task in list(self._fetch_tasks):
-            task.cancel()
+        pending_fetch = list(self._fetch_tasks)
         self._fetch_tasks.clear()
+        for task in pending_fetch:
+            task.cancel()
+        if pending_fetch:
+            await asyncio.gather(*pending_fetch, return_exceptions=True)
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:

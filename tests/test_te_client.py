@@ -372,3 +372,132 @@ def test_persistent_poll_helper_sends_tiny_call_and_self_heals_on_reload():
     assert len(items3) == 1 and items3[0].pct_1d == 3.0
     assert len(sent_exprs) == 4
     assert "window.__tePoll =" in sent_exprs[3]
+
+
+def test_extract_tab_self_heals_when_v8_delta_arrives_with_empty_cache():
+    client = TradingEconomicsClient()
+    tab = _mk_tab(AssetCategory.STOCKS, 0)
+    assert tab.cached_items is None
+    sent_exprs: list[str] = []
+    responses = [
+        # Stale __tePrev returns {"u": 1} while Python cache is still None
+        {"result": {"result": {"value": {"u": 1}}}},
+        # Forced reset rebuilds and returns full snapshot
+        {
+            "result": {
+                "result": {
+                    "value": {
+                        "full": [
+                            {
+                                "group": "Technology",
+                                "ticker": "MSFT",
+                                "name": "Microsoft",
+                                "value": 3e12,
+                                "price": 400.0,
+                                "change": 4.0,
+                                "p_change": 1.0,
+                                "live_pct": "+1.00%",
+                                "url": "/msft:us",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    ]
+    idx = 0
+
+    async def fake_call(method, params=None, session_id=None):
+        nonlocal idx
+        sent_exprs.append((params or {}).get("expression", ""))
+        r = responses[idx]
+        idx += 1
+        return r
+
+    client.call = fake_call  # type: ignore[method-assign]
+    items = asyncio.run(client._extract_tab(tab))
+    assert len(items) == 1 and items[0].ticker == "MSFT"
+    assert "window.__tePrev = null" in sent_exprs[1]
+
+
+def test_apply_table_delta_preserves_regional_bond_group():
+    tab = _mk_tab(AssetCategory.BONDS, 0)
+    tab.cached_items = [
+        AssetItem(
+            id="Bonds:USGG10YR:IND",
+            ticker="US 10Y",
+            name="United States 10Y",
+            category=AssetCategory.BONDS,
+            group="America",
+            price=4.20,
+            pct_1d=0.05,
+        )
+    ]
+    delta_major = [
+        AssetItem(
+            id="Bonds:USGG10YR:IND",
+            ticker="US 10Y",
+            name="United States 10Y",
+            category=AssetCategory.BONDS,
+            group="Major",
+            price=4.25,
+            pct_1d=0.10,
+        )
+    ]
+    updated = TradingEconomicsClient._apply_table_delta(tab, delta_major)
+    assert len(updated) == 1
+    assert updated[0].price == 4.25
+    assert updated[0].group == "America"
+
+
+def test_static_asset_cache_dedup_disk_and_cancel_safety(tmp_path):
+    from scanner.te_client import _StaticAssetCache
+
+    cache = _StaticAssetCache(cache_dir=tmp_path)
+    calls = 0
+
+    def fake_dl(url: str) -> bytes:
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return b"console.log('ok');"
+
+    cache._download_sync = fake_dl  # type: ignore[method-assign]
+
+    async def run_dedup():
+        res = await asyncio.gather(
+            cache.get_base64("https://cdn.example/a.js"),
+            cache.get_base64("https://cdn.example/a.js"),
+        )
+        return res
+
+    r1, r2 = asyncio.run(run_dedup())
+    assert r1 == r2 and calls == 1
+
+    # Fresh instance hits disk cache without downloading again
+    cache2 = _StaticAssetCache(cache_dir=tmp_path)
+    cache2._download_sync = fake_dl  # type: ignore[method-assign]
+    r3 = asyncio.run(cache2.get_base64("https://cdn.example/a.js"))
+    assert r3 == r1 and calls == 1
+
+    # Cancellation of first requester does not hang second waiter
+    cache3 = _StaticAssetCache(cache_dir=tmp_path / "c3")
+
+    def slow_dl(url: str) -> bytes:
+        time.sleep(0.25)
+        return b"ok"
+
+    cache3._download_sync = slow_dl  # type: ignore[method-assign]
+
+    async def run_cancel():
+        t1 = asyncio.create_task(cache3.get_base64("https://cdn.example/slow.js"))
+        await asyncio.sleep(0.02)
+        t2 = asyncio.create_task(cache3.get_base64("https://cdn.example/slow.js"))
+        await asyncio.sleep(0.02)
+        t1.cancel()
+        out = await asyncio.gather(t1, t2, return_exceptions=True)
+        return out
+
+    o1, o2 = asyncio.run(run_cancel())
+    assert isinstance(o1, asyncio.CancelledError)
+    assert isinstance(o2, asyncio.CancelledError)
