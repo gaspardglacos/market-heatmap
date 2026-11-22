@@ -157,3 +157,28 @@ def test_close_disabled_tabs_closes_unchecked_categories_immediately():
     assert list(client.tabs.keys()) == [AssetCategory.STOCKS]
     assert set(closed) == {"Indexes", "Cryptos", "Bonds"}
 
+
+
+def test_stablecoins_are_dropped_from_crypto_and_only_crypto():
+    """USDT and USDC are pegged, so their move is coin-flip noise that still
+    occupies a market-cap slice and skews the Cryptos sector average."""
+    raw = [
+        {"ticker": "BTCUSD", "name": "Bitcoin", "group": "Cryptos", "price": "71000"},
+        {"ticker": "USDT", "name": "Tether", "group": "Cryptos", "price": "1.0"},
+        {"ticker": "USDC", "name": "USD Coin", "group": "Cryptos", "price": "1.0"},
+        {"ticker": "usdt", "name": "Tether lower", "group": "Cryptos", "price": "1.0"},
+    ]
+    crypto = parse_treemap_records(raw, AssetCategory.CRYPTOS)
+    assert [i.ticker for i in crypto] == ["BTCUSD"], [i.ticker for i in crypto]
+
+    # A same-named ticker in another asset class must NOT be filtered.
+    stocks = parse_treemap_records(
+        [{"ticker": "USDT", "name": "Some Stock", "group": "Energy", "price": "10"}],
+        AssetCategory.STOCKS,
+    )
+    assert [i.ticker for i in stocks] == ["USDT"]
+
+    # And the exclusion list is exactly what was asked for.
+    from scanner.te_client import EXCLUDED_CRYPTO_TICKERS
+
+    assert EXCLUDED_CRYPTO_TICKERS == frozenset({"USDT", "USDC"})

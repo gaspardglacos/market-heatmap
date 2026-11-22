@@ -28,6 +28,12 @@ CATEGORY_URLS: dict[AssetCategory, str] = {
     AssetCategory.BONDS: "https://tradingeconomics.com/bonds",
 }
 
+# Stablecoins tracked against a fixed peg rather than a market. Their "move" is
+# peg noise in the hundredths of a percent, so they occupy a large slice of the
+# market-cap-sized map while telling you nothing, and they distort the Cryptos
+# sector average that Vs Sector mode compares against.
+EXCLUDED_CRYPTO_TICKERS: frozenset[str] = frozenset({"USDT", "USDC"})
+
 BLOCKED_AD_TRACKER_PATTERNS = [
     "*googlesyndication*",
     "*doubleclick*",
@@ -136,6 +142,10 @@ def parse_treemap_records(
     for node in raw_nodes:
         ticker = str(node.get("ticker") or "").strip()
         if not ticker:
+            continue
+        # Skip stablecoins at the source, so they never reach the map, the
+        # movers strip, the sector averages, or the volume fetch.
+        if category is AssetCategory.CRYPTOS and ticker.upper() in EXCLUDED_CRYPTO_TICKERS:
             continue
         item_id = f"{category.value}:{ticker}"
         if item_id in seen_ids:
