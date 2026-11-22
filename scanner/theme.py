@@ -171,12 +171,23 @@ class _FxStrengthPill(QPushButton):
     def set_strength(
         self, currency: str, score: float, ratio: float, bar_color: QColor
     ) -> None:
+        clean_score = score if math.isfinite(score) else 0.0
+        pct_text = format_pct(score) if math.isfinite(score) else "—"
+        clean_ratio = max(0.0, min(1.0, ratio)) if math.isfinite(ratio) else 0.0
+        if (
+            self.currency == currency
+            and self._pct_text == pct_text
+            and abs(self._ratio - clean_ratio) < 1e-4
+            and self._bar_color.rgba() == bar_color.rgba()
+            and abs(self._score - clean_score) < 1e-6
+        ):
+            return
         self.currency = currency
-        self._score = score if math.isfinite(score) else 0.0
-        self._pct_text = format_pct(score) if math.isfinite(score) else "—"
-        self._ratio = max(0.0, min(1.0, ratio)) if math.isfinite(ratio) else 0.0
+        self._score = clean_score
+        self._pct_text = pct_text
+        self._ratio = clean_ratio
         self._bar_color = bar_color
-        self.setText(f"{currency} {self._pct_text}")
+        self.setText(f"{currency} {pct_text}")
         self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]

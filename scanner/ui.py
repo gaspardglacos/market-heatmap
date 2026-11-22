@@ -126,6 +126,27 @@ class MainWindow(QMainWindow):
         "error": "Feed error or rate-limited",
         "off": "Category disabled",
     }
+    _GRP_NAME_STYLES = {
+        "pinned": "background: transparent; color: #ffffff; font-weight: 500; font-size: 12px;",
+        "checked": "background: transparent; color: #d6dbe4; font-weight: 400; font-size: 12px;",
+        "unchecked": (
+            "background: transparent; color: #5b6270; font-weight: 400; font-size: 12px;"
+            " text-decoration: line-through;"
+        ),
+    }
+    _GRP_CNT_STYLES = {
+        "pinned": "background: transparent; color: #c0c7d6; font-size: 11px;",
+        "checked": "background: transparent; color: #6c7382; font-size: 11px;",
+        "unchecked": "background: transparent; color: #4b515e; font-size: 11px;",
+    }
+    _FILTERED_EVENTS = frozenset((
+        QEvent.Type.MouseMove,
+        QEvent.Type.MouseButtonPress,
+        QEvent.Type.MouseButtonRelease,
+        QEvent.Type.MouseButtonDblClick,
+        QEvent.Type.Enter,
+        QEvent.Type.Leave,
+    ))
 
     def __init__(
         self,
@@ -184,6 +205,27 @@ class MainWindow(QMainWindow):
         self._group_name_labels: dict[str, QLabel] = {}
         self._group_count_labels: dict[str, QLabel] = {}
         self._group_pin_buttons: dict[str, QPushButton] = {}
+        self._group_style_state: dict[str, tuple[bool, bool]] = {}
+        self._group_counts_cache: dict[str, int] = {}
+        self._group_pin_active_cache: dict[str, bool] = {}
+        self._group_categories_cache: dict[str, set[AssetCategory]] = {}
+        self._group_cats_source: tuple[int, int] | None = None
+        self._legend_key: tuple | None = None
+        self._legend_tooltip_mode: ColorMode | None = None
+        self._status_dot_style: str = "color: #f59e0b; font-size: 7px;"
+        self._fx_rank_key: tuple | None = None
+        self._fx_active_ccy_key: str | None = None
+        self._chrome_vis_state: tuple | None = None
+        self._movers_btn_state: dict[str, list[tuple[bool, str]]] = {
+            "gain": [(False, "—")] * 5,
+            "lose": [(False, "—")] * 5,
+        }
+        self._last_summary_text: str = "Waiting for data..."
+        self._last_zoom_text: str = "1.0x"
+        self._edge_cursor_shape: Qt.CursorShape | None = None
+        self._edge_widgets_set: set[QWidget] = set()
+        self._max_icon_is_max: bool | None = None
+        self._restoring_state: bool = False
         self._last_update_str = "—"
         self._sidebar_pinned = True
         # Remembered so repeat screenshots open where the last one was saved.
@@ -198,13 +240,16 @@ class MainWindow(QMainWindow):
 
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
-        # Restored pins must reach the canvas before the first snapshot, so the
-        # very first render already matches the saved view.
-        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
-        self.canvas.set_watchlist(self._filter_state.watchlist)
-        if self._filter_state.alert_threshold is not None:
-            self.canvas.set_alert_threshold(self._filter_state.alert_threshold)
-        self.canvas.set_color_mode(self._filter_state.color_mode)
+        # Restored pins/settings must reach the canvas before the first snapshot,
+        # so the very first render already matches the saved view.
+        self.canvas._pinned_groups = dict(self._filter_state.pinned_groups)
+        self.canvas._watchlist = set(self._filter_state.watchlist)
+        self.canvas._alert_threshold = self._filter_state.alert_threshold
+        self.canvas._color_mode = self._filter_state.color_mode
+        self.canvas._size_mode = self._filter_state.size_mode
+        self.canvas._timeframe = self._filter_state.timeframe
+        self._refresh_legend_labels(self._filter_state.timeframe)
+        self._update_responsive_chrome()
 
         if start_worker:
             self._worker = ScannerWorker(
@@ -889,11 +934,16 @@ class MainWindow(QMainWindow):
         leg_layout.setSpacing(2)
 
         self._legend_chips: list[QLabel] = []
-        for _ in range(len(color_stops())):
+        for _, rgb in color_stops():
             chip = QLabel()
             chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
             chip.setFixedHeight(19)
             chip.setMinimumWidth(34)
+            chip.setStyleSheet(
+                f"background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]});"
+                " color: #ffffff; border-radius: 2px;"
+                " font-size: 10px; font-weight: 600; padding: 0px 5px;"
+            )
             leg_layout.addWidget(chip)
             self._legend_chips.append(chip)
 
@@ -932,6 +982,7 @@ class MainWindow(QMainWindow):
             self.canvas,
             self._bottombar,
         )
+        self._edge_widgets_set = set(self._edge_widgets)
         for w in self._edge_widgets:
             w.installEventFilter(self)
 
@@ -987,7 +1038,8 @@ class MainWindow(QMainWindow):
             self._center_layout.removeWidget(self.sidebar)
             self.sidebar.hide()
             self.collapsed_rail.show()
-        self._update_responsive_chrome()
+        if not self._restoring_state:
+            self._update_responsive_chrome()
 
     def _show_hover_drawer(self) -> None:
         if self._sidebar_pinned or self._drawer_target_open:
@@ -1062,7 +1114,11 @@ class MainWindow(QMainWindow):
             root.style().polish(root)
 
     def _sync_max_button_icon(self) -> None:
-        if self.isMaximized():
+        is_max = self.isMaximized()
+        if is_max == self._max_icon_is_max:
+            return
+        self._max_icon_is_max = is_max
+        if is_max:
             self.max_btn.setIcon(_make_caption_icon(SVG_WIN_RESTORE, size=14))
             self.max_btn.setToolTip("Restore down")
         else:
@@ -1146,16 +1202,22 @@ class MainWindow(QMainWindow):
                 return
         super().mousePressEvent(event)
 
+    def _set_edge_cursor_shape(self, cursor: Qt.CursorShape | None) -> None:
+        if cursor == self._edge_cursor_shape:
+            return
+        self._edge_cursor_shape = cursor
+        if cursor is not None:
+            self.setCursor(cursor)
+        else:
+            self.unsetCursor()
+
     def _update_edge_cursor(self, pos: QPoint) -> None:
         """Show the resize cursor on the frameless window's sizing border."""
         if self._resize_edge is not None or self.isMaximized():
             return
         edge = self._edge_at(pos)
         cursor = self._edge_cursor(edge) if edge is not None else None
-        if cursor is not None:
-            self.setCursor(cursor)
-        else:
-            self.unsetCursor()
+        self._set_edge_cursor_shape(cursor)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._resize_edge is not None and self._resize_start_geo is not None:
@@ -1193,23 +1255,25 @@ class MainWindow(QMainWindow):
             self._resize_edge = None
             self._resize_start_geo = None
             self._resize_start_pos = None
-            self.unsetCursor()
+            self._set_edge_cursor_shape(None)
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         if self._resize_edge is None:
-            self.unsetCursor()
+            self._set_edge_cursor_shape(None)
         super().leaveEvent(event)
 
     def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
         et = event.type()
+        if et not in self._FILTERED_EVENTS:
+            return super().eventFilter(watched, event)
 
         # Edge-to-edge frameless resize: any edge-touching widget reports
         # pointer activity within _EDGE_MARGIN of the outer window perimeter.
         if (
-            watched in getattr(self, "_edge_widgets", ())
+            watched in self._edge_widgets_set
             and not self.isMaximized()
             and not getattr(self, "_map_fullscreen", False)
         ):
@@ -1224,7 +1288,7 @@ class MainWindow(QMainWindow):
                 elif edge is not None:
                     self._update_edge_cursor(wpos)
                 elif self._resize_edge is None:
-                    self.unsetCursor()
+                    self._set_edge_cursor_shape(None)
             elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 wpos = watched.mapTo(self, event.position().toPoint())
                 edge = self._edge_at(wpos)
@@ -1240,7 +1304,7 @@ class MainWindow(QMainWindow):
                 self._resize_edge = None
                 self._resize_start_geo = None
                 self._resize_start_pos = None
-                self.unsetCursor()
+                self._set_edge_cursor_shape(None)
                 return True
 
         if watched is getattr(self, "_topbar", None):
@@ -1270,7 +1334,10 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _on_zoom_changed(self, zoom: float) -> None:
-        self.zoom_btn.setText(f"{zoom:.1f}x")
+        txt = f"{zoom:.1f}x"
+        if txt != self._last_zoom_text:
+            self._last_zoom_text = txt
+            self.zoom_btn.setText(txt)
 
     def _toggle_pin_on_top(self, checked: bool) -> None:
         geom = self.geometry()
@@ -1353,6 +1420,7 @@ class MainWindow(QMainWindow):
         self._pre_fs_geometry = self.geometry()
         self._pre_fs_pinned = self._sidebar_pinned
         self._map_fullscreen = True
+        self._chrome_vis_state = None
 
         # Hide the chrome. The canvas widget itself is never re-parented, so
         # zoom/pan state and the paint cache survive the round trip.
@@ -1384,6 +1452,7 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_map_fullscreen", False):
             return
         self._map_fullscreen = False
+        self._chrome_vis_state = None
         self.showNormal()
         if self._pre_fs_geometry is not None:
             self.setGeometry(self._pre_fs_geometry)
@@ -1414,20 +1483,23 @@ class MainWindow(QMainWindow):
         self.size_dv_btn.setChecked(mode == SizeMode.DOLLAR_VOLUME)
         if self._vol_worker is not None:
             self._vol_worker.set_active(mode == SizeMode.DOLLAR_VOLUME)
-        self._apply_filters()
+        if not self._restoring_state:
+            self._apply_filters()
 
     def _on_watch_only_toggled(self, checked: bool) -> None:
         self._filter_state.watch_only = checked
         self.watch_only_btn.setIcon(
             _make_svg_icon(SVG_STAR, color="#ffd24a" if checked else "#d0d5df", size=13)
         )
-        self._apply_filters()
+        if not self._restoring_state:
+            self._apply_filters()
 
     def _set_color_mode(self, mode: ColorMode) -> None:
         self._filter_state.color_mode = mode
         self.color_pct_btn.setChecked(mode is ColorMode.PERCENT)
         self.color_sector_btn.setChecked(mode is ColorMode.RELATIVE_SECTOR)
-        self.canvas.set_color_mode(mode)
+        if self._restoring_state:
+            return
         # Re-evaluate topbar visibility so the VS SECTOR badge never causes
         # overflow on narrow windows.
         self._update_responsive_chrome()
@@ -1443,7 +1515,8 @@ class MainWindow(QMainWindow):
         self._filter_state.alert_threshold = threshold
         for pct, btn in self._alert_buttons.items():
             btn.setChecked(threshold == pct)
-        self.canvas.set_alert_threshold(threshold)
+        if not self._restoring_state:
+            self.canvas.set_alert_threshold(threshold)
         if announce:
             self._report(
                 "Alerts off" if threshold is None
@@ -1456,10 +1529,21 @@ class MainWindow(QMainWindow):
         In relative mode the scale measures percentage POINTS against a sector
         average, not raw percent, so the chips reflect that window directly.
         """
+        mode = self.canvas.color_mode
+        if mode is ColorMode.RELATIVE_SECTOR:
+            window = self.canvas._last_relative_scale or RELATIVE_COLOR_FLOOR
+            key: tuple = (mode, window)
+        else:
+            scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
+            key = (mode, scale)
+
+        if key == self._legend_key:
+            return
+        self._legend_key = key
+
         stops = color_stops()
         n = len(stops)
-        if self.canvas.color_mode is ColorMode.RELATIVE_SECTOR:
-            window = self.canvas._last_relative_scale or RELATIVE_COLOR_FLOOR
+        if mode is ColorMode.RELATIVE_SECTOR:
             labels: list[str] = []
             for idx, (val, _) in enumerate(stops):
                 scaled = (val / 3.0) * window
@@ -1471,11 +1555,12 @@ class MainWindow(QMainWindow):
                     labels.append("avg")
                 else:
                     labels.append(f"{scaled:+.1f}")
-            self._legend.setToolTip(
-                "Colour scale — percentage points vs sector average"
-            )
+            if self._legend_tooltip_mode is not mode:
+                self._legend_tooltip_mode = mode
+                self._legend.setToolTip(
+                    "Colour scale — percentage points vs sector average"
+                )
         else:
-            scale = TIMEFRAME_COLOR_SCALE.get(timeframe, 3.0)
             labels = []
             for val, _ in stops:
                 scaled = round((val / 3.0) * scale)
@@ -1483,24 +1568,22 @@ class MainWindow(QMainWindow):
                     labels.append("0%")
                 else:
                     labels.append(f"{scaled:+d}%")
-            self._legend.setToolTip(
-                "Color scale — move percent at the active timeframe"
-            )
+            if self._legend_tooltip_mode is not mode:
+                self._legend_tooltip_mode = mode
+                self._legend.setToolTip(
+                    "Color scale — move percent at the active timeframe"
+                )
 
-        for chip, label, (_, rgb) in zip(self._legend_chips, labels, stops):
+        for chip, label in zip(self._legend_chips, labels):
             chip.setText(label)
-            chip.setStyleSheet(
-                f"background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]});"
-                " color: #ffffff; border-radius: 2px;"
-                " font-size: 10px; font-weight: 600; padding: 0px 5px;"
-            )
 
     def _on_timeframe_changed(self) -> None:
         raw = self.tf_combo.currentData()
         if raw is not None:
             self._filter_state.timeframe = Timeframe(raw)
-            self._refresh_legend_labels(self._filter_state.timeframe)
-            self._apply_filters()
+            if not self._restoring_state:
+                self._refresh_legend_labels(self._filter_state.timeframe)
+                self._apply_filters()
 
     def _restore_ui_state(self) -> set[AssetCategory]:
         """Apply persisted window/UI state; corrupt values fall back to defaults.
@@ -1511,6 +1594,13 @@ class MainWindow(QMainWindow):
         would silently keep the worker from ever opening the other tabs.
 
         Returns the enabled-category set to hand to the worker."""
+        self._restoring_state = True
+        try:
+            return self._restore_ui_state_inner()
+        finally:
+            self._restoring_state = False
+
+    def _restore_ui_state_inner(self) -> set[AssetCategory]:
         s = self._settings
         restored_categories: set[AssetCategory] = set(AssetCategory)
         for cat, cb in self.category_checks.items():
@@ -1690,41 +1780,47 @@ class MainWindow(QMainWindow):
         self._rebuild_group_checkboxes()
         self._apply_filters()
 
-    def _update_group_row_style(self, group: str, checked: bool) -> None:
-        category = self._pin_group_for(group)
-        pinned = (
-            category is not None
-            and self._filter_state.pinned_groups.get(category) == group
+    def _update_group_row_style(
+        self, group: str, checked: bool, *, pinned: bool | None = None
+    ) -> None:
+        if pinned is None:
+            category = self._pin_group_for(group)
+            pinned = (
+                category is not None
+                and self._filter_state.pinned_groups.get(category) == group
+            )
+        prev = self._group_style_state.get(group)
+        new_state = (checked, pinned)
+        if prev == new_state:
+            return
+        prev_pinned = prev[1] if prev is not None else False
+        self._group_style_state[group] = new_state
+
+        if pinned != prev_pinned:
+            btn = self._group_checkboxes.get(group)
+            if btn is not None:
+                btn.setProperty("pinned", pinned)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+            pin_btn = self._group_pin_buttons.get(group)
+            if pin_btn is not None:
+                pin_btn.setProperty("pinned", pinned)
+                pin_btn.style().unpolish(pin_btn)
+                pin_btn.style().polish(pin_btn)
+
+        style_key = "pinned" if pinned else ("checked" if checked else "unchecked")
+        prev_style_key = (
+            ("pinned" if prev[1] else ("checked" if prev[0] else "unchecked"))
+            if prev is not None
+            else None
         )
-        btn = self._group_checkboxes.get(group)
-        if btn is not None:
-            btn.setProperty("pinned", pinned)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-        pin_btn = self._group_pin_buttons.get(group)
-        if pin_btn is not None:
-            pin_btn.setProperty("pinned", pinned)
-            pin_btn.style().unpolish(pin_btn)
-            pin_btn.style().polish(pin_btn)
-        nl = self._group_name_labels.get(group)
-        if nl is not None:
-            if pinned:
-                nl.setStyleSheet(
-                    "background: transparent; color: #ffffff; font-weight: 500; font-size: 12px;"
-                )
-            elif checked:
-                nl.setStyleSheet(
-                    "background: transparent; color: #d6dbe4; font-weight: 400; font-size: 12px;"
-                )
-            else:
-                nl.setStyleSheet(
-                    "background: transparent; color: #5b6270; font-weight: 400; font-size: 12px;"
-                    " text-decoration: line-through;"
-                )
-        cl = self._group_count_labels.get(group)
-        if cl is not None:
-            cnt_color = "#c0c7d6" if pinned else ("#6c7382" if checked else "#4b515e")
-            cl.setStyleSheet(f"background: transparent; color: {cnt_color}; font-size: 11px;")
+        if style_key != prev_style_key:
+            nl = self._group_name_labels.get(group)
+            if nl is not None:
+                nl.setStyleSheet(self._GRP_NAME_STYLES[style_key])
+            cl = self._group_count_labels.get(group)
+            if cl is not None:
+                cl.setStyleSheet(self._GRP_CNT_STYLES[style_key])
 
     def _set_all_groups(self, checked: bool) -> None:
         for grp, cb in self._group_checkboxes.items():
@@ -1747,31 +1843,50 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _rebuild_group_checkboxes(self) -> None:
+        enabled_cats = self._filter_state.enabled_categories
+        pinned_groups = self._filter_state.pinned_groups
         group_counts: dict[str, int] = {}
+        group_cats: dict[str, set[AssetCategory]] = {}
         for item in self._all_items:
-            if item.category in self._filter_state.enabled_categories:
-                group_counts[item.group] = group_counts.get(item.group, 0) + 1
+            g = item.group
+            c = item.category
+            cats = group_cats.get(g)
+            if cats is None:
+                group_cats[g] = {c}
+            else:
+                cats.add(c)
+            if c in enabled_cats:
+                group_counts[g] = group_counts.get(g, 0) + 1
+        self._group_categories_cache = group_cats
+        self._group_cats_source = (id(self._all_items), len(self._all_items))
         available_groups = sorted(group_counts.keys())
 
         existing = list(self._group_checkboxes.keys())
         if existing == available_groups:
+            counts_cache = self._group_counts_cache
+            pin_cache = self._group_pin_active_cache
             for grp, count in group_counts.items():
-                lbl = self._group_count_labels.get(grp)
-                if lbl is not None:
-                    lbl.setText(str(count))
-                # Pin state can change without the group list changing.
-                pin_btn = self._group_pin_buttons.get(grp)
-                if pin_btn is not None:
-                    category = self._pin_group_for(grp)
-                    active = (
-                        category is not None
-                        and self._filter_state.pinned_groups.get(category) == grp
-                    )
-                    pin_btn.setText("⊙" if active else "+")
-                    pin_btn.setToolTip(f"Unpin {grp}" if active else f"Show only {grp}")
+                if counts_cache.get(grp) != count:
+                    counts_cache[grp] = count
+                    lbl = self._group_count_labels.get(grp)
+                    if lbl is not None:
+                        lbl.setText(str(count))
+                category = self._pin_group_for(grp)
+                active = (
+                    category is not None
+                    and pinned_groups.get(category) == grp
+                )
+                if pin_cache.get(grp) != active:
+                    pin_cache[grp] = active
+                    pin_btn = self._group_pin_buttons.get(grp)
+                    if pin_btn is not None:
+                        pin_btn.setText("⊙" if active else "+")
+                        pin_btn.setToolTip(
+                            f"Unpin {grp}" if active else f"Show only {grp}"
+                        )
                 cb = self._group_checkboxes.get(grp)
                 if cb is not None:
-                    self._update_group_row_style(grp, cb.isChecked())
+                    self._update_group_row_style(grp, cb.isChecked(), pinned=active)
             return
 
         # Clear existing widgets except trailing stretch
@@ -1786,9 +1901,13 @@ class MainWindow(QMainWindow):
         self._group_name_labels.clear()
         self._group_count_labels.clear()
         self._group_pin_buttons.clear()
+        self._group_style_state.clear()
+        self._group_counts_cache.clear()
+        self._group_pin_active_cache.clear()
 
         for grp in available_groups:
             is_checked = grp not in self._filter_state.excluded_groups
+            cnt = group_counts[grp]
             btn = QPushButton()
             btn.setObjectName("mapFilterBtn")
             btn.setCheckable(True)
@@ -1801,9 +1920,8 @@ class MainWindow(QMainWindow):
             row_l.setSpacing(6)
             name_lbl = QLabel(grp)
             name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            cnt_lbl = QLabel(str(group_counts[grp]))
+            cnt_lbl = QLabel(str(cnt))
             cnt_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            cnt_lbl.setStyleSheet("background: transparent; color: #6c7382; font-size: 11px;")
             row_l.addWidget(name_lbl, 1)
             row_l.addWidget(cnt_lbl)
 
@@ -1817,7 +1935,7 @@ class MainWindow(QMainWindow):
             pin_group = self._pin_group_for(grp)
             grouped_pin = (
                 pin_group is not None
-                and self._filter_state.pinned_groups.get(pin_group) == grp
+                and pinned_groups.get(pin_group) == grp
             )
             pin_btn.setText("⊙" if grouped_pin else "+")
             pin_btn.setToolTip(
@@ -1831,16 +1949,23 @@ class MainWindow(QMainWindow):
             self._group_name_labels[grp] = name_lbl
             self._group_count_labels[grp] = cnt_lbl
             self._group_pin_buttons[grp] = pin_btn
-            self._update_group_row_style(grp, is_checked)
+            self._group_counts_cache[grp] = cnt
+            self._group_pin_active_cache[grp] = grouped_pin
+            self._update_group_row_style(grp, is_checked, pinned=grouped_pin)
             self._groups_layout.insertWidget(self._groups_layout.count() - 1, btn)
 
     def _pin_group_for(self, group: str) -> AssetCategory | None:
         """Which asset class a group belongs to (deterministic canonical order)."""
         enabled = self._filter_state.enabled_categories
-        for cat in AssetCategory:
-            if cat in enabled and self._filter_state.pinned_groups.get(cat) == group:
-                return cat
-        present = {item.category for item in self._all_items if item.group == group}
+        pinned = self._filter_state.pinned_groups
+        if pinned:
+            for cat in AssetCategory:
+                if cat in enabled and pinned.get(cat) == group:
+                    return cat
+        if self._group_cats_source == (id(self._all_items), len(self._all_items)):
+            present = self._group_categories_cache.get(group) or set()
+        else:
+            present = {item.category for item in self._all_items if item.group == group}
         for cat in AssetCategory:
             if cat in enabled and cat in present:
                 return cat
@@ -1854,7 +1979,6 @@ class MainWindow(QMainWindow):
         if category is None:
             return
         toggle_pinned_group(self._filter_state, category, group)
-        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
         self._rebuild_group_checkboxes()
         self._apply_filters()
 
@@ -1905,20 +2029,27 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"{status} · {self._last_update_str}")
         self._refresh_session_state()
 
+    def _set_status_dot_style(self, style: str) -> None:
+        if style != self._status_dot_style:
+            self._status_dot_style = style
+            self._status_dot.setStyleSheet(style)
+
     def _on_snapshot(self, items: list[AssetItem], status: str) -> None:
         # Merge incoming items for enabled categories so hiding a category temporarily
         # preserves the others cleanly while keeping fresh updates.
         if items:
             items = self._session_freezer.apply(items, datetime.now(timezone.utc))
-            by_cat: dict[AssetCategory, list[AssetItem]] = {}
-            for it in items:
-                by_cat.setdefault(it.category, []).append(it)
-            kept = [it for it in self._all_items if it.category not in by_cat]
-            self._all_items = self._merge_dollar_volumes(kept + items)
+            if self._all_items:
+                incoming_cats = {it.category for it in items}
+                kept = [it for it in self._all_items if it.category not in incoming_cats]
+                merged_in = (kept + items) if kept else items
+            else:
+                merged_in = items
+            self._all_items = self._merge_dollar_volumes(merged_in)
             if self._vol_worker is not None:
                 self._vol_worker.submit_items(self._all_items)
         self._last_update_str = time.strftime("%H:%M:%S")
-        self._status_dot.setStyleSheet("color: #30cc5a; font-size: 9px;")
+        self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
         self.status_label.setText(f"{status} · {self._last_update_str}")
         self._refresh_session_state()
         self._rebuild_group_checkboxes()
@@ -1954,8 +2085,10 @@ class MainWindow(QMainWindow):
         is_warn = any(k in status.lower() for k in ("error", "rate", "cool", "warn"))
         if is_warn:
             self.canvas.set_loading(False)
-        self._status_dot.setStyleSheet(
-            f"color: {'#f63538' if is_warn else '#f59e0b'}; font-size: 9px;"
+        self._set_status_dot_style(
+            "color: #f63538; font-size: 9px;"
+            if is_warn
+            else "color: #f59e0b; font-size: 9px;"
         )
         self.status_label.setText(status)
         self.canvas.set_overlay_message(status)
@@ -2007,17 +2140,45 @@ class MainWindow(QMainWindow):
 
     def _update_fx_strength(self) -> None:
         tf = self._filter_state.timeframe
-        if self._has_active_fx_universe():
+        active_ccy = (self._filter_state.fx_currency or "").strip().upper()
+        active_fx = self._has_active_fx_universe()
+        if active_fx:
+            fx_sig = tuple(
+                (it.ticker, it.pct_for(tf))
+                for it in self._all_items
+                if it.category is AssetCategory.CURRENCIES
+            )
+            rank_key: tuple = (True, tf, fx_sig)
+        else:
+            rank_key = (False, tf)
+
+        if rank_key == self._fx_rank_key:
+            if active_ccy != self._fx_active_ccy_key:
+                self._fx_active_ccy_key = active_ccy
+                n_live = len(self._fx_ranking)
+                for idx in range(n_live):
+                    pill = self._fx_pills[idx]
+                    want_chk = active_ccy == pill.currency
+                    if pill.isChecked() != want_chk:
+                        pill.blockSignals(True)
+                        pill.setChecked(want_chk)
+                        pill.blockSignals(False)
+            return
+
+        self._fx_rank_key = rank_key
+        self._fx_active_ccy_key = active_ccy
+        if active_fx:
             ranking = compute_fx_strength(self._all_items, tf)
         else:
             ranking = []
         self._fx_ranking = ranking
         self._fx_has_data = bool(ranking)
-        self._fx_title_lbl.setText(f"FX · {tf.value}")
+        title_txt = f"FX · {tf.value}"
+        if self._fx_title_lbl.text() != title_txt:
+            self._fx_title_lbl.setText(title_txt)
 
         max_abs = max((abs(score) for _, score in ranking), default=0.0)
         is_flat = max_abs <= 1e-6
-        active_ccy = (self._filter_state.fx_currency or "").strip().upper()
         n = len(ranking)
 
         for idx, pill in enumerate(self._fx_pills):
@@ -2026,9 +2187,11 @@ class MainWindow(QMainWindow):
                 ratio = (abs(score) / max_abs) if not is_flat else 0.0
                 r, g, b = change_to_rgb(score, AssetCategory.CURRENCIES, tf)
                 pill.set_strength(ccy, score, ratio, QColor(r, g, b))
-                pill.blockSignals(True)
-                pill.setChecked(active_ccy == ccy)
-                pill.blockSignals(False)
+                want_chk = active_ccy == ccy
+                if pill.isChecked() != want_chk:
+                    pill.blockSignals(True)
+                    pill.setChecked(want_chk)
+                    pill.blockSignals(False)
                 full_name = G8_CURRENCY_NAMES.get(ccy, ccy)
                 if is_flat:
                     rank_lbl = "Flat (0.00%)"
@@ -2043,28 +2206,45 @@ class MainWindow(QMainWindow):
                     f"Avg {tf.value} vs G8 peers: {format_pct(score)}\n"
                     f"Click to isolate {ccy} forex pairs (click again to clear)"
                 )
-                pill.setVisible(True)
+                if not pill.isVisible():
+                    pill.setVisible(True)
             else:
-                pill.currency = ""
-                pill.blockSignals(True)
-                pill.setChecked(False)
-                pill.blockSignals(False)
-                pill.setVisible(False)
+                if pill.currency:
+                    pill.currency = ""
+                if pill.isChecked():
+                    pill.blockSignals(True)
+                    pill.setChecked(False)
+                    pill.blockSignals(False)
+                if pill.isVisible():
+                    pill.setVisible(False)
 
         self._update_responsive_chrome()
 
     def _update_movers(self, visible: list[AssetItem]) -> None:
-        gainers, losers = compute_top_movers(visible, self._filter_state.timeframe, n=5)
+        tf = self._filter_state.timeframe
+        gainers, losers = compute_top_movers(visible, tf, n=5)
         for kind, movers in (("gain", gainers), ("lose", losers)):
             btns = self._movers_rows[kind]
+            state = self._movers_btn_state[kind]
             tickers: list[str] = []
-            for btn, item in zip(btns, movers):
-                pct = item.pct_for(self._filter_state.timeframe)
-                btn.setText(f"{item.ticker}  {format_pct(pct)}")
-                btn.setVisible(True)
-                tickers.append(item.ticker)
-            for btn in btns[len(movers):]:
-                btn.setVisible(False)
+            n_movers = len(movers)
+            for idx, btn in enumerate(btns):
+                if idx < n_movers:
+                    item = movers[idx]
+                    pct = item.pct_for(tf)
+                    txt = f"{item.ticker}  {format_pct(pct)}"
+                    prev_vis, prev_txt = state[idx]
+                    if prev_txt != txt:
+                        btn.setText(txt)
+                    if not prev_vis:
+                        btn.setVisible(True)
+                    state[idx] = (True, txt)
+                    tickers.append(item.ticker)
+                else:
+                    prev_vis, prev_txt = state[idx]
+                    if prev_vis:
+                        btn.setVisible(False)
+                        state[idx] = (False, prev_txt)
             self._mover_tickers[kind] = tickers
 
     def _on_category_health(self, health: dict) -> None:
@@ -2091,7 +2271,6 @@ class MainWindow(QMainWindow):
 
     def _on_pin_toggled(self, category: AssetCategory, group: str) -> None:
         toggle_pinned_group(self._filter_state, category, group)
-        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
         self._rebuild_group_checkboxes()
         self._apply_filters()
 
@@ -2113,7 +2292,6 @@ class MainWindow(QMainWindow):
         else:
             self._filter_state.watchlist.add(item.id)
             self.status_label.setText(f"Starred {item.ticker}")
-        self.canvas.set_watchlist(self._filter_state.watchlist)
         self._apply_filters()
 
     def _drop_dead_pins(self) -> bool:
@@ -2150,7 +2328,6 @@ class MainWindow(QMainWindow):
     def _apply_filters(self) -> None:
         # Self-heal before filtering; only possible once real data has arrived.
         if self._drop_dead_pins():
-            self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
             self._rebuild_group_checkboxes()
         # Clear an active FX pill filter if Currencies is now hidden by MAP FILTER
         # or Watchlist only, so non-FX tiles aren't left unexpectedly blank.
@@ -2168,28 +2345,34 @@ class MainWindow(QMainWindow):
         elif self._all_items and not visible:
             empty_msg = "No matching assets for the current filter."
 
-        self.canvas.set_pinned_groups(self._filter_state.pinned_groups)
-        # Relative colouring needs the whole market for its sector baselines,
-        # not just the visible subset.
-        self.canvas.set_universe(self._all_items)
+        # Single batched canvas update: universe, pins, watchlist, color mode,
+        # and visible items are handed over together so _recompute() runs once.
+        tf = self._filter_state.timeframe
         self.canvas.set_data(
             visible,
             self._filter_state.size_mode,
-            self._filter_state.timeframe,
+            tf,
             empty_message=empty_msg,
             has_source_data=bool(self._all_items),
+            universe=self._all_items,
+            pinned_groups=self._filter_state.pinned_groups,
+            watchlist=self._filter_state.watchlist,
+            color_mode=self._filter_state.color_mode,
         )
         # After set_data, because the derived relative window is only known once
         # the canvas has recomputed. Labelling before this made the legend always
         # describe the previous render.
-        self._refresh_legend_labels(self._filter_state.timeframe)
+        self._refresh_legend_labels(tf)
 
-        gainers = sum(
-            1 for i in visible if (i.pct_for(self._filter_state.timeframe) or 0.0) > 0.0
-        )
-        losers = sum(
-            1 for i in visible if (i.pct_for(self._filter_state.timeframe) or 0.0) < 0.0
-        )
+        gainers = 0
+        losers = 0
+        for item in visible:
+            pct = item.pct_for(tf)
+            if pct:
+                if pct > 0.0:
+                    gainers += 1
+                elif pct < 0.0:
+                    losers += 1
         flat = len(visible) - gainers - losers
         has_bonds = AssetCategory.BONDS in self._filter_state.enabled_categories
         has_fx = AssetCategory.CURRENCIES in self._filter_state.enabled_categories
@@ -2215,9 +2398,13 @@ class MainWindow(QMainWindow):
             if self._filter_state.fx_currency
             else ""
         )
-        self.summary_label.setText(
-            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}{scale_note}{pin_note}{fx_note}"
+        summary_txt = (
+            f"Showing {len(visible)} / {len(self._all_items)}   ▲ {gainers}   ▼ {losers}   ● {flat}"
+            f"{scale_note}{pin_note}{fx_note}"
         )
+        if summary_txt != self._last_summary_text:
+            self._last_summary_text = summary_txt
+            self.summary_label.setText(summary_txt)
         self._update_movers(visible)
         self._update_fx_strength()
 
@@ -2226,10 +2413,11 @@ class MainWindow(QMainWindow):
 
     def _update_responsive_chrome(self) -> None:
         """Show/hide secondary topbar & bottombar elements based on map-column width."""
+        map_fs = bool(getattr(self, "_map_fullscreen", False))
         left_w = (
             self._sidebar_width
             if self._sidebar_pinned
-            else (0 if getattr(self, "_map_fullscreen", False) else self.collapsed_rail.width())
+            else (0 if map_fs else self.collapsed_rail.width())
         )
         bar_w = max(0, self.width() - left_w)
 
@@ -2237,29 +2425,55 @@ class MainWindow(QMainWindow):
             self._filter_state.color_mode is ColorMode.RELATIVE_SECTOR
             and bar_w >= 330
         )
-        self.color_mode_badge.setVisible(show_badge)
         # Account for the VS SECTOR pill (~84px with spacing) so left-side
         # controls shed earlier instead of overlapping at narrow widths.
         eff_w = bar_w - (88 if show_badge else 0)
 
-        self.pin_btn.setVisible(bar_w >= 230)
-        self._tb_sep_right.setVisible(bar_w >= 230)
-        self.search_input.setVisible(eff_w >= 375)
-        self._poll_island.setVisible(eff_w >= 455)
-        self.zoom_btn.setVisible(eff_w >= 535)
-        self._tb_sep_left.setVisible(eff_w >= 535)
-        self._status_dot.setVisible(eff_w >= 575)
-        self.status_label.setVisible(eff_w >= 645)
-        self._session_dot.setVisible(eff_w >= 775)
-        self.session_label.setVisible(eff_w >= 835)
-
-        self._legend.setVisible(bar_w >= 295)
-        self.summary_label.setVisible(bar_w >= 430)
-        self._fx_strip.setVisible(
-            self._fx_has_data
-            and not getattr(self, "_map_fullscreen", False)
-            and bar_w >= 680
+        vis = (
+            show_badge,
+            bar_w >= 230,
+            eff_w >= 375,
+            eff_w >= 455,
+            eff_w >= 535,
+            eff_w >= 575,
+            eff_w >= 645,
+            eff_w >= 775,
+            eff_w >= 835,
+            bar_w >= 295,
+            bar_w >= 430,
+            self._fx_has_data and not map_fs and bar_w >= 680,
         )
+        prev = self._chrome_vis_state
+        if vis == prev:
+            return
+        self._chrome_vis_state = vis
+
+        if prev is None or vis[0] != prev[0]:
+            self.color_mode_badge.setVisible(vis[0])
+        if prev is None or vis[1] != prev[1]:
+            self.pin_btn.setVisible(vis[1])
+            self._tb_sep_right.setVisible(vis[1])
+        if prev is None or vis[2] != prev[2]:
+            self.search_input.setVisible(vis[2])
+        if prev is None or vis[3] != prev[3]:
+            self._poll_island.setVisible(vis[3])
+        if prev is None or vis[4] != prev[4]:
+            self.zoom_btn.setVisible(vis[4])
+            self._tb_sep_left.setVisible(vis[4])
+        if prev is None or vis[5] != prev[5]:
+            self._status_dot.setVisible(vis[5])
+        if prev is None or vis[6] != prev[6]:
+            self.status_label.setVisible(vis[6])
+        if prev is None or vis[7] != prev[7]:
+            self._session_dot.setVisible(vis[7])
+        if prev is None or vis[8] != prev[8]:
+            self.session_label.setVisible(vis[8])
+        if prev is None or vis[9] != prev[9]:
+            self._legend.setVisible(vis[9])
+        if prev is None or vis[10] != prev[10]:
+            self.summary_label.setVisible(vis[10])
+        if prev is None or vis[11] != prev[11]:
+            self._fx_strip.setVisible(vis[11])
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)

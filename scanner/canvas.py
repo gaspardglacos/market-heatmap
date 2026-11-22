@@ -159,6 +159,8 @@ class TreemapCanvas(QWidget):
         *,
         universe: list[AssetItem] | None = None,
         pinned_groups: dict[AssetCategory, str] | None = None,
+        watchlist: set[str] | None = None,
+        color_mode: ColorMode | None = None,
     ) -> None:
         self._items = items
         self._size_mode = size_mode
@@ -167,6 +169,10 @@ class TreemapCanvas(QWidget):
             self._universe = universe
         if pinned_groups is not None:
             self._pinned_groups = dict(pinned_groups)
+        if watchlist is not None and watchlist != self._watchlist:
+            self._watchlist = set(watchlist)
+        if color_mode is not None:
+            self._color_mode = color_mode
         if empty_message is not None:
             self._status_overlay = empty_message
         if items or has_source_data:
