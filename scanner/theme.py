@@ -15,15 +15,26 @@ from scanner.models import AssetCategory, format_pct
 APP_ICON_ICO: Path = Path(__file__).resolve().parent / "assets" / "app_icon.ico"
 APP_ICON_PNG: Path = Path(__file__).resolve().parent / "assets" / "app_icon.png"
 
+_APP_ICON_CACHE: QIcon | None = None
+_SVG_PIXMAP_CACHE: dict[tuple[str, str, int, float], QPixmap] = {}
+_SVG_ICON_CACHE: dict[tuple[str, str, int, float], QIcon] = {}
+_CAPTION_ICON_CACHE: dict[tuple[str, int], QIcon] = {}
+
 
 def load_app_icon() -> QIcon:
-    """Load the multi-resolution Windows taskbar & window icon (ICO with PNG fallback)."""
+    """Load and cache the multi-resolution Windows taskbar & window icon."""
+    global _APP_ICON_CACHE
+    if _APP_ICON_CACHE is not None:
+        return _APP_ICON_CACHE
     if APP_ICON_ICO.is_file():
         icon = QIcon(str(APP_ICON_ICO))
         if not icon.isNull():
+            _APP_ICON_CACHE = icon
             return icon
     if APP_ICON_PNG.is_file():
-        return QIcon(str(APP_ICON_PNG))
+        icon = QIcon(str(APP_ICON_PNG))
+        _APP_ICON_CACHE = icon
+        return icon
     return QIcon()
 
 
@@ -33,6 +44,10 @@ def _make_svg_pixmap(
     size: int = 15,
     stroke_width: float = 1.7,
 ) -> QPixmap:
+    key = (paths_svg, color, size, stroke_width)
+    cached = _SVG_PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
         f'fill="none" stroke="{color}" stroke-width="{stroke_width}" '
@@ -46,6 +61,7 @@ def _make_svg_pixmap(
     painter = QPainter(pm)
     renderer.render(painter, QRectF(0, 0, size, size))
     painter.end()
+    _SVG_PIXMAP_CACHE[key] = pm
     return pm
 
 
@@ -55,12 +71,22 @@ def _make_svg_icon(
     size: int = 15,
     stroke_width: float = 1.7,
 ) -> QIcon:
-    """Render a precision stroke SVG into a HiDPI QIcon."""
-    return QIcon(_make_svg_pixmap(paths_svg, color=color, size=size, stroke_width=stroke_width))
+    """Render and cache a precision stroke SVG into a HiDPI QIcon."""
+    key = (paths_svg, color, size, stroke_width)
+    cached = _SVG_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    icon = QIcon(_make_svg_pixmap(paths_svg, color=color, size=size, stroke_width=stroke_width))
+    _SVG_ICON_CACHE[key] = icon
+    return icon
 
 
 def _make_caption_icon(paths_svg: str, size: int = 14) -> QIcon:
     """Native Windows-style caption button icon with crisp normal & bright hover states."""
+    key = (paths_svg, size)
+    cached = _CAPTION_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
     icon = QIcon()
     icon.addPixmap(
         _make_svg_pixmap(paths_svg, color="#d0d5df", size=size, stroke_width=2.1),
@@ -70,6 +96,7 @@ def _make_caption_icon(paths_svg: str, size: int = 14) -> QIcon:
         _make_svg_pixmap(paths_svg, color="#ffffff", size=size, stroke_width=2.1),
         QIcon.Mode.Active,
     )
+    _CAPTION_ICON_CACHE[key] = icon
     return icon
 
 
@@ -808,10 +835,15 @@ QToolTip {
 """
 
 
-def _build_stylesheet() -> str:
-    """Resolve the active UI font family so Qt never falls back to a condensed font."""
-    return DARK_STYLESHEET.replace("__UI_FONT__", _ui_font_family())
+_STYLESHEET_CACHE: str | None = None
 
+
+def _build_stylesheet() -> str:
+    """Resolve and cache the active UI font family so Qt never falls back to a condensed font."""
+    global _STYLESHEET_CACHE
+    if _STYLESHEET_CACHE is None:
+        _STYLESHEET_CACHE = DARK_STYLESHEET.replace("__UI_FONT__", _ui_font_family())
+    return _STYLESHEET_CACHE
 
 
 # Pre-cached font pools and reusable colors/pens for >60fps TreemapCanvas painting
@@ -820,6 +852,10 @@ _FONT_PCT: dict[int, QFont] = {}
 _FONT_PRICE: dict[int, QFont] = {}
 _FM_TICKER: dict[int, QFontMetrics] = {}
 _FM_PCT: dict[int, QFontMetrics] = {}
+_FONT_CAT_HDR: dict[int, tuple[QFont, QFontMetrics]] = {}
+_FONT_GRP_HDR: dict[int, tuple[QFont, QFontMetrics]] = {}
+_FIT_TICKER_CACHE: dict[tuple[str, int, int], tuple[QFont, str]] = {}
+_QCOLOR_CACHE: dict[tuple[int, int, int], QColor] = {}
 
 _CLR_BG = QColor("#1c1f26")
 _CLR_CAT_BG = QColor("#1c1f26")
@@ -864,19 +900,33 @@ def _get_ticker_font(pt: int) -> tuple[QFont, QFontMetrics]:
 
 def _fit_ticker_font(ticker: str, max_pt: int, avail_w: float) -> tuple[QFont, str]:
     """Fit 6-char tickers (forex/crypto) by stepping down font size before eliding."""
+    iw = int(avail_w)
+    key = (ticker, max_pt, iw)
+    cached = _FIT_TICKER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     font, fm = _get_ticker_font(max_pt)
     adv = fm.horizontalAdvance(ticker)
     if adv <= avail_w:
-        return font, ticker
-    if max_pt > 7 and adv > 0:
-        pt = max(7, min(max_pt - 1, int(max_pt * avail_w / adv)))
-        font, fm = _get_ticker_font(pt)
-        while pt > 7 and fm.horizontalAdvance(ticker) > avail_w:
-            pt -= 1
+        res = (font, ticker)
+    else:
+        res = None
+        if max_pt > 7 and adv > 0:
+            pt = max(7, min(max_pt - 1, int(max_pt * avail_w / adv)))
             font, fm = _get_ticker_font(pt)
-        if fm.horizontalAdvance(ticker) <= avail_w:
-            return font, ticker
-    return font, fm.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, int(avail_w)))
+            while pt > 7 and fm.horizontalAdvance(ticker) > avail_w:
+                pt -= 1
+                font, fm = _get_ticker_font(pt)
+            if fm.horizontalAdvance(ticker) <= avail_w:
+                res = (font, ticker)
+        if res is None:
+            res = (font, fm.elidedText(ticker, Qt.TextElideMode.ElideRight, max(4, iw)))
+
+    if len(_FIT_TICKER_CACHE) >= 4096:
+        _FIT_TICKER_CACHE.clear()
+    _FIT_TICKER_CACHE[key] = res
+    return res
 
 
 def _get_pct_font(pt: int) -> QFont:
@@ -893,5 +943,36 @@ def _get_price_font(pt: int) -> QFont:
         f = QFont(_ui_font_family(), pt)
         _FONT_PRICE[pt] = f
     return f
+
+
+def _get_cat_header_font(pt: int) -> tuple[QFont, QFontMetrics]:
+    entry = _FONT_CAT_HDR.get(pt)
+    if entry is None:
+        f = QFont(_get_pct_font(pt))
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.0)
+        entry = (f, QFontMetrics(f))
+        _FONT_CAT_HDR[pt] = entry
+    return entry
+
+
+def _get_grp_header_font(pt: int) -> tuple[QFont, QFontMetrics]:
+    entry = _FONT_GRP_HDR.get(pt)
+    if entry is None:
+        f = QFont(_get_pct_font(pt))
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
+        entry = (f, QFontMetrics(f))
+        _FONT_GRP_HDR[pt] = entry
+    return entry
+
+
+def _get_qcolor(r: int, g: int, b: int) -> QColor:
+    key = (r, g, b)
+    c = _QCOLOR_CACHE.get(key)
+    if c is None:
+        if len(_QCOLOR_CACHE) >= 1024:
+            _QCOLOR_CACHE.clear()
+        c = QColor(r, g, b)
+        _QCOLOR_CACHE[key] = c
+    return c
 
 
