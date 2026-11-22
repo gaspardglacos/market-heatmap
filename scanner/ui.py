@@ -77,6 +77,7 @@ from scanner.session import (
 from scanner.te_client import TradingEconomicsClient
 from scanner.treemap import Rect, TileBox, TreemapLayout, compute_treemap
 from scanner.volume_client import fetch_dollar_volumes
+from scanner.win_native import apply_dwm_to_widget
 
 def _make_svg_pixmap(
     paths_svg: str,
@@ -312,6 +313,10 @@ QMainWindow, QFrame#root, QWidget#rightCol {
 
 QFrame#root {
     border: 1px solid #2c313d;
+}
+
+QFrame#root[dwmRounded="true"] {
+    border: none;
 }
 
 QFrame#rootFullscreen {
@@ -3261,15 +3266,45 @@ class MainWindow(QMainWindow):
 
     _EDGE_MARGIN = 6
 
+    def _sync_native_window_chrome(self) -> None:
+        """Apply native Windows 11 rounded corners & drop shadow when unmaximized."""
+        want_rounded = (
+            not self.isMaximized()
+            and not self.isFullScreen()
+            and not getattr(self, "_map_fullscreen", False)
+        )
+        dwm_rounded = apply_dwm_to_widget(self, rounded=want_rounded)
+        root = self.centralWidget()
+        if root is not None and bool(root.property("dwmRounded")) != dwm_rounded:
+            root.setProperty("dwmRounded", dwm_rounded)
+            root.style().unpolish(root)
+            root.style().polish(root)
+
+    def _sync_max_button_icon(self) -> None:
+        if self.isMaximized():
+            self.max_btn.setIcon(_make_caption_icon(SVG_WIN_RESTORE, size=14))
+            self.max_btn.setToolTip("Restore down")
+        else:
+            self.max_btn.setIcon(_make_caption_icon(SVG_WIN_MAX, size=14))
+            self.max_btn.setToolTip("Maximize")
+
     def _toggle_maximized(self) -> None:
         if self.isMaximized():
             self.showNormal()
-            self.max_btn.setIcon(_make_caption_icon(SVG_WIN_MAX, size=14))
-            self.max_btn.setToolTip("Maximize")
         else:
             self.showMaximized()
-            self.max_btn.setIcon(_make_caption_icon(SVG_WIN_RESTORE, size=14))
-            self.max_btn.setToolTip("Restore down")
+        self._sync_max_button_icon()
+        self._sync_native_window_chrome()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._sync_native_window_chrome()
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_max_button_icon()
+            self._sync_native_window_chrome()
 
     def _edge_at(self, pos: QPoint) -> Qt.Edge | None:
         """Return the resize edge(s) under a local position, None inside the body."""
@@ -3561,6 +3596,7 @@ class MainWindow(QMainWindow):
         self.fullscreen_btn.setIcon(_make_svg_icon(SVG_COLLAPSE, color="#8c92a0", size=14))
         self.fullscreen_btn.setToolTip("Exit fullscreen (Esc)")
         self.showFullScreen()
+        self._sync_native_window_chrome()
         self.canvas.reset_zoom()
 
     def _exit_map_fullscreen(self) -> None:
@@ -3587,6 +3623,7 @@ class MainWindow(QMainWindow):
             self.collapsed_rail.show()
         self.fullscreen_btn.setIcon(_make_svg_icon(SVG_EXPAND, color="#8c92a0", size=14))
         self.fullscreen_btn.setToolTip("Fullscreen map (F11)")
+        self._sync_native_window_chrome()
         self._update_responsive_chrome()
 
     def _set_size_mode(self, mode: SizeMode) -> None:
