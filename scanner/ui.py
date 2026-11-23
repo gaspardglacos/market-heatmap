@@ -196,7 +196,7 @@ class MainWindow(QMainWindow):
         session_clock: SessionClock | None = None,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Obscura Market Scanner — Trading Economics")
+        self.setWindowTitle("Obscura Market Scanner")
         app_icon = load_app_icon()
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
@@ -332,12 +332,14 @@ class MainWindow(QMainWindow):
             self._ext_worker.start()
 
             self._intl_worker = IntlStocksWorker(
-                poll_interval=max(15.0, self._current_poll_interval)
+                poll_interval=max(10.0, self._current_poll_interval)
             )
             self._intl_worker.snapshot_ready.connect(self._on_snapshot)
+            self._intl_worker.heartbeat_ready.connect(self._on_heartbeat)
             self._intl_worker.category_health_ready.connect(self._on_category_health)
             if verbose:
                 self._intl_worker.snapshot_ready.connect(self._verbose_snapshot)
+                self._intl_worker.heartbeat_ready.connect(self._verbose_status)
             if restored_categories is not None:
                 self._intl_worker.set_enabled_categories(restored_categories)
             self._intl_worker.start()
@@ -2071,11 +2073,22 @@ class MainWindow(QMainWindow):
         self._filter_state.enabled_categories = enabled
         if AssetCategory.CURRENCIES not in enabled and self._filter_state.fx_currency:
             self._filter_state.fx_currency = None
+        # Drop cached health for newly disabled categories so re-enabling shows
+        # stale until the feed reconnects instead of flashing stale green.
+        for cat in list(self._category_health):
+            if cat not in enabled:
+                self._category_health.pop(cat, None)
         if self._worker is not None:
             self._worker.set_enabled_categories(enabled)
         if self._intl_worker is not None:
             self._intl_worker.set_enabled_categories(enabled)
         self._refresh_category_dots()
+        cur_status = self.status_label.text()
+        if cur_status.startswith("LIVE ·"):
+            base_status = cur_status.rsplit(" · ", 1)[0]
+            self.status_label.setText(
+                f"{self._format_live_status(base_status)} · {self._last_update_str}"
+            )
         self._rebuild_group_checkboxes()
         self._apply_filters()
 
@@ -2412,7 +2425,7 @@ class MainWindow(QMainWindow):
         if state is SessionState.OPEN:
             self.canvas.set_session_note("")
             self.session_label.setToolTip(
-                "US regular session is open — all stocks update live."
+                "US regular session is open — US Stocks update live."
             )
         elif in_ext and live:
             self.canvas.set_session_note(
@@ -2437,14 +2450,28 @@ class MainWindow(QMainWindow):
         if not self._restoring_state:
             self._reapply_session_items()
 
+    def _enabled_item_count(self) -> int:
+        enabled = self._filter_state.enabled_categories
+        if not enabled or not self._all_items:
+            return 0
+        return sum(1 for it in self._all_items if it.category in enabled)
+
     def _format_live_status(self, status: str) -> str:
-        if status.startswith("LIVE ·") and self._all_items:
-            return f"LIVE · {len(self._all_items)} assets"
+        if status.startswith("LIVE ·"):
+            enabled_count = self._enabled_item_count()
+            if enabled_count > 0:
+                suffix = ""
+                paren = status.find(" (")
+                if paren >= 0:
+                    suffix = status[paren:]
+                return f"LIVE · {enabled_count} assets{suffix}"
         return status
 
     def _on_heartbeat(self, status: str) -> None:
         """Fast path when a poll tick confirmed zero price/pct changes across all feeds."""
         self._last_update_str = time.strftime("%H:%M:%S")
+        if self._enabled_item_count() > 0:
+            self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
         self.status_label.setText(f"{self._format_live_status(status)} · {self._last_update_str}")
         self._refresh_session_state()
 
@@ -2471,7 +2498,10 @@ class MainWindow(QMainWindow):
             if self._ext_worker is not None:
                 self._ext_worker.submit_items(self._raw_items)
         self._last_update_str = time.strftime("%H:%M:%S")
-        self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
+        if items or self._enabled_item_count() > 0:
+            self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
+        else:
+            self._set_status_dot_style("color: #6b7280; font-size: 9px;")
         self.status_label.setText(f"{self._format_live_status(status)} · {self._last_update_str}")
         self._refresh_session_state()
         self._rebuild_group_checkboxes()
@@ -2502,6 +2532,11 @@ class MainWindow(QMainWindow):
 
     def _on_status(self, status: str) -> None:
         is_warn = any(k in status.lower() for k in ("error", "rate", "cool", "warn"))
+        has_live = self._enabled_item_count() > 0
+        if has_live and not is_warn:
+            # Don't let a slower worker's startup banner ("Connecting...") overwrite
+            # an already-live heatmap (e.g. EU/Asia loaded in 0.4s before TE finishes).
+            return
         if is_warn:
             self.canvas.set_loading(False)
         self._set_status_dot_style(
@@ -2510,7 +2545,8 @@ class MainWindow(QMainWindow):
             else "color: #f59e0b; font-size: 9px;"
         )
         self.status_label.setText(status)
-        self.canvas.set_overlay_message(status)
+        if not has_live:
+            self.canvas.set_overlay_message(status)
 
     def _verbose_status(self, status: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] [status] {status}", flush=True)
@@ -2814,10 +2850,12 @@ class MainWindow(QMainWindow):
             scale_note = ""
         pin_note = ""
         if self._filter_state.pinned_groups:
+            cat_order = {c: idx for idx, c in enumerate(AssetCategory)}
             names = ", ".join(
                 f"{g} ({c.display_name})"
                 for c, g in sorted(
-                    self._filter_state.pinned_groups.items(), key=lambda kv: kv[0].value
+                    self._filter_state.pinned_groups.items(),
+                    key=lambda kv: cat_order.get(kv[0], 99),
                 )
             )
             pin_note = f"  |  Pinned: {names}"

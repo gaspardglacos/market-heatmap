@@ -2224,10 +2224,30 @@ class TradingEconomicsClient:
         if not te_enabled:
             return PollResult([], "No categories selected")
 
+        def _fill_te_health(
+            target: dict[AssetCategory, CategoryHealth],
+            *,
+            ok: bool = False,
+            stale: bool = False,
+            rate_limited_status: int | None = None,
+            note: str = "",
+        ) -> dict[AssetCategory, CategoryHealth]:
+            for c in te_enabled:
+                if c not in target:
+                    target[c] = CategoryHealth(
+                        category=c,
+                        ok=ok,
+                        stale=stale,
+                        rate_limited_status=rate_limited_status,
+                        note=note,
+                    )
+            return target
+
         now = time.perf_counter()
         if now < self.backoff_until:
             rem = self.backoff_until - now
-            return PollResult([], f"Rate-limit cooldown ({rem:.0f}s remaining)")
+            msg = f"Rate-limit cooldown ({rem:.0f}s remaining)"
+            return PollResult([], msg, _fill_te_health({}, ok=True, stale=True, note=msg))
 
         if not self.is_alive():
             await self.close()
@@ -2296,7 +2316,8 @@ class TradingEconomicsClient:
             except Exception as exc:
                 await new_client.close()
                 delay = self._trigger_backoff()
-                return PollResult([], f"Recycle failed ({exc}); backing off {delay:.0f}s")
+                msg = f"Recycle failed ({exc}); backing off {delay:.0f}s"
+                return PollResult([], msg, _fill_te_health({}, ok=False, note=msg))
 
         ordered_cats = [c for c in AssetCategory if c in te_enabled]
         health: dict[AssetCategory, CategoryHealth] = {}
@@ -2378,8 +2399,9 @@ class TradingEconomicsClient:
                         health[cat] = CategoryHealth(cat, ok=False, note=f"load error: {exc}")
             if rate_limited:
                 delay = self._trigger_backoff()
+                msg = f"Rate limited while opening tabs; cooling down {delay:.0f}s"
                 return PollResult(
-                    [], f"Rate limited while opening tabs; cooling down {delay:.0f}s", health
+                    [], msg, _fill_te_health(health, ok=False, rate_limited_status=403, note=msg)
                 )
 
         # Phase A2: detect rate-limits & renew stale/aged tabs concurrently
@@ -2396,8 +2418,11 @@ class TradingEconomicsClient:
                 self.tabs.pop(cat, None)
                 await self._close_tab(tab)
                 delay = self._trigger_backoff()
+                msg = f"HTTP {status} on {cat.display_name}; cooling down {delay:.0f}s"
                 return PollResult(
-                    [], f"HTTP {status} on {cat.value}; cooling down {delay:.0f}s", health
+                    [],
+                    msg,
+                    _fill_te_health(health, ok=False, rate_limited_status=status, note=msg),
                 )
 
             stale = (now - tab.last_heartbeat_at) >= self.stale_seconds and tab.io_heartbeats > 0
@@ -2424,8 +2449,11 @@ class TradingEconomicsClient:
                 if exc is not None:
                     if "403" in str(exc) or "429" in str(exc) or "503" in str(exc):
                         delay = self._trigger_backoff()
+                        msg = f"HTTP rate limit during renewal ({delay:.0f}s)"
                         return PollResult(
-                            [], f"HTTP rate limit during renewal ({delay:.0f}s)", health
+                            [],
+                            msg,
+                            _fill_te_health(health, ok=False, rate_limited_status=403, note=msg),
                         )
                     tab.next_refresh_at = time.perf_counter() + 60.0
                 ready[cat] = tab

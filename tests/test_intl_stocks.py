@@ -74,7 +74,7 @@ def test_fetch_intl_stocks_normalizes_gbp_pence_fx_usd_mcap_and_anchors():
             return self._payload
 
     class _FakeYfData:
-        def get(self, url: str, params: dict) -> _FakeResp:
+        def get(self, url: str, params: dict, timeout: float = 10.0) -> _FakeResp:
             return _FakeResp(
                 {
                     "quoteResponse": {
@@ -87,15 +87,18 @@ def test_fetch_intl_stocks_normalizes_gbp_pence_fx_usd_mcap_and_anchors():
                                 "regularMarketChange": 50.0,
                                 "regularMarketChangePercent": 0.37,
                                 "regularMarketVolume": 1_000_000,
+                                "averageDailyVolume10Day": 2_000_000,
                                 "marketCap": 200_000_000_000,
                             },
+                            # Holiday zero intraday volume -> must fall back to averageDailyVolume10Day
                             {
                                 "symbol": "ASML.AS",
                                 "currency": "EUR",
                                 "regularMarketPrice": 1200.0,
                                 "regularMarketChange": 24.0,
                                 "regularMarketChangePercent": 2.04,
-                                "regularMarketVolume": 500_000,
+                                "regularMarketVolume": 0,
+                                "averageDailyVolume10Day": 500_000,
                                 "marketCap": 450_000_000_000,
                             },
                             {
@@ -116,11 +119,11 @@ def test_fetch_intl_stocks_normalizes_gbp_pence_fx_usd_mcap_and_anchors():
                                 "regularMarketVolume": 20_000_000,
                                 "marketCap": 40_000_000_000_000,
                             },
-                            # Live FX rates
+                            # Live FX rates: direct (GBPUSD=X, EURUSD=X) + inverted USDxxx (TWD=X, JPY=X)
                             {"symbol": "GBPUSD=X", "regularMarketPrice": 1.30},
                             {"symbol": "EURUSD=X", "regularMarketPrice": 1.10},
-                            {"symbol": "TWDUSD=X", "regularMarketPrice": 0.030},
-                            {"symbol": "JPYUSD=X", "regularMarketPrice": 0.0065},
+                            {"symbol": "TWD=X", "regularMarketPrice": 33.3333333333},
+                            {"symbol": "JPY=X", "regularMarketPrice": 153.846153846},
                         ]
                     }
                 }
@@ -184,3 +187,66 @@ def test_compute_history_anchors_picks_exact_cutoffs():
     assert anc.close_ytd == 115.0
     assert anc.close_1m == 140.0
     assert anc.close_1w == 150.0
+
+
+def test_atomic_category_batch_failure_drops_only_failed_category():
+    """If one category's HTTP batch fails, only that category is omitted (never
+    partial stocks that would overwrite cached items or delete country pins)."""
+    specs = [
+        IntlStockSpec(AssetCategory.EU_STOCKS, "Benelux", "ASML.AS", "ASML", "ASML", "Semis"),
+        IntlStockSpec(AssetCategory.ASIA_STOCKS, "Taiwan", "2330.TW", "TSMC", "TSMC (2330.TW)", "Semis"),
+        IntlStockSpec(AssetCategory.ASIA_STOCKS, "India", "RELIANCE.NS", "RELIANCE", "Reliance", "Conglomerate"),
+    ]
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FailAsiaYfData:
+        def get(self, url: str, params: dict, timeout: float = 10.0) -> _FakeResp:
+            if "2330.TW" in params["symbols"]:
+                return _FakeResp(503, {})
+            return _FakeResp(
+                200,
+                {
+                    "quoteResponse": {
+                        "result": [
+                            {
+                                "symbol": "ASML.AS",
+                                "currency": "EUR",
+                                "regularMarketPrice": 1200.0,
+                                "regularMarketChange": 10.0,
+                                "regularMarketChangePercent": 0.84,
+                                "regularMarketVolume": 100_000,
+                                "marketCap": 450e9,
+                            },
+                            {"symbol": "EURUSD=X", "regularMarketPrice": 1.10},
+                        ]
+                    }
+                },
+            )
+
+    items = fetch_intl_stocks_quotes(specs, yf_data=_FailAsiaYfData())
+    assert [it.id for it in items] == ["EU Stocks:ASML"]
+
+
+def test_fetch_intl_history_anchors_handles_single_symbol_multiindex_dataframe():
+    """yfinance 1.5+ returns a 1-column DataFrame for df['Close'] even with 1 symbol."""
+    import pandas as pd
+    from scanner.intl_stocks import fetch_intl_history_anchors
+
+    idx = pd.to_datetime(["2025-11-20", "2025-12-30", "2026-10-20", "2026-11-13", "2026-11-20"])
+    cols = pd.MultiIndex.from_product([["Close"], ["ASML.AS"]], names=["Price", "Ticker"])
+    df = pd.DataFrame([[900.0], [1000.0], [1100.0], [1150.0], [1200.0]], index=idx, columns=cols)
+
+    spec = IntlStockSpec(AssetCategory.EU_STOCKS, "Benelux", "ASML.AS", "ASML", "ASML", "Semis")
+    anchors = fetch_intl_history_anchors(
+        [spec], download_fn=lambda *a, **kw: df, today=date(2026, 11, 23)
+    )
+    assert "ASML.AS" in anchors
+    assert anchors["ASML.AS"].close_ytd == 1000.0
+    assert anchors["ASML.AS"].close_1w == 1150.0

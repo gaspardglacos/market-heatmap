@@ -39,24 +39,32 @@ _QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
 _QUOTE_FIELDS = (
     "symbol,currency,marketState,"
     "regularMarketPrice,regularMarketChange,regularMarketChangePercent,"
-    "regularMarketVolume,marketCap"
+    "regularMarketVolume,averageDailyVolume10Day,marketCap"
 )
 
 # Yahoo Finance FX tickers to convert native equity currencies to USD.
-_FX_TO_USD_SYMBOLS: dict[str, str] = {
-    "EUR": "EURUSD=X",
-    "GBP": "GBPUSD=X",
-    "CHF": "CHFUSD=X",
-    "DKK": "DKKUSD=X",
-    "SEK": "SEKUSD=X",
-    "NOK": "NOKUSD=X",
-    "JPY": "JPYUSD=X",
-    "HKD": "HKDUSD=X",
-    "TWD": "TWDUSD=X",
-    "KRW": "KRWUSD=X",
-    "INR": "INRUSD=X",
-    "AUD": "AUDUSD=X",
-    "SGD": "SGDUSD=X",
+# Each entry maps currency -> (yahoo_symbol, invert). Using USD-base pairs
+# (e.g. KRW=X = 1347.48, JPY=X = 159.06) avoids Yahoo's 4-decimal truncation
+# on tiny inverse quotes (KRWUSD=X = 0.0007 -> ~6% error).
+_FX_SPECS: dict[str, tuple[str, bool]] = {
+    "EUR": ("EURUSD=X", False),
+    "GBP": ("GBPUSD=X", False),
+    "AUD": ("AUDUSD=X", False),
+    "CHF": ("CHF=X", True),
+    "DKK": ("DKK=X", True),
+    "SEK": ("SEK=X", True),
+    "NOK": ("NOK=X", True),
+    "JPY": ("JPY=X", True),
+    "HKD": ("HKD=X", True),
+    "TWD": ("TWD=X", True),
+    "KRW": ("KRW=X", True),
+    "INR": ("INR=X", True),
+    "SGD": ("SGD=X", True),
+}
+
+_CATEGORY_FX_CURRENCIES: dict[AssetCategory, tuple[str, ...]] = {
+    AssetCategory.EU_STOCKS: ("EUR", "GBP", "CHF", "DKK", "SEK", "NOK"),
+    AssetCategory.ASIA_STOCKS: ("JPY", "HKD", "TWD", "KRW", "INR", "AUD", "SGD"),
 }
 
 # Conservative fallback rates used only if a live FX ticker temporarily omits a quote.
@@ -191,7 +199,7 @@ _EU_RAW: dict[str, tuple[tuple[str, str, str, str], ...]] = {
         ("III.L", "III", "3i Group", "Private Equity"),
     ),
     "Switzerland": (
-        ("RO.SW", "ROG", "Roche", "Pharma"),
+        ("ROP.SW", "ROG", "Roche", "Pharma"),
         ("NESN.SW", "NESN", "Nestlé", "Consumer"),
         ("NOVN.SW", "NOVN", "Novartis", "Pharma"),
         ("ABBN.SW", "ABBN", "ABB", "Industrials"),
@@ -275,7 +283,7 @@ _ASIA_RAW: dict[str, tuple[tuple[str, str, str, str], ...]] = {
         ("8411.T", "MIZUHO", "Mizuho Financial (8411.T)", "Banks"),
         ("9432.T", "NTT", "NTT (9432.T)", "Telecom"),
         ("4063.T", "SHINET", "Shin-Etsu Chemical (4063.T)", "Materials"),
-        ("7974.T", "NTDOY", "Nintendo (7974.T)", "Gaming"),
+        ("7974.T", "NINTENDO", "Nintendo (7974.T)", "Gaming"),
         ("7011.T", "MHI", "Mitsubishi Heavy (7011.T)", "Defense"),
         ("4519.T", "CHUGAI", "Chugai Pharma (4519.T)", "Pharma"),
         ("8001.T", "ITOCHU", "ITOCHU (8001.T)", "Trading"),
@@ -361,10 +369,10 @@ _ASIA_RAW: dict[str, tuple[tuple[str, str, str, str], ...]] = {
         ("MQG.AX", "MQG", "Macquarie Group", "Financials"),
         ("FMG.AX", "FMG", "Fortescue", "Mining"),
         ("WDS.AX", "WDS", "Woodside Energy", "Energy"),
-        ("D05.SI", "DBS", "DBS Group", "Banks"),
-        ("O39.SI", "OCBC", "OCBC Bank", "Banks"),
-        ("U11.SI", "UOB", "UOB", "Banks"),
-        ("Z74.SI", "SINGTEL", "Singtel", "Telecom"),
+        ("D05.SI", "DBS", "DBS Group (D05.SI)", "Banks"),
+        ("O39.SI", "OCBC", "OCBC Bank (O39.SI)", "Banks"),
+        ("U11.SI", "UOB", "UOB (U11.SI)", "Banks"),
+        ("Z74.SI", "SINGTEL", "Singtel (Z74.SI)", "Telecom"),
     ),
 }
 
@@ -422,7 +430,9 @@ def compute_history_anchors_from_series(
     if not pts:
         return HistoryAnchors()
     pts.sort(key=lambda pair: pair[0])
-    ref_day = today if today is not None else pts[-1][0]
+    # Use max(date.today(), pts[-1][0]) so on Jan 2 before Yahoo appends the
+    # first bar of the new year, YTD still anchors to Dec 31 of the prior year.
+    ref_day = today if today is not None else max(date.today(), pts[-1][0])
 
     def last_on_or_before(cutoff: date) -> float | None:
         chosen: float | None = None
@@ -481,11 +491,14 @@ def fetch_intl_history_anchors(
         return {}
 
     close_df = df["Close"]
-    single = len(symbols) == 1
+    is_frame = hasattr(close_df, "columns")
     out: dict[str, HistoryAnchors] = {}
     for sym in symbols:
         try:
-            series = close_df if single else close_df[sym]
+            series = close_df[sym] if is_frame else close_df
+            # Defensive: if yfinance still returns a 1-col DataFrame, squeeze to Series.
+            if hasattr(series, "columns"):
+                series = series.iloc[:, 0]
             clean = series.dropna()
         except Exception:
             continue
@@ -510,113 +523,148 @@ def fetch_intl_stocks_quotes(
     anchors: Mapping[str, HistoryAnchors] | None = None,
     yf_data: Any = None,
     chunk_size: int = 180,
+    timeout: float = 10.0,
 ) -> list[AssetItem]:
-    """Fetch live EU & Asia stock quotes plus USD FX rates in ~2 batch requests.
+    """Fetch live EU & Asia stock quotes plus USD FX rates atomically per category.
 
-    Converts ``market_cap`` and ``dollar_volume`` into USD using live FX quotes
-    fetched in the same round-trip, normalizes London ``GBp`` (pence) display
-    prices to ``GBP``, and derives live ``1W / 1M / YTD / YoY`` from cached
-    ``anchors`` when available.
+    Each category (EU = 114 stocks + 6 FX; Asia = 96 stocks + 7 FX) is queried
+    in its own atomic batch so a transient error on one batch never returns a
+    partial category (which would drop missing groups/pins) and only needed FX
+    pairs are requested. Converts ``market_cap`` and ``dollar_volume`` into USD
+    using full-precision FX quotes, normalizes London ``GBp``/``GBX`` pence to
+    ``GBP``, falls back to ``averageDailyVolume10Day`` when a holiday/pre-open
+    reports 0 intraday volume, and computes live ``1W / 1M / YTD / YoY`` from
+    cached ``anchors``.
     """
     spec_list = list(specs)
     if not spec_list:
         return []
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
     if yf_data is None:
         if yf is None:
             return []
-        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
         yf_data = yf.data.YfData()
 
-    stock_syms = [s.yf_symbol for s in spec_list]
-    fx_syms = list(_FX_TO_USD_SYMBOLS.values())
-    all_syms = stock_syms + fx_syms
+    # Group specs by category so each category batch succeeds or fails atomically.
+    by_cat: dict[AssetCategory, list[IntlStockSpec]] = {}
+    for s in spec_list:
+        by_cat.setdefault(s.category, []).append(s)
+
     step = max(1, int(chunk_size))
-
-    raw_quotes: dict[str, dict[str, Any]] = {}
-    for i in range(0, len(all_syms), step):
-        chunk = all_syms[i : i + step]
-        try:
-            resp = yf_data.get(
-                _QUOTE_URL,
-                params={"symbols": ",".join(chunk), "fields": _QUOTE_FIELDS},
-            )
-            if getattr(resp, "status_code", 200) != 200:
-                continue
-            payload = resp.json()
-        except Exception:
-            continue
-        for q in (payload.get("quoteResponse") or {}).get("result") or []:
-            sym = str(q.get("symbol") or "").strip()
-            if sym:
-                raw_quotes[sym] = q
-
-    # Resolve live currency -> USD multipliers (fallback to static table if omitted).
-    usd_rates: dict[str, float] = dict(_FALLBACK_USD_RATES)
-    for ccy, fx_sym in _FX_TO_USD_SYMBOLS.items():
-        fx_q = raw_quotes.get(fx_sym)
-        if fx_q is not None:
-            rate = _clean_positive(fx_q.get("regularMarketPrice"))
-            if rate is not None:
-                usd_rates[ccy] = rate
-
     anchor_map = anchors or {}
     items: list[AssetItem] = []
-    for spec in spec_list:
-        q = raw_quotes.get(spec.yf_symbol)
-        if q is None:
+
+    for cat, cat_specs in by_cat.items():
+        fx_ccys = _CATEGORY_FX_CURRENCIES.get(cat, tuple(_FX_SPECS.keys()))
+        fx_syms = [_FX_SPECS[c][0] for c in fx_ccys if c in _FX_SPECS]
+        all_syms = [s.yf_symbol for s in cat_specs] + fx_syms
+
+        raw_quotes: dict[str, dict[str, Any]] = {}
+        cat_ok = True
+        for i in range(0, len(all_syms), step):
+            chunk = all_syms[i : i + step]
+            try:
+                try:
+                    resp = yf_data.get(
+                        _QUOTE_URL,
+                        params={"symbols": ",".join(chunk), "fields": _QUOTE_FIELDS},
+                        timeout=timeout,
+                    )
+                except TypeError:
+                    # Test doubles with get(url, params) signature without timeout kwarg.
+                    resp = yf_data.get(
+                        _QUOTE_URL,
+                        params={"symbols": ",".join(chunk), "fields": _QUOTE_FIELDS},
+                    )
+                if getattr(resp, "status_code", 200) != 200:
+                    cat_ok = False
+                    break
+                payload = resp.json()
+            except Exception:
+                cat_ok = False
+                break
+            for q in (payload.get("quoteResponse") or {}).get("result") or []:
+                sym = str(q.get("symbol") or "").strip()
+                if sym:
+                    raw_quotes[sym] = q
+
+        if not cat_ok or not raw_quotes:
+            # Skip failed category completely so caller retains last good snapshot & pins.
             continue
-        raw_price = _clean_positive(q.get("regularMarketPrice"))
-        if raw_price is None:
-            continue
-        raw_change = _clean_finite(q.get("regularMarketChange"))
-        pct_1d = _clean_finite(q.get("regularMarketChangePercent"))
-        raw_vol = _clean_positive(q.get("regularMarketVolume"))
-        raw_mcap = _clean_positive(q.get("marketCap"))
-        raw_ccy = str(q.get("currency") or "USD").strip()
 
-        # London Stock Exchange quotes prices in British pence (GBp = GBP / 100),
-        # while Yahoo reports marketCap in full GBP.
-        is_pence = raw_ccy == "GBp"
-        display_ccy = "GBP" if is_pence else raw_ccy.upper()
-        price_scale = 0.01 if is_pence else 1.0
+        # Resolve live currency -> USD multipliers (inverting USD-base pairs for precision).
+        usd_rates: dict[str, float] = dict(_FALLBACK_USD_RATES)
+        for ccy in fx_ccys:
+            fx_entry = _FX_SPECS.get(ccy)
+            if fx_entry is None:
+                continue
+            fx_sym, invert = fx_entry
+            fx_q = raw_quotes.get(fx_sym)
+            if fx_q is not None:
+                rate = _clean_positive(fx_q.get("regularMarketPrice"))
+                if rate is not None:
+                    usd_rates[ccy] = (1.0 / rate) if invert else rate
 
-        display_price = raw_price * price_scale
-        display_change = (raw_change * price_scale) if raw_change is not None else None
-
-        fx_to_usd = usd_rates.get(display_ccy, 1.0)
-        mcap_usd = (raw_mcap * fx_to_usd) if raw_mcap is not None else None
-        dollar_vol_usd = (
-            (raw_vol * display_price * fx_to_usd) if raw_vol is not None else None
-        )
-
-        # Compute live multi-TF returns in Yahoo's native price units (so GBp
-        # anchor closes and GBp live prices stay in matching pence units).
-        anc = anchor_map.get(spec.yf_symbol)
-        pct_1w = _pct_from_anchor(raw_price, anc.close_1w) if anc else None
-        pct_1m = _pct_from_anchor(raw_price, anc.close_1m) if anc else None
-        pct_ytd = _pct_from_anchor(raw_price, anc.close_ytd) if anc else None
-        pct_yoy = _pct_from_anchor(raw_price, anc.close_1y) if anc else None
-
-        items.append(
-            AssetItem(
-                id=f"{spec.category.value}:{spec.ticker}",
-                ticker=spec.ticker,
-                name=spec.name,
-                category=spec.category,
-                group=spec.group,
-                subgroup=spec.subgroup,
-                price=display_price,
-                change=display_change,
-                pct_1d=pct_1d,
-                pct_1w=pct_1w,
-                pct_1m=pct_1m,
-                pct_ytd=pct_ytd,
-                pct_yoy=pct_yoy,
-                market_cap=mcap_usd,
-                dollar_volume=dollar_vol_usd,
-                url=f"https://finance.yahoo.com/quote/{spec.yf_symbol}",
-                unit=display_ccy,
+        for spec in cat_specs:
+            q = raw_quotes.get(spec.yf_symbol)
+            if q is None:
+                continue
+            raw_price = _clean_positive(q.get("regularMarketPrice"))
+            if raw_price is None:
+                continue
+            raw_change = _clean_finite(q.get("regularMarketChange"))
+            pct_1d = _clean_finite(q.get("regularMarketChangePercent"))
+            # Fall back to 10-day ADV when an exchange is on a local holiday / pre-open
+            # (regularMarketVolume == 0) so Dollar Volume mode never falls back to 200x marketCap.
+            raw_vol = _clean_positive(q.get("regularMarketVolume")) or _clean_positive(
+                q.get("averageDailyVolume10Day")
             )
-        )
+            raw_mcap = _clean_positive(q.get("marketCap"))
+            raw_ccy = str(q.get("currency") or "USD").strip()
+
+            # London Stock Exchange quotes prices in British pence (GBp/GBX = GBP / 100),
+            # while Yahoo reports marketCap in full GBP.
+            is_pence = raw_ccy in ("GBp", "GBX")
+            display_ccy = "GBP" if is_pence else raw_ccy.upper()
+            price_scale = 0.01 if is_pence else 1.0
+
+            display_price = raw_price * price_scale
+            display_change = (raw_change * price_scale) if raw_change is not None else None
+
+            fx_to_usd = usd_rates.get(display_ccy, 1.0)
+            mcap_usd = (raw_mcap * fx_to_usd) if raw_mcap is not None else None
+            dollar_vol_usd = (
+                (raw_vol * display_price * fx_to_usd) if raw_vol is not None else None
+            )
+
+            # Compute live multi-TF returns in Yahoo's native price units (so GBp
+            # anchor closes and GBp live prices stay in matching pence units).
+            anc = anchor_map.get(spec.yf_symbol)
+            pct_1w = _pct_from_anchor(raw_price, anc.close_1w) if anc else None
+            pct_1m = _pct_from_anchor(raw_price, anc.close_1m) if anc else None
+            pct_ytd = _pct_from_anchor(raw_price, anc.close_ytd) if anc else None
+            pct_yoy = _pct_from_anchor(raw_price, anc.close_1y) if anc else None
+
+            items.append(
+                AssetItem(
+                    id=f"{spec.category.value}:{spec.ticker}",
+                    ticker=spec.ticker,
+                    name=spec.name,
+                    category=spec.category,
+                    group=spec.group,
+                    subgroup=spec.subgroup,
+                    price=display_price,
+                    change=display_change,
+                    pct_1d=pct_1d,
+                    pct_1w=pct_1w,
+                    pct_1m=pct_1m,
+                    pct_ytd=pct_ytd,
+                    pct_yoy=pct_yoy,
+                    market_cap=mcap_usd,
+                    dollar_volume=dollar_vol_usd,
+                    url=f"https://finance.yahoo.com/quote/{spec.yf_symbol}",
+                    unit=display_ccy,
+                )
+            )
 
     return items

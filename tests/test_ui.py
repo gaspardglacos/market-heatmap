@@ -3233,5 +3233,31 @@ def test_eu_and_asia_stocks_sidebar_labels_health_merge_and_tooltips(tmp_path):
         win._on_pin_toggled(AssetCategory.EU_STOCKS, "Benelux")
         assert win._filter_state.pinned_groups == {AssetCategory.EU_STOCKS: "Benelux"}
         assert "Benelux (EU Stocks)" in win.summary_label.text()
+
+        # Audit regressions:
+        # 1. Status bar counts only enabled categories and preserves feed-error suffix
+        win.load_snapshot_for_test(items, "LIVE · 3 assets (1 feed error)")
+        assert "LIVE · 3 assets (1 feed error)" in win.status_label.text()
+        win.category_checks[AssetCategory.STOCKS].setChecked(False)
+        app.processEvents()
+        assert "LIVE · 2 assets (1 feed error)" in win.status_label.text()
+        # Disabling a category evicts its cached health so re-enabling shows stale until live
+        win._on_category_health({
+            AssetCategory.EU_STOCKS: CategoryHealth(AssetCategory.EU_STOCKS, ok=True, item_count=114),
+        })
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "live"
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "off"
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(True)
+        app.processEvents()
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "stale"
+
+        # 2. Startup status messages from TE must not clobber already-live EU/Asia status
+        win.load_snapshot_for_test(items, "LIVE · 2 assets")
+        before_status = win.status_label.text()
+        win._on_status("Connecting to live feeds...")
+        assert win.status_label.text() == before_status
+        assert "#30cc5a" in win._status_dot_style
     finally:
         win.close()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import logging
 import threading
 import time
 
@@ -277,13 +279,18 @@ class IntlStocksWorker(QThread):
     """Background worker streaming curated EU & Asia blue-chip stocks via Yahoo Finance.
 
     - Live 1D prices, USD-normalized market caps, and USD dollar volumes load
-      in ~400ms (2 compact batch requests) on a gentle cadence (min 10s, default 15s).
-    - 1W / 1M / YTD / YoY anchor closes fetch once in a background daemon thread
-      so multi-timeframe returns populate cleanly without delaying initial paint.
+      in ~400ms (2 atomic per-category batch requests) on a gentle cadence (min 10s).
+    - 1W / 1M / YTD / YoY anchor closes fetch in a background daemon thread
+      (refreshing across UTC midnight / 6h TTL or retrying partial fetches) so
+      multi-timeframe returns stay fresh without delaying initial paint.
     """
 
     snapshot_ready = Signal(list, str)
+    heartbeat_ready = Signal(str)
     category_health_ready = Signal(dict)
+
+    _ANCHOR_TTL_S = 6.0 * 3600.0
+    _ANCHOR_RETRY_S = 60.0
 
     def __init__(self, poll_interval: float = 15.0) -> None:
         super().__init__()
@@ -294,8 +301,11 @@ class IntlStocksWorker(QThread):
         self._wake = threading.Event()
         self._anchors: dict[str, HistoryAnchors] = {}
         self._anchors_ver: int = 0
-        self._history_started: bool = False
-        self._last_sig: tuple[tuple[str, float | None, float | None], ...] = ()
+        self._anchors_inflight: bool = False
+        self._anchors_fetched_at: float = 0.0
+        self._anchors_utc_day: tuple[int, int, int] | None = None
+        self._anchors_next_retry_at: float = 0.0
+        self._last_sig: tuple[tuple[str, float | None, float | None, float], ...] = ()
         self._last_anchors_ver: int = -1
         self._next_fetch_at: float = 0.0
         self._fail_streak: int = 0
@@ -305,6 +315,8 @@ class IntlStocksWorker(QThread):
         with self._lock:
             added = bool(intl - self._enabled_categories)
             self._enabled_categories = intl
+            if not intl:
+                self._last_sig = ()
             if added:
                 self._next_fetch_at = 0.0
         if added:
@@ -313,6 +325,10 @@ class IntlStocksWorker(QThread):
     def set_poll_interval(self, seconds: float) -> None:
         with self._lock:
             self._poll_interval = max(10.0, float(seconds))
+            if self._next_fetch_at > 0.0:
+                self._next_fetch_at = min(
+                    self._next_fetch_at, time.perf_counter() + self._poll_interval
+                )
         self._wake.set()
 
     def stop(self) -> None:
@@ -320,28 +336,50 @@ class IntlStocksWorker(QThread):
             self._stop = True
         self._wake.set()
 
-    def _start_history_fetch_once(self) -> None:
+    def _maybe_refresh_history_anchors(self) -> None:
+        now_perf = time.perf_counter()
+        utc_now = datetime.now(timezone.utc)
+        utc_day = (utc_now.year, utc_now.month, utc_now.day)
+        min_complete = int(len(ALL_INTL_STOCK_SPECS) * 0.8)
+
         with self._lock:
-            if self._history_started or self._stop:
+            if self._stop or self._anchors_inflight:
                 return
-            self._history_started = True
+            if now_perf < self._anchors_next_retry_at:
+                return
+            incomplete = len(self._anchors) < min_complete
+            stale = (
+                self._anchors_fetched_at <= 0.0
+                or (now_perf - self._anchors_fetched_at) >= self._ANCHOR_TTL_S
+                or self._anchors_utc_day != utc_day
+            )
+            if not (incomplete or stale):
+                return
+            self._anchors_inflight = True
 
         def _bg() -> None:
             try:
                 anchors = fetch_intl_history_anchors(ALL_INTL_STOCK_SPECS)
             except Exception:
                 anchors = {}
+            done_perf = time.perf_counter()
+            done_utc = datetime.now(timezone.utc)
+            done_day = (done_utc.year, done_utc.month, done_utc.day)
+            wake_now = False
             with self._lock:
+                self._anchors_inflight = False
                 if self._stop:
                     return
                 if anchors:
-                    self._anchors = anchors
+                    self._anchors.update(anchors)
                     self._anchors_ver += 1
+                    self._anchors_fetched_at = done_perf
+                    self._anchors_utc_day = done_day
                     self._next_fetch_at = 0.0
-                else:
-                    # Allow retry on a subsequent cycle if offline at startup.
-                    self._history_started = False
-            if anchors:
+                    wake_now = True
+                if len(self._anchors) < min_complete:
+                    self._anchors_next_retry_at = done_perf + self._ANCHOR_RETRY_S
+            if wake_now:
                 self._wake.set()
 
         threading.Thread(
@@ -380,12 +418,13 @@ class IntlStocksWorker(QThread):
 
             items: list[AssetItem] = []
             try:
+                logging.getLogger("yfinance").setLevel(logging.CRITICAL)
                 if yf_data is None:
                     import yfinance as yf  # type: ignore[import-untyped]
 
                     yf_data = yf.data.YfData()
                 items = fetch_intl_stocks_quotes(
-                    specs, anchors=anchors_copy, yf_data=yf_data
+                    specs, anchors=anchors_copy, yf_data=yf_data, timeout=10.0
                 )
             except Exception:
                 items = []
@@ -408,27 +447,42 @@ class IntlStocksWorker(QThread):
                     stale=cnt == 0,
                 )
 
+            with self._lock:
+                if self._stop:
+                    return
+                # Don't clobber an immediate wakeup queued while this fetch was in flight.
+                needs_recheck = (
+                    self._anchors_ver != anchors_ver
+                    or self._enabled_categories != enabled
+                )
+                if items:
+                    self._fail_streak = 0
+                    self._next_fetch_at = 0.0 if needs_recheck else (now_perf + interval)
+                else:
+                    yf_data = None
+                    self._fail_streak += 1
+                    backoff = min(300.0, 20.0 * (2 ** (self._fail_streak - 1)))
+                    self._next_fetch_at = 0.0 if needs_recheck else (now_perf + backoff)
+
             if items:
-                sig = tuple((it.id, it.price, it.pct_1d) for it in items)
+                sig = tuple(
+                    (it.id, it.price, it.pct_1d, round(it.dollar_volume or 0.0, -6))
+                    for it in items
+                )
                 changed = (
                     sig != self._last_sig
                     or anchors_ver != self._last_anchors_ver
                 )
-                with self._lock:
-                    self._fail_streak = 0
-                    self._next_fetch_at = now_perf + interval
+                status_txt = f"LIVE · {len(items)} assets"
                 if changed:
                     self._last_sig = sig
                     self._last_anchors_ver = anchors_ver
-                    self.snapshot_ready.emit(items, f"LIVE · {len(items)} assets")
+                    self.snapshot_ready.emit(items, status_txt)
+                else:
+                    self.heartbeat_ready.emit(status_txt)
                 self.category_health_ready.emit(health)
-                self._start_history_fetch_once()
+                self._maybe_refresh_history_anchors()
             else:
-                yf_data = None
-                with self._lock:
-                    self._fail_streak += 1
-                    backoff = min(300.0, 20.0 * (2 ** (self._fail_streak - 1)))
-                    self._next_fetch_at = now_perf + backoff
                 self.category_health_ready.emit(health)
 
 
