@@ -676,14 +676,14 @@ def fetch_intl_stocks_quotes(
     return items
 
 
-def convert_eu_stocks_to_usd(
+def convert_intl_stocks_to_usd(
     items: list[AssetItem],
     usd_rates: Mapping[str, float] | None = None,
 ) -> list[AssetItem]:
-    """Convert display ``price`` and ``change`` of EU Stocks from local currencies
-    (EUR, GBP, CHF, DKK, SEK, NOK) into USD using live FX rates (falling back to
-    ``_FALLBACK_USD_RATES``). Percentage returns, USD market_cap, USD dollar_volume,
-    and all non-EU categories remain untouched.
+    """Convert display ``price`` and ``change`` of EU and Asia Stocks from native
+    local currencies into USD using live FX rates (falling back to
+    ``_FALLBACK_USD_RATES``). Percentage returns, USD market_cap, USD
+    dollar_volume, US Stocks, and all other categories remain untouched.
     """
     if not items:
         return items
@@ -691,7 +691,7 @@ def convert_eu_stocks_to_usd(
     out: list[AssetItem] = []
     changed = False
     for it in items:
-        if it.category is not AssetCategory.EU_STOCKS or it.price is None:
+        if it.category not in INTL_STOCK_CATEGORIES or it.price is None:
             out.append(it)
             continue
         ccy = (it.unit or "USD").strip().upper()

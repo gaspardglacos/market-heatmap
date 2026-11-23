@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from scanner.canvas import TreemapCanvas
-from scanner.intl_stocks import convert_eu_stocks_to_usd
+from scanner.intl_stocks import INTL_STOCK_CATEGORIES, convert_intl_stocks_to_usd
 from scanner.models import (
     AssetCategory,
     AssetItem,
@@ -872,7 +872,7 @@ class MainWindow(QMainWindow):
         self._ext_hours_wrap.setVisible(False)
         tb_layout.addWidget(self._ext_hours_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # Inline iOS-style switch to convert European stock prices into USD
+        # Inline iOS-style switch to convert EU & Asia stock prices into USD
         self._eu_usd_wrap = QWidget(topbar)
         self._eu_usd_wrap.setObjectName("euUsdWrap")
         eu_l = QHBoxLayout(self._eu_usd_wrap)
@@ -884,7 +884,7 @@ class MainWindow(QMainWindow):
         self.eu_usd_switch.toggled.connect(self._on_eu_usd_toggled)
         eu_l.addWidget(self.eu_usd_switch, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._eu_usd_lbl = QPushButton("EU USD", self._eu_usd_wrap)
+        self._eu_usd_lbl = QPushButton("USD", self._eu_usd_wrap)
         self._eu_usd_lbl.setObjectName("euUsdLbl")
         self._eu_usd_lbl.setFlat(True)
         self._eu_usd_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -2409,7 +2409,7 @@ class MainWindow(QMainWindow):
                 resolved = raw_items
 
         if self._eu_usd_mode:
-            resolved = convert_eu_stocks_to_usd(resolved, self._intl_fx_rates)
+            resolved = convert_intl_stocks_to_usd(resolved, self._intl_fx_rates)
         return resolved
 
     def _reapply_session_items(self) -> None:
@@ -2436,8 +2436,8 @@ class MainWindow(QMainWindow):
                 "QPushButton#euUsdLbl:hover { color: #52dc75; }"
             )
             tip = (
-                "EU Stocks prices are converted to USD using live FX rates.\n"
-                "Switch OFF to show native local currencies (EUR, GBP, CHF, DKK, SEK, NOK)."
+                "EU & Asia Stocks prices are converted to USD using live FX rates.\n"
+                "Switch OFF to show native local currencies (EUR, GBP, CHF, JPY, HKD, TWD, KRW, etc.)."
             )
         else:
             self._eu_usd_lbl.setStyleSheet(
@@ -2446,8 +2446,8 @@ class MainWindow(QMainWindow):
                 "QPushButton#euUsdLbl:hover { color: #d8dce4; }"
             )
             tip = (
-                "EU Stocks prices are shown in native local currencies (EUR, GBP, CHF, DKK, SEK, NOK).\n"
-                "Switch ON to convert all EU Stocks prices to USD using live FX rates."
+                "EU & Asia Stocks prices are shown in native local currencies (EUR, GBP, CHF, JPY, HKD, TWD, KRW, etc.).\n"
+                "Switch ON to convert all EU & Asia Stocks prices to USD using live FX rates."
             )
         self.eu_usd_switch.setToolTip(tip)
         self._eu_usd_lbl.setToolTip(tip)
@@ -2513,7 +2513,8 @@ class MainWindow(QMainWindow):
         if state is SessionState.OPEN:
             self.canvas.set_session_note("")
             self.session_label.setToolTip(
-                "US regular session is open — US Stocks update live."
+                "US regular session is open — US Stocks update live. "
+                "EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
             )
         elif in_ext and live:
             self.canvas.set_session_note(
@@ -2521,7 +2522,8 @@ class MainWindow(QMainWindow):
             )
             self.session_label.setToolTip(
                 f"{state.value} — showing live US {session_name} quotes for US Stocks. "
-                "Switch OFF to freeze on the last completed regular session."
+                "Switch OFF to freeze on the last completed regular session. "
+                "EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
             )
         else:
             self.canvas.set_session_note("Last completed US session — not live")
@@ -2988,8 +2990,8 @@ class MainWindow(QMainWindow):
             and eff_w >= 930
         )
         show_eu_usd = (
-            AssetCategory.EU_STOCKS in self._filter_state.enabled_categories
-            and eff_w >= (1020 if show_ext_toggle else 930)
+            bool(self._filter_state.enabled_categories & INTL_STOCK_CATEGORIES)
+            and eff_w >= (995 if show_ext_toggle else 910)
         )
 
         vis = (

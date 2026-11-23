@@ -3264,22 +3264,32 @@ def test_eu_and_asia_stocks_sidebar_labels_health_merge_and_tooltips(tmp_path):
         win.close()
 
 
-def test_eu_usd_ios_switch_converts_eu_prices_and_persists(tmp_path):
-    """iOS 'EU USD' switch converts EU Stocks prices/changes to USD using live FX
-    rates (leaving Asia/US untouched), stays HTCLIENT, hides when EU Stocks is
-    unchecked, and persists via QSettings.
+def test_intl_usd_ios_switch_converts_eu_and_asia_alongside_premarket_switch(tmp_path):
+    """iOS 'USD' switch coexists cleanly alongside the US pre-market switch,
+    converts BOTH EU & Asia Stocks prices/changes to USD using live FX rates,
+    stays HTCLIENT, hides only when both EU & Asia are unchecked, and persists.
     """
     from scanner.win_native import HTCLIENT
 
+    class _AlwaysPreClock(SessionClock):
+        def is_trading_day(self, day) -> bool:
+            return True
+
+        def state_at(self, moment):
+            return SessionState.PRE
+
     app = _app()
     settings = _fresh_settings(tmp_path)
-    win = MainWindow(start_worker=False, settings=settings)
+    win = MainWindow(start_worker=False, settings=settings, session_clock=_AlwaysPreClock())
     try:
         win.resize(1400, 760)
         win.show()
         app.processEvents()
 
+        # Both switches are simultaneously visible side-by-side during US pre-market
+        assert win._ext_hours_wrap.isVisible()
         assert win._eu_usd_wrap.isVisible()
+        assert win._ext_hours_wrap.geometry().right() < win._eu_usd_wrap.geometry().left()
         assert not win.eu_usd_switch.isChecked()
         sw_pt = win.eu_usd_switch.mapTo(win, win.eu_usd_switch.rect().center())
         lbl_pt = win._eu_usd_lbl.mapTo(win, win._eu_usd_lbl.rect().center())
@@ -3291,19 +3301,20 @@ def test_eu_usd_ios_switch_converts_eu_prices_and_persists(tmp_path):
                 AssetItem("EU Stocks:ASML", "ASML", "ASML", AssetCategory.EU_STOCKS, "Benelux", "Semis", 1200.0, 24.0, 2.04, market_cap=500e9, unit="EUR"),
                 AssetItem("EU Stocks:AZN", "AZN", "AstraZeneca", AssetCategory.EU_STOCKS, "United Kingdom", "Pharma", 134.50, 0.50, 0.37, market_cap=260e9, unit="GBP"),
                 AssetItem("Asia Stocks:TOYOTA", "TOYOTA", "Toyota Motor", AssetCategory.ASIA_STOCKS, "Japan", "Autos", 3300.0, -33.0, -0.99, market_cap=244e9, unit="JPY"),
+                AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 125.53, -20.45, -14.01, market_cap=3.1e12),
             ],
-            "LIVE · 3 assets",
+            "LIVE · 4 assets",
         )
-        win._on_intl_fx_rates({"EUR": 1.10, "GBP": 1.30})
+        win._on_intl_fx_rates({"EUR": 1.10, "GBP": 1.30, "JPY": 0.0065})
         app.processEvents()
 
         # Switch OFF -> native currencies
         assert _by_ticker(win, "ASML").price == pytest.approx(1200.0)
         assert _by_ticker(win, "ASML").unit == "EUR"
-        assert _by_ticker(win, "AZN").price == pytest.approx(134.50)
-        assert _by_ticker(win, "AZN").unit == "GBP"
+        assert _by_ticker(win, "TOYOTA").price == pytest.approx(3300.0)
+        assert _by_ticker(win, "TOYOTA").unit == "JPY"
 
-        # Flip EU USD switch ON -> EU prices convert immediately; Asia stays JPY
+        # Flip USD switch ON -> BOTH EU and Asia convert immediately; US unchanged
         win.eu_usd_switch.click()
         app.processEvents()
         assert win.eu_usd_switch.isChecked()
@@ -3312,14 +3323,19 @@ def test_eu_usd_ios_switch_converts_eu_prices_and_persists(tmp_path):
         assert "1,320.00 USD" in win.canvas._format_tooltip(_by_ticker(win, "ASML"))
         assert _by_ticker(win, "AZN").price == pytest.approx(134.50 * 1.30)
         assert _by_ticker(win, "AZN").unit == "USD"
-        assert _by_ticker(win, "TOYOTA").price == pytest.approx(3300.0)
-        assert _by_ticker(win, "TOYOTA").unit == "JPY"
+        assert _by_ticker(win, "TOYOTA").price == pytest.approx(3300.0 * 0.0065)
+        assert _by_ticker(win, "TOYOTA").unit == "USD"
+        assert _by_ticker(win, "NVDA").price == pytest.approx(125.53)
 
-        # Disabling EU Stocks hides the switch; re-enabling restores it
+        # Unchecking only EU keeps switch visible for Asia; unchecking both hides it
         win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert win._eu_usd_wrap.isVisible()
+        win.category_checks[AssetCategory.ASIA_STOCKS].setChecked(False)
         app.processEvents()
         assert not win._eu_usd_wrap.isVisible()
         win.category_checks[AssetCategory.EU_STOCKS].setChecked(True)
+        win.category_checks[AssetCategory.ASIA_STOCKS].setChecked(True)
         app.processEvents()
         assert win._eu_usd_wrap.isVisible()
 
@@ -3328,7 +3344,7 @@ def test_eu_usd_ios_switch_converts_eu_prices_and_persists(tmp_path):
     finally:
         win.close()
 
-    win2 = MainWindow(start_worker=False, settings=settings)
+    win2 = MainWindow(start_worker=False, settings=settings, session_clock=_AlwaysPreClock())
     try:
         assert win2.eu_usd_switch.isChecked()
     finally:
