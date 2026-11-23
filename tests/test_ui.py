@@ -2984,8 +2984,12 @@ def test_win32_topbar_hit_test_classifies_caption_max_button_and_controls(tmp_pa
         win.show()
         app.processEvents()
 
-        # Empty stretch space in topbar -> HTCAPTION (including y=0 edge)
-        tb_mid = win._topbar.mapTo(win, QPoint(win._topbar.width() // 2, 18))
+        # Empty stretch space between left cluster and right icon cluster -> HTCAPTION
+        left_anchor = (
+            win._ext_hours_wrap if win._ext_hours_wrap.isVisible() else win.session_label
+        )
+        stretch_x = (left_anchor.geometry().right() + win._tb_sep_left.geometry().left()) // 2
+        tb_mid = win._topbar.mapTo(win, QPoint(stretch_x, 18))
         assert win._hit_test_topbar_local(tb_mid) == HTCAPTION
         assert win._hit_test_topbar_local(QPoint(tb_mid.x(), 0)) == HTCAPTION
 
@@ -3027,3 +3031,117 @@ def test_win32_topbar_hit_test_classifies_caption_max_button_and_controls(tmp_pa
         assert win.max_btn.property("ncPressed") is False
     finally:
         win.close()
+
+
+def test_extended_hours_ios_switch_toggles_live_premarket_vs_frozen_close(tmp_path):
+    """iOS switch beside 'US pre-market' / 'US after hours' toggles all US stocks
+    instantly between frozen previous regular-session close and live extended hours,
+    persists via QSettings, hides during regular market hours, and stays HTCLIENT.
+    """
+    from scanner.volume_client import StockSessionQuote
+    from scanner.win_native import HTCLIENT
+
+    class _AlwaysPreClock(SessionClock):
+        def is_trading_day(self, day) -> bool:
+            return True
+
+        def state_at(self, moment):
+            return SessionState.PRE
+
+    class _AlwaysOpenClock(SessionClock):
+        def is_trading_day(self, day) -> bool:
+            return True
+
+        def state_at(self, moment):
+            return SessionState.OPEN
+
+    app = _app()
+    settings = _fresh_settings(tmp_path)
+    win = MainWindow(start_worker=False, settings=settings, session_clock=_AlwaysPreClock())
+    try:
+        win.resize(1360, 760)
+        win.show()
+        app.processEvents()
+
+        # Visible during PRE-market, defaults OFF (Prev close)
+        assert win._session_state is SessionState.PRE
+        assert win._ext_hours_wrap.isVisible()
+        assert not win.ext_hours_switch.isChecked()
+        assert win._ext_hours_lbl.text() == "Prev close"
+        assert "not live" in win.canvas._session_note
+
+        # Hit-testing switch and label must return HTCLIENT (never window drag)
+        sw_pt = win.ext_hours_switch.mapTo(win, win.ext_hours_switch.rect().center())
+        lbl_pt = win._ext_hours_lbl.mapTo(win, win._ext_hours_lbl.rect().center())
+        assert win._hit_test_topbar_local(sw_pt) == HTCLIENT
+        assert win._hit_test_topbar_local(lbl_pt) == HTCLIENT
+
+        # Load mixed TE snapshot (NVDA drifted to pre-market, AVGO still Friday close)
+        win.load_snapshot_for_test(
+            [
+                AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 134.52, 8.99, 7.16),
+                AssetItem("Stocks:AVGO", "AVGO", "Broadcom", AssetCategory.STOCKS, "Technology", "Semis", 304.41, -42.24, -12.19),
+                AssetItem("Cryptos:BTCUSD", "BTCUSD", "Bitcoin", AssetCategory.CRYPTOS, "Cryptos", "", 71425.0, -2600.0, -3.51),
+            ],
+            "LIVE",
+        )
+        # Deliver batch Yahoo quotes carrying both regular close & live pre-market
+        win._on_extended_quotes_ready(
+            {
+                "Stocks:NVDA": StockSessionQuote(
+                    reg_price=125.53, reg_change=-20.45, reg_pct=-14.01,
+                    pre_price=134.44, pre_change=8.91, pre_pct=7.10,
+                ),
+                "Stocks:AVGO": StockSessionQuote(
+                    reg_price=304.41, reg_change=-42.24, reg_pct=-12.19,
+                    pre_price=319.10, pre_change=14.69, pre_pct=4.82,
+                ),
+            }
+        )
+        app.processEvents()
+
+        # Switch OFF -> both NVDA & AVGO cleanly frozen on previous regular close
+        assert (_by_ticker(win, "NVDA").price, _by_ticker(win, "NVDA").pct_1d) == (125.53, -14.01)
+        assert (_by_ticker(win, "AVGO").price, _by_ticker(win, "AVGO").pct_1d) == (304.41, -12.19)
+        assert _by_ticker(win, "BTCUSD").price == 71425.0
+
+        # Flip iOS switch ON -> BOTH NVDA & AVGO flip instantly to live pre-market!
+        win.ext_hours_switch.click()
+        app.processEvents()
+        assert win.ext_hours_switch.isChecked()
+        assert win._ext_hours_lbl.text() == "Live"
+        assert "pre-market" in win.canvas._session_note
+        assert (_by_ticker(win, "NVDA").price, _by_ticker(win, "NVDA").pct_1d) == (134.44, 7.10)
+        assert (_by_ticker(win, "AVGO").price, _by_ticker(win, "AVGO").pct_1d) == (319.10, 4.82)
+        assert _by_ticker(win, "BTCUSD").price == 71425.0
+
+        # Clicking the adjacent label flips back to Prev close
+        win._ext_hours_lbl.click()
+        app.processEvents()
+        assert not win.ext_hours_switch.isChecked()
+        assert (_by_ticker(win, "NVDA").price, _by_ticker(win, "NVDA").pct_1d) == (125.53, -14.01)
+        assert (_by_ticker(win, "AVGO").price, _by_ticker(win, "AVGO").pct_1d) == (304.41, -12.19)
+
+        # Turn back ON and verify QSettings persistence across restart
+        win.ext_hours_switch.click()
+        app.processEvents()
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=settings, session_clock=_AlwaysPreClock())
+    try:
+        assert win2.ext_hours_switch.isChecked()
+        assert win2._ext_hours_lbl.text() == "Live"
+    finally:
+        win2.close()
+
+    # Hidden during regular market OPEN
+    win_open = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path), session_clock=_AlwaysOpenClock())
+    try:
+        win_open.resize(1360, 760)
+        win_open.show()
+        app.processEvents()
+        assert not win_open._ext_hours_wrap.isVisible()
+    finally:
+        win_open.close()

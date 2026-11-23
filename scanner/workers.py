@@ -10,7 +10,11 @@ from PySide6.QtCore import QThread, Signal
 
 from scanner.models import AssetCategory, AssetItem
 from scanner.te_client import TradingEconomicsClient
-from scanner.volume_client import fetch_dollar_volumes, te_to_yf_symbol
+from scanner.volume_client import (
+    fetch_dollar_volumes,
+    fetch_stock_session_quotes,
+    te_to_yf_symbol,
+)
 
 
 class VolumeWorker(QThread):
@@ -124,6 +128,135 @@ class VolumeWorker(QThread):
                 with self._lock:
                     self._fail_streak += 1
                     backoff = min(900.0, 120.0 * (2 ** (self._fail_streak - 1)))
+                    self._next_fetch_at = now + backoff
+
+
+class ExtendedHoursWorker(QThread):
+    """Off-hours US stock quote worker powering the Pre-market / Prev-close toggle.
+
+    - Completely idle during US regular trading hours (``active=False``).
+    - Outside regular hours with ``live_poll=False`` (Frozen previous close):
+      fetches one ~500ms batch so all ~494 stocks have verified regular-close
+      prices & cached pre/post quotes ready for an instant toggle, then sleeps.
+    - Outside regular hours with ``live_poll=True`` (Live pre-market / after-hours):
+      wakes immediately and refreshes all ~494 stocks on ``refresh_seconds`` cadence.
+    """
+
+    quotes_ready = Signal(dict)
+
+    def __init__(self, refresh_seconds: float = 15.0) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._refresh_seconds = max(10.0, float(refresh_seconds))
+        self._stocks: list[AssetItem] = []
+        self._stock_count = 0
+        self._stop = False
+        self._active = False
+        self._live_poll = False
+        self._has_fetched = False
+        self._next_fetch_at = 0.0
+        self._fail_streak = 0
+        self._wake = threading.Event()
+
+    def set_mode(self, *, active: bool, live_poll: bool) -> None:
+        with self._lock:
+            was_active = self._active
+            was_live = self._live_poll
+            self._active = active
+            self._live_poll = live_poll and active
+            if not active:
+                # Entering regular market hours: next off-hours session must re-fetch fresh close
+                self._has_fetched = False
+                self._fail_streak = 0
+                self._next_fetch_at = 0.0
+                return
+            turning_live = self._live_poll and not was_live
+            need_initial = active and (not was_active or not self._has_fetched)
+            if turning_live:
+                self._next_fetch_at = 0.0
+            should_wake = bool(self._stocks) and (
+                turning_live or (need_initial and time.perf_counter() >= self._next_fetch_at)
+            )
+        if should_wake:
+            self._wake.set()
+
+    def submit_items(self, items: list[AssetItem]) -> None:
+        stocks = [it for it in items if it.category is AssetCategory.STOCKS]
+        if not stocks:
+            return
+        with self._lock:
+            grew = len(stocks) > self._stock_count
+            self._stocks = stocks
+            self._stock_count = len(stocks)
+            if grew and self._fail_streak == 0:
+                self._next_fetch_at = 0.0
+            should_wake = (
+                self._active
+                and (not self._has_fetched or grew)
+                and time.perf_counter() >= self._next_fetch_at
+            )
+        if should_wake:
+            self._wake.set()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop = True
+        self._wake.set()
+
+    def run(self) -> None:
+        yf_data = None
+        while True:
+            with self._lock:
+                if self._stop:
+                    return
+                active = self._active
+                live_poll = self._live_poll
+                has_fetched = self._has_fetched
+                has_stocks = bool(self._stocks)
+                now = time.perf_counter()
+                if not active or not has_stocks:
+                    wait_s = 3600.0
+                elif not has_fetched or live_poll:
+                    wait_s = max(0.0, self._next_fetch_at - now)
+                else:
+                    wait_s = 3600.0
+            if wait_s > 0.0:
+                self._wake.wait(timeout=wait_s)
+            self._wake.clear()
+            with self._lock:
+                if self._stop:
+                    return
+                if not self._active or not self._stocks:
+                    continue
+                if self._has_fetched and not self._live_poll:
+                    continue
+                if time.perf_counter() < self._next_fetch_at:
+                    continue
+                stocks = list(self._stocks)
+
+            quotes: dict = {}
+            try:
+                if yf_data is None:
+                    import yfinance as yf  # type: ignore[import-untyped]
+
+                    yf_data = yf.data.YfData()
+                quotes = fetch_stock_session_quotes(stocks, yf_data=yf_data)
+            except Exception:
+                quotes = {}
+                yf_data = None
+
+            now = time.perf_counter()
+            if quotes:
+                with self._lock:
+                    self._has_fetched = True
+                    self._fail_streak = 0
+                    self._next_fetch_at = now + self._refresh_seconds
+                self.quotes_ready.emit(quotes)
+            else:
+                yf_data = None
+                with self._lock:
+                    self._fail_streak += 1
+                    backoff = min(300.0, 20.0 * (2 ** (self._fail_streak - 1)))
                     self._next_fetch_at = now + backoff
 
 

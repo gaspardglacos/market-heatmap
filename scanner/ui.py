@@ -53,6 +53,7 @@ from scanner.session import (
     SessionClock,
     SessionFreezer,
     SessionState,
+    apply_stock_session_quotes,
     session_label,
 )
 from scanner.theme import (
@@ -78,12 +79,14 @@ from scanner.theme import (
     _PEN_ALERT as _PEN_ALERT,
     _ChevronComboBox,
     _FxStrengthPill,
+    _IosToggleSwitch,
     _build_stylesheet,
     _make_caption_icon,
     _make_svg_icon,
     _ui_font_family as _ui_font_family,
     load_app_icon,
 )
+from scanner.volume_client import StockSessionQuote
 from scanner.win_native import (
     HTCAPTION,
     HTCLIENT,
@@ -110,6 +113,7 @@ from scanner.win_native import (
     unpack_lparam_xy,
 )
 from scanner.workers import (
+    ExtendedHoursWorker as ExtendedHoursWorker,
     ScannerWorker as ScannerWorker,
     VolumeWorker as VolumeWorker,
     _remaining_wait as _remaining_wait,
@@ -231,6 +235,9 @@ class MainWindow(QMainWindow):
         self._current_poll_interval = resolved_interval
 
         self._all_items: list[AssetItem] = []
+        self._raw_items: list[AssetItem] = []
+        self._ext_quotes: dict[str, StockSessionQuote] = {}
+        self._extended_hours_live: bool = False
         self._dollar_volumes: dict[str, float] = {}
         self._filter_state = FilterState()
         self._mover_tickers: dict[str, list[str]] = {"gain": [], "lose": []}
@@ -272,6 +279,7 @@ class MainWindow(QMainWindow):
 
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
+        self._ext_worker: ExtendedHoursWorker | None = None
 
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
@@ -284,6 +292,7 @@ class MainWindow(QMainWindow):
         self.canvas._size_mode = self._filter_state.size_mode
         self.canvas._timeframe = self._filter_state.timeframe
         self._refresh_legend_labels(self._filter_state.timeframe)
+        self._sync_extended_hours_ui()
         self._update_responsive_chrome()
 
         if start_worker:
@@ -312,6 +321,11 @@ class MainWindow(QMainWindow):
                 self._filter_state.size_mode == SizeMode.DOLLAR_VOLUME
             )
             self._vol_worker.start()
+
+            self._ext_worker = ExtendedHoursWorker(refresh_seconds=15.0)
+            self._ext_worker.quotes_ready.connect(self._on_extended_quotes_ready)
+            self._sync_extended_hours_worker()
+            self._ext_worker.start()
 
     def _build_ui(self, poll_interval: float) -> None:
         root = QFrame()
@@ -808,6 +822,34 @@ class MainWindow(QMainWindow):
         self.session_label.setStyleSheet("color: #8c92a0; font-size: 11px; font-weight: 400;")
         tb_layout.addWidget(self.session_label)
 
+        # Inline iOS-style switch next to "US pre-market" / "US after hours" to
+        # toggle between frozen previous regular-session close and live extended hours.
+        self._ext_hours_wrap = QWidget(topbar)
+        self._ext_hours_wrap.setObjectName("extHoursWrap")
+        ext_l = QHBoxLayout(self._ext_hours_wrap)
+        ext_l.setContentsMargins(4, 0, 0, 0)
+        ext_l.setSpacing(5)
+
+        self.ext_hours_switch = _IosToggleSwitch(self._ext_hours_wrap)
+        self.ext_hours_switch.setObjectName("extHoursSwitch")
+        self.ext_hours_switch.toggled.connect(self._on_extended_hours_toggled)
+        ext_l.addWidget(self.ext_hours_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._ext_hours_lbl = QPushButton("Prev close", self._ext_hours_wrap)
+        self._ext_hours_lbl.setObjectName("extHoursLbl")
+        self._ext_hours_lbl.setFlat(True)
+        self._ext_hours_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ext_hours_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ext_hours_lbl.setStyleSheet(
+            "QPushButton#extHoursLbl { background: transparent; border: none;"
+            " padding: 0px; color: #8c92a0; font-size: 10px; font-weight: 500; }"
+            "QPushButton#extHoursLbl:hover { color: #d8dce4; }"
+        )
+        self._ext_hours_lbl.clicked.connect(self.ext_hours_switch.toggle)
+        ext_l.addWidget(self._ext_hours_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._ext_hours_wrap.setVisible(False)
+        tb_layout.addWidget(self._ext_hours_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._session_pill = QFrame()
         self._session_pill.setVisible(False)
         self._session_pill.setFixedSize(0, 0)
@@ -1241,9 +1283,14 @@ class MainWindow(QMainWindow):
             if max_btn.rect().contains(mb_pt):
                 return HTMAXBUTTON
         poll_island = getattr(self, "_poll_island", None)
+        ext_wrap = getattr(self, "_ext_hours_wrap", None)
         w = topbar.childAt(tb_pt)
         while w is not None and w is not topbar:
-            if w is poll_island or isinstance(w, (QAbstractButton, QLineEdit, QComboBox)):
+            if (
+                w is poll_island
+                or w is ext_wrap
+                or isinstance(w, (QAbstractButton, QLineEdit, QComboBox))
+            ):
                 return HTCLIENT
             w = w.parentWidget()
         return HTCAPTION
@@ -1936,6 +1983,13 @@ class MainWindow(QMainWindow):
         if thr is not None and thr > 0:
             self._set_alert_threshold(thr, announce=False)
 
+        ext_live = _settings_bool(s.value("v1/extended_hours_live"))
+        if ext_live is not None:
+            self._extended_hours_live = ext_live
+            self.ext_hours_switch.blockSignals(True)
+            self.ext_hours_switch.setChecked(ext_live)
+            self.ext_hours_switch.blockSignals(False)
+
         return restored_categories
 
     def _save_settings(self) -> None:
@@ -1970,6 +2024,7 @@ class MainWindow(QMainWindow):
         s.setValue("v1/watch_only", bool(self._filter_state.watch_only))
         s.setValue("v1/alert_threshold", float(self._filter_state.alert_threshold or 0.0))
         s.setValue("v1/color_mode", self._filter_state.color_mode.value)
+        s.setValue("v1/extended_hours_live", bool(self._extended_hours_live))
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
@@ -2243,9 +2298,124 @@ class MainWindow(QMainWindow):
 
     def _on_volumes_ready(self, vols: dict[str, float]) -> None:
         self._dollar_volumes.update(vols)
+        self._raw_items = self._merge_dollar_volumes(self._raw_items)
         self._all_items = self._merge_dollar_volumes(self._all_items)
         if self._filter_state.size_mode == SizeMode.DOLLAR_VOLUME:
             self._apply_filters()
+
+    def _resolve_session_items(
+        self, raw_items: list[AssetItem], now: datetime
+    ) -> list[AssetItem]:
+        """Resolve off-hours US stocks to either live extended-hours quotes or
+        the clean frozen previous regular-session close."""
+        state = self._session_freezer.clock.state_at(now)
+        if state is SessionState.OPEN:
+            return self._session_freezer.apply(raw_items, now)
+        live_ext = self._extended_hours_live and state in (
+            SessionState.PRE,
+            SessionState.POST,
+        )
+        if live_ext:
+            if self._ext_quotes:
+                return apply_stock_session_quotes(
+                    raw_items, self._ext_quotes, state, live_extended=True
+                )
+            return raw_items
+        if self._session_freezer.has_frozen:
+            return self._session_freezer.apply(raw_items, now)
+        if self._ext_quotes:
+            return apply_stock_session_quotes(
+                raw_items, self._ext_quotes, state, live_extended=False
+            )
+        return raw_items
+
+    def _reapply_session_items(self) -> None:
+        if not self._raw_items:
+            return
+        self._all_items = self._resolve_session_items(
+            self._raw_items, datetime.now(timezone.utc)
+        )
+        self._apply_filters()
+
+    def _on_extended_quotes_ready(self, quotes: dict[str, StockSessionQuote]) -> None:
+        if not quotes:
+            return
+        self._ext_quotes.update(quotes)
+        if self._session_state is not SessionState.OPEN and self._raw_items:
+            self._reapply_session_items()
+
+    def _sync_extended_hours_worker(self) -> None:
+        if self._ext_worker is None:
+            return
+        state = self._session_state
+        if state is None:
+            state = self._session_freezer.clock.state_at(datetime.now(timezone.utc))
+        active = state is not SessionState.OPEN
+        live_poll = bool(
+            self._extended_hours_live and state in (SessionState.PRE, SessionState.POST)
+        )
+        self._ext_worker.set_mode(active=active, live_poll=live_poll)
+
+    def _sync_extended_hours_ui(self) -> None:
+        state = self._session_state
+        if state is None:
+            state = self._session_freezer.clock.state_at(datetime.now(timezone.utc))
+        live = bool(self._extended_hours_live)
+        in_ext = state in (SessionState.PRE, SessionState.POST)
+        session_name = "pre-market" if state is SessionState.PRE else "after-hours"
+
+        if live:
+            self._ext_hours_lbl.setText("Live")
+            self._ext_hours_lbl.setStyleSheet(
+                "QPushButton#extHoursLbl { background: transparent; border: none;"
+                " padding: 0px; color: #34c759; font-size: 10px; font-weight: 600; }"
+                "QPushButton#extHoursLbl:hover { color: #52dc75; }"
+            )
+            tip = (
+                f"Showing live US {session_name} prices & % changes vs. previous close.\n"
+                "Switch OFF to freeze all US stocks on the previous regular session close."
+            )
+        else:
+            self._ext_hours_lbl.setText("Prev close")
+            self._ext_hours_lbl.setStyleSheet(
+                "QPushButton#extHoursLbl { background: transparent; border: none;"
+                " padding: 0px; color: #8c92a0; font-size: 10px; font-weight: 500; }"
+                "QPushButton#extHoursLbl:hover { color: #d8dce4; }"
+            )
+            tip = (
+                "Showing frozen previous regular session close for all US stocks.\n"
+                f"Switch ON for live US {session_name} prices & % changes."
+            )
+        self.ext_hours_switch.setToolTip(tip)
+        self._ext_hours_lbl.setToolTip(tip)
+
+        if state is SessionState.OPEN:
+            self.canvas.set_session_note("")
+            self.session_label.setToolTip(
+                "US regular session is open — all stocks update live."
+            )
+        elif in_ext and live:
+            self.canvas.set_session_note(
+                f"US {session_name} (live extended hours)"
+            )
+            self.session_label.setToolTip(
+                f"{state.value} — showing live US {session_name} quotes for Stocks. "
+                "Switch OFF to freeze on the last completed regular session."
+            )
+        else:
+            self.canvas.set_session_note("Last completed US session — not live")
+            self.session_label.setToolTip(
+                f"{state.value} — stocks show the last completed US session while closed. "
+                "Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
+            )
+        self._sync_extended_hours_worker()
+        self._update_responsive_chrome()
+
+    def _on_extended_hours_toggled(self, checked: bool) -> None:
+        self._extended_hours_live = bool(checked)
+        self._sync_extended_hours_ui()
+        if not self._restoring_state:
+            self._reapply_session_items()
 
     def _on_heartbeat(self, status: str) -> None:
         """Fast path when a poll tick confirmed zero price/pct changes across all feeds."""
@@ -2261,17 +2431,20 @@ class MainWindow(QMainWindow):
     def _on_snapshot(self, items: list[AssetItem], status: str) -> None:
         # Merge incoming items for enabled categories so hiding a category temporarily
         # preserves the others cleanly while keeping fresh updates.
+        now = datetime.now(timezone.utc)
         if items:
-            items = self._session_freezer.apply(items, datetime.now(timezone.utc))
-            if self._all_items:
+            if self._raw_items:
                 incoming_cats = {it.category for it in items}
-                kept = [it for it in self._all_items if it.category not in incoming_cats]
-                merged_in = (kept + items) if kept else items
+                kept = [it for it in self._raw_items if it.category not in incoming_cats]
+                merged_raw = (kept + items) if kept else list(items)
             else:
-                merged_in = items
-            self._all_items = self._merge_dollar_volumes(merged_in)
+                merged_raw = list(items)
+            self._raw_items = self._merge_dollar_volumes(merged_raw)
+            self._all_items = self._resolve_session_items(self._raw_items, now)
             if self._vol_worker is not None:
-                self._vol_worker.submit_items(self._all_items)
+                self._vol_worker.submit_items(self._raw_items)
+            if self._ext_worker is not None:
+                self._ext_worker.submit_items(self._raw_items)
         self._last_update_str = time.strftime("%H:%M:%S")
         self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
         self.status_label.setText(f"{status} · {self._last_update_str}")
@@ -2286,6 +2459,7 @@ class MainWindow(QMainWindow):
         state = clock.state_at(now)
         if state is self._session_state:
             return
+        prev_state = self._session_state
         self._session_state = state
         dot = {
             SessionState.OPEN: "#30cc5a",
@@ -2296,14 +2470,10 @@ class MainWindow(QMainWindow):
         self._session_dot.setStyleSheet(f"color: {dot}; font-size: 8px;")
         text = session_label(state, clock, now)
         self.session_label.setText(text)
-        self.session_label.setToolTip(
-            f"{state.value} — stocks show the last completed US session while closed. "
-            "Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
-        )
-        frozen = state is not SessionState.OPEN
-        self.canvas.set_session_note(
-            "Last completed US session — not live" if frozen else ""
-        )
+        self._sync_extended_hours_ui()
+        if prev_state is not None and self._raw_items:
+            self._all_items = self._resolve_session_items(self._raw_items, now)
+            self._apply_filters()
 
     def _on_status(self, status: str) -> None:
         is_warn = any(k in status.lower() for k in ("error", "rate", "cool", "warn"))
@@ -2653,6 +2823,11 @@ class MainWindow(QMainWindow):
         # controls shed earlier instead of overlapping at narrow widths.
         eff_w = bar_w - (88 if show_badge else 0)
 
+        show_ext_toggle = (
+            self._session_state in (SessionState.PRE, SessionState.POST)
+            and eff_w >= 930
+        )
+
         vis = (
             show_badge,
             bar_w >= 230,
@@ -2663,6 +2838,7 @@ class MainWindow(QMainWindow):
             eff_w >= 645,
             eff_w >= 775,
             eff_w >= 835,
+            show_ext_toggle,
             bar_w >= 295,
             bar_w >= 430,
             self._fx_has_data and not map_fs and bar_w >= 680,
@@ -2693,11 +2869,13 @@ class MainWindow(QMainWindow):
         if prev is None or vis[8] != prev[8]:
             self.session_label.setVisible(vis[8])
         if prev is None or vis[9] != prev[9]:
-            self._legend.setVisible(vis[9])
+            self._ext_hours_wrap.setVisible(vis[9])
         if prev is None or vis[10] != prev[10]:
-            self.summary_label.setVisible(vis[10])
+            self._legend.setVisible(vis[10])
         if prev is None or vis[11] != prev[11]:
-            self._fx_strip.setVisible(vis[11])
+            self.summary_label.setVisible(vis[11])
+        if prev is None or vis[12] != prev[12]:
+            self._fx_strip.setVisible(vis[12])
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -2716,6 +2894,11 @@ class MainWindow(QMainWindow):
             if not self._vol_worker.wait(2000):
                 self._vol_worker.terminate()
                 self._vol_worker.wait(500)
+        if self._ext_worker is not None:
+            self._ext_worker.stop()
+            if not self._ext_worker.wait(2000):
+                self._ext_worker.terminate()
+                self._ext_worker.wait(500)
         if self._worker is not None:
             self._worker.stop()
             if not self._worker.wait(4000):

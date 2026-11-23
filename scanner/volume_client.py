@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import math
-from typing import Iterable
+from typing import Any, Iterable
 
 from scanner.models import AssetCategory, AssetItem
 
@@ -11,6 +12,13 @@ try:
 except ImportError:  # pragma: no cover - optional runtime dep
     yf = None  # type: ignore[assignment]
 
+
+_STOCK_SPECIAL = {
+    "BFB": "BF-B",
+    "BFA": "BF-A",
+    "BRKB": "BRK-B",
+    "BRKA": "BRK-A",
+}
 
 _CRYPTO_SPECIAL = {
     "DOG": "DOGE",
@@ -32,6 +40,9 @@ def te_to_yf_symbol(item: AssetItem) -> tuple[str, bool] | None:
     if not t:
         return None
     if item.category == AssetCategory.STOCKS:
+        up = t.upper()
+        if up in _STOCK_SPECIAL:
+            return (_STOCK_SPECIAL[up], False)
         # Handle share classes like BRKb -> BRK-B, BFb -> BF-B
         if len(t) >= 3 and t[-1] in ("a", "b", "c") and t[:-1].isupper():
             return (f"{t[:-1]}-{t[-1].upper()}", False)
@@ -51,6 +62,117 @@ def _clean_positive(val: object) -> float | None:
     if math.isnan(num) or math.isinf(num) or num <= 0:
         return None
     return num
+
+
+def _clean_finite(val: object) -> float | None:
+    try:
+        num = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(num) or math.isinf(num):
+        return None
+    return num
+
+
+@dataclass(frozen=True, slots=True)
+class StockSessionQuote:
+    """Regular-session close + extended-hours (pre/post-market) quote for one stock."""
+
+    reg_price: float | None = None
+    reg_change: float | None = None
+    reg_pct: float | None = None
+    pre_price: float | None = None
+    pre_change: float | None = None
+    pre_pct: float | None = None
+    post_price: float | None = None
+    post_change: float | None = None
+    post_pct: float | None = None
+    market_state: str = ""
+
+
+_QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
+_QUOTE_FIELDS = (
+    "symbol,marketState,"
+    "regularMarketPrice,regularMarketChange,regularMarketChangePercent,"
+    "preMarketPrice,preMarketChange,preMarketChangePercent,"
+    "postMarketPrice,postMarketChange,postMarketChangePercent"
+)
+
+
+def fetch_stock_session_quotes(
+    items: Iterable[AssetItem],
+    *,
+    yf_data: Any = None,
+    chunk_size: int = 200,
+) -> dict[str, StockSessionQuote]:
+    """Batch-fetch regular close and live pre/post-market quotes for US stocks.
+
+    Returns a mapping of ``item.id -> StockSessionQuote``. All ~494 S&P 500
+    tickers resolve in 3 compact HTTP requests (~500ms total).
+    """
+    if yf_data is None:
+        if yf is None:
+            return {}
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+        yf_data = yf.data.YfData()
+
+    mapping: dict[str, list[str]] = {}
+    for item in items:
+        if item.category is not AssetCategory.STOCKS:
+            continue
+        res = te_to_yf_symbol(item)
+        if res is None:
+            continue
+        mapping.setdefault(res[0], []).append(item.id)
+
+    if not mapping:
+        return {}
+
+    symbols = sorted(mapping.keys())
+    step = max(1, int(chunk_size))
+    out: dict[str, StockSessionQuote] = {}
+
+    for i in range(0, len(symbols), step):
+        chunk = symbols[i : i + step]
+        try:
+            resp = yf_data.get(
+                _QUOTE_URL,
+                params={"symbols": ",".join(chunk), "fields": _QUOTE_FIELDS},
+            )
+            if getattr(resp, "status_code", 200) != 200:
+                continue
+            payload = resp.json()
+        except Exception:
+            continue
+
+        results = (payload.get("quoteResponse") or {}).get("result") or []
+        for q in results:
+            sym = str(q.get("symbol") or "").strip().upper()
+            targets = mapping.get(sym)
+            if not targets:
+                continue
+            quote = StockSessionQuote(
+                reg_price=_clean_positive(q.get("regularMarketPrice")),
+                reg_change=_clean_finite(q.get("regularMarketChange")),
+                reg_pct=_clean_finite(q.get("regularMarketChangePercent")),
+                pre_price=_clean_positive(q.get("preMarketPrice")),
+                pre_change=_clean_finite(q.get("preMarketChange")),
+                pre_pct=_clean_finite(q.get("preMarketChangePercent")),
+                post_price=_clean_positive(q.get("postMarketPrice")),
+                post_change=_clean_finite(q.get("postMarketChange")),
+                post_pct=_clean_finite(q.get("postMarketChangePercent")),
+                market_state=str(q.get("marketState") or ""),
+            )
+            if (
+                quote.reg_price is None
+                and quote.pre_price is None
+                and quote.post_price is None
+            ):
+                continue
+            for item_id in targets:
+                out[item_id] = quote
+
+    return out
 
 
 def fetch_dollar_volumes(items: Iterable[AssetItem]) -> dict[str, float]:

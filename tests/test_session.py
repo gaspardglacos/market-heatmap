@@ -12,7 +12,13 @@ from scanner.session import (
     SessionClock,
     SessionFreezer,
     SessionState,
+    apply_stock_session_quotes,
     session_label,
+)
+from scanner.volume_client import (
+    StockSessionQuote,
+    fetch_stock_session_quotes,
+    te_to_yf_symbol,
 )
 
 
@@ -223,3 +229,146 @@ def test_labels_describe_each_state() -> None:
 def test_closed_label_names_the_prior_session() -> None:
     label = session_label(SessionState.CLOSED, DEFAULT_CLOCK, _et(2026, 11, 22, 12, 0))
     assert "Fri" in label
+
+
+# --- off-hours regular-close vs live pre/post-market quotes -----------------
+
+
+def test_apply_stock_session_quotes_pre_live_vs_frozen_and_flat_untraded() -> None:
+    nvda = _stock("Stocks:NVDA", price=134.5, change=9.0, pct=7.16)
+    avgo = _stock("Stocks:AVGO", price=304.41, change=-42.24, pct=-12.19)
+    quiet = _stock("Stocks:AEE", price=88.0, change=-2.0, pct=-2.22)
+    btc = AssetItem(
+        id="Cryptos:BTCUSD",
+        ticker="BTCUSD",
+        name="Bitcoin",
+        category=AssetCategory.CRYPTOS,
+        group="Cryptos",
+        price=71425.0,
+        change=-2600.0,
+        pct_1d=-3.51,
+    )
+    quotes = {
+        "Stocks:NVDA": StockSessionQuote(
+            reg_price=125.53,
+            reg_change=-20.45,
+            reg_pct=-14.01,
+            pre_price=134.44,
+            pre_change=8.91,
+            pre_pct=7.10,
+            post_price=130.01,
+            post_change=4.48,
+            post_pct=3.57,
+        ),
+        "Stocks:AVGO": StockSessionQuote(
+            reg_price=304.41,
+            reg_change=-42.24,
+            reg_pct=-12.19,
+            pre_price=319.10,
+            pre_change=14.69,
+            pre_pct=4.82,
+            post_price=311.51,
+            post_change=7.10,
+            post_pct=2.33,
+        ),
+        "Stocks:AEE": StockSessionQuote(
+            reg_price=88.0,
+            reg_change=-2.0,
+            reg_pct=-2.22,
+            pre_price=None,
+            pre_change=None,
+            pre_pct=None,
+        ),
+    }
+
+    items = [nvda, avgo, quiet, btc]
+
+    # Regular session OPEN -> untouched (TE live feed owns Stocks)
+    assert apply_stock_session_quotes(items, quotes, SessionState.OPEN, live_extended=True) == items
+
+    # Pre-market FROZEN -> all stocks cleanly on regular close; NVDA's TE pre-market tick overridden
+    frozen_pre = apply_stock_session_quotes(items, quotes, SessionState.PRE, live_extended=False)
+    by_id = {it.id: it for it in frozen_pre}
+    assert (by_id["Stocks:NVDA"].price, by_id["Stocks:NVDA"].pct_1d) == (125.53, -14.01)
+    assert (by_id["Stocks:AVGO"].price, by_id["Stocks:AVGO"].pct_1d) == (304.41, -12.19)
+    assert (by_id["Stocks:AEE"].price, by_id["Stocks:AEE"].pct_1d) == (88.0, -2.22)
+    assert by_id["Cryptos:BTCUSD"].price == 71425.0
+
+    # Pre-market LIVE -> NVDA & AVGO both show live pre-market; untraded AEE shows 0.00% flat
+    live_pre = apply_stock_session_quotes(items, quotes, SessionState.PRE, live_extended=True)
+    by_id = {it.id: it for it in live_pre}
+    assert (by_id["Stocks:NVDA"].price, by_id["Stocks:NVDA"].pct_1d) == (134.44, 7.10)
+    assert (by_id["Stocks:AVGO"].price, by_id["Stocks:AVGO"].pct_1d) == (319.10, 4.82)
+    assert (by_id["Stocks:AEE"].price, by_id["Stocks:AEE"].change, by_id["Stocks:AEE"].pct_1d) == (88.0, 0.0, 0.0)
+    assert by_id["Cryptos:BTCUSD"].price == 71425.0
+
+    # After-hours LIVE -> uses post_price / post_pct
+    live_post = apply_stock_session_quotes(items, quotes, SessionState.POST, live_extended=True)
+    by_id = {it.id: it for it in live_post}
+    assert (by_id["Stocks:AVGO"].price, by_id["Stocks:AVGO"].pct_1d) == (311.51, 2.33)
+    assert (by_id["Stocks:AEE"].price, by_id["Stocks:AEE"].pct_1d) == (88.0, 0.0)
+
+    # Weekend CLOSED -> always regular close even if live_extended=True
+    closed_out = apply_stock_session_quotes(items, quotes, SessionState.CLOSED, live_extended=True)
+    by_id = {it.id: it for it in closed_out}
+    assert (by_id["Stocks:NVDA"].price, by_id["Stocks:NVDA"].pct_1d) == (125.53, -14.01)
+
+
+def test_te_to_yf_symbol_maps_uppercase_share_classes_and_batch_quotes() -> None:
+    bfb = _stock("Stocks:BFB", price=30.0, change=0.0, pct=0.0)
+    brkb = _stock("Stocks:BRKB", price=570.0, change=0.0, pct=0.0)
+    avgo = _stock("Stocks:AVGO", price=304.41, change=0.0, pct=0.0)
+    assert te_to_yf_symbol(bfb) == ("BF-B", False)
+    assert te_to_yf_symbol(brkb) == ("BRK-B", False)
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeYfData:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, url: str, params: dict) -> _FakeResp:
+            self.calls.append(params["symbols"])
+            return _FakeResp(
+                {
+                    "quoteResponse": {
+                        "result": [
+                            {
+                                "symbol": "BF-B",
+                                "marketState": "PRE",
+                                "regularMarketPrice": 29.5,
+                                "regularMarketChange": -0.2,
+                                "regularMarketChangePercent": -0.67,
+                                "preMarketPrice": 30.4,
+                                "preMarketChange": 0.9,
+                                "preMarketChangePercent": 3.05,
+                            },
+                            {
+                                "symbol": "AVGO",
+                                "marketState": "PRE",
+                                "regularMarketPrice": 304.41,
+                                "regularMarketChange": -42.24,
+                                "regularMarketChangePercent": -12.19,
+                                "preMarketPrice": 319.10,
+                                "preMarketChange": 14.69,
+                                "preMarketChangePercent": 4.82,
+                            },
+                        ]
+                    }
+                }
+            )
+
+    fake = _FakeYfData()
+    out = fetch_stock_session_quotes([bfb, brkb, avgo], yf_data=fake)
+    assert fake.calls == ["AVGO,BF-B,BRK-B"]
+    assert out["Stocks:BFB"].pre_price == 30.4
+    assert out["Stocks:BFB"].reg_pct == -0.67
+    assert out["Stocks:AVGO"].pre_pct == 4.82
+    assert out["Stocks:AVGO"].reg_price == 304.41

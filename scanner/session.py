@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
+from typing import Mapping, Protocol
 from zoneinfo import ZoneInfo
 
 from scanner.models import AssetCategory, AssetItem
@@ -251,5 +252,113 @@ class SessionFreezer:
     def frozen_at(self, item_id: str) -> FrozenQuote | None:
         return self._frozen.get(item_id)
 
+    @property
+    def has_frozen(self) -> bool:
+        return bool(self._frozen)
+
     def clear(self) -> None:
         self._frozen.clear()
+
+
+class _SessionQuoteLike(Protocol):
+    reg_price: float | None
+    reg_change: float | None
+    reg_pct: float | None
+    pre_price: float | None
+    pre_change: float | None
+    pre_pct: float | None
+    post_price: float | None
+    post_change: float | None
+    post_pct: float | None
+
+
+def apply_stock_session_quotes(
+    items: list[AssetItem],
+    quotes: Mapping[str, _SessionQuoteLike],
+    state: SessionState,
+    *,
+    live_extended: bool,
+) -> list[AssetItem]:
+    """Apply consistent off-hours stock quotes (either live pre/post-market or
+    clean previous regular-session close) across all US stocks.
+
+    - During ``SessionState.OPEN``: no-op (Trading Economics live feed owns Stocks).
+    - When ``live_extended`` is True during ``PRE`` / ``POST``: applies live
+      pre/post-market price & change; stocks with no extended-hours prints yet
+      display ``regularMarketPrice`` at ``0.00%`` (flat) rather than mixing in
+      the previous day's regular-session move.
+    - Otherwise (frozen previous close, or ``CLOSED``): applies verified
+      ``regularMarketPrice`` / ``regularMarketChangePercent`` uniformly so no
+      sporadic TE Socket.IO or stale after-hours prints leak onto the map.
+    - Non-stock categories are always left untouched.
+    """
+    if state is SessionState.OPEN or not quotes:
+        return items
+
+    use_pre = live_extended and state is SessionState.PRE
+    use_post = live_extended and state is SessionState.POST
+
+    out: list[AssetItem] = []
+    append = out.append
+    for item in items:
+        if item.category is not AssetCategory.STOCKS:
+            append(item)
+            continue
+        q = quotes.get(item.id)
+        if q is None:
+            append(item)
+            continue
+
+        if use_pre:
+            if q.pre_price is not None and q.pre_pct is not None:
+                new_price, new_change, new_pct = q.pre_price, q.pre_change, q.pre_pct
+            elif q.reg_price is not None:
+                new_price, new_change, new_pct = q.reg_price, 0.0, 0.0
+            else:
+                append(item)
+                continue
+        elif use_post:
+            if q.post_price is not None and q.post_pct is not None:
+                new_price, new_change, new_pct = q.post_price, q.post_change, q.post_pct
+            elif q.reg_price is not None:
+                new_price, new_change, new_pct = q.reg_price, 0.0, 0.0
+            else:
+                append(item)
+                continue
+        else:
+            if q.reg_price is not None and q.reg_pct is not None:
+                new_price, new_change, new_pct = q.reg_price, q.reg_change, q.reg_pct
+            else:
+                append(item)
+                continue
+
+        if (
+            new_price == item.price
+            and new_change == item.change
+            and new_pct == item.pct_1d
+        ):
+            append(item)
+            continue
+
+        append(
+            AssetItem(
+                id=item.id,
+                ticker=item.ticker,
+                name=item.name,
+                category=item.category,
+                group=item.group,
+                subgroup=item.subgroup,
+                price=new_price,
+                change=new_change,
+                pct_1d=new_pct,
+                pct_1w=item.pct_1w,
+                pct_1m=item.pct_1m,
+                pct_ytd=item.pct_ytd,
+                pct_yoy=item.pct_yoy,
+                market_cap=item.market_cap,
+                dollar_volume=item.dollar_volume,
+                url=item.url,
+                unit=item.unit,
+            )
+        )
+    return out

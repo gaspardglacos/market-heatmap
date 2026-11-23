@@ -5,10 +5,18 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
+from PySide6.QtCore import QByteArray, QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QComboBox, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QWidget
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QComboBox,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QWidget,
+)
 
 from scanner.models import AssetCategory, format_pct
 
@@ -272,6 +280,96 @@ class _FxStrengthPill(QPushButton):
                 painter.drawRoundedRect(QRectF(4.0, h - 3.5, fill_w, 2.0), 1.0, 1.0)
 
         painter.end()
+
+
+class _IosToggleSwitch(QAbstractButton):
+    """Compact iOS-style pill switch (green ON / slate OFF) with smooth knob slide."""
+
+    _TRACK_W = 32
+    _TRACK_H = 18
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(self._TRACK_W, self._TRACK_H)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._pos: float = 0.0
+        self._hovered: bool = False
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+        self.toggled.connect(self._on_toggled)
+
+    def sizeHint(self) -> QSize:  # type: ignore[override]
+        return QSize(self._TRACK_W, self._TRACK_H)
+
+    def _on_anim_value(self, value: object) -> None:
+        self._pos = float(value)  # type: ignore[arg-type]
+        self.update()
+
+    def _on_toggled(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        if not self.isVisible():
+            self._anim.stop()
+            self._pos = target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def setChecked(self, checked: bool) -> None:  # type: ignore[override]
+        was = self.isChecked()
+        super().setChecked(checked)
+        # When signals are blocked (e.g. during state restore), keep knob synced.
+        if self.signalsBlocked() and checked != was:
+            self._anim.stop()
+            self._pos = 1.0 if checked else 0.0
+            self.update()
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        r = h / 2.0
+        t = max(0.0, min(1.0, self._pos))
+
+        # Smoothly blend track from muted graphite-gray (OFF) to iOS green (ON)
+        off_c = QColor("#586070") if self._hovered else QColor("#4a505e")
+        on_c = QColor("#3dd663") if self._hovered else QColor("#34c759")
+        track = QColor(
+            round(off_c.red() + (on_c.red() - off_c.red()) * t),
+            round(off_c.green() + (on_c.green() - off_c.green()) * t),
+            round(off_c.blue() + (on_c.blue() - off_c.blue()) * t),
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
+
+        # Crisp white circular thumb with subtle bottom contact shadow
+        pad = 2.0
+        knob_d = h - 2.0 * pad
+        knob_x = pad + t * (w - 2.0 * pad - knob_d)
+        p.setBrush(QColor(0, 0, 0, 48))
+        p.drawEllipse(QRectF(knob_x, pad + 0.75, knob_d, knob_d))
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QRectF(knob_x, pad, knob_d, knob_d))
+        p.end()
 
 
 DARK_STYLESHEET = """
