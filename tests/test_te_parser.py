@@ -437,3 +437,102 @@ def test_parse_commodities_edge_cases_and_fallback_tickers():
     # Searching "USD" must NOT match commodities solely because their unit is USD/T
     filtered = filter_assets(items, FilterState(search_query="USD"))
     assert filtered == []
+
+
+def test_parse_treemap_uses_live_title_price_across_session_boundary_and_preserves_static_decimals():
+    """Regression: TE's Socket.IO TE_UpdateTreeMap writes live match.io.p into
+    <title> 'Value: ...' without updating g.__data__.data. Across a session
+    boundary (Friday close in d3, Monday live quote in <title>), dividing d3_price
+    by (1 + d3_pct_1d) recovered Thursday's close and produced a wildly wrong price.
+    """
+    raw = [
+        # 1. Cross-session live NVDA tick: Friday close 125.53 (-14.01%), Monday live 136.12 (+8.44%)
+        {
+            "group": "Information Technology",
+            "subgroup": "Semiconductors",
+            "ticker": "NVDA",
+            "name": "Nvidia",
+            "value": 3.76e12,
+            "price": 125.53,
+            "change": -20.45,
+            "p_change": -14.0088,
+            "live_pct": "8.44%",
+            "title_text": "Nvidia\nValue: 136.12\nChange: 8.44%\nMonthly: -43.45%\nYTD: -32.69%",
+        },
+        # 2. Static pre-tick AAPL: integer-rounded D3 title "343" must keep exact d3_price 342.56
+        {
+            "group": "Information Technology",
+            "subgroup": "Hardware",
+            "ticker": "AAPL",
+            "name": "Apple",
+            "value": 5.14e12,
+            "price": 342.56,
+            "change": -6.65,
+            "p_change": -1.9043,
+            "live_pct": "−1.90%",
+            "title_text": "Apple\nValue: 343\nChange: -1.90%\nMonthly: -0.42%\nYTD: 26.01%",
+        },
+        # 3. Live ETHUSD price tick where rounded % stayed equal (0.32% -> 0.32%)
+        {
+            "group": "Cryptos",
+            "ticker": "ETHUSD",
+            "name": "Ether",
+            "value": 2.74e11,
+            "price": 1725.24351,
+            "change": 5.5108,
+            "p_change": 0.32,
+            "live_pct": "0.32%",
+            "title_text": "Ether\nValue: 1725.25916\nChange: 0.32%",
+        },
+        # 4. Static pre-tick BTCUSD: comma-formatted D3 title "61,338" keeps exact d3_price 61338.23
+        {
+            "group": "Cryptos",
+            "ticker": "BTCUSD",
+            "name": "Bitcoin",
+            "value": 1.23e12,
+            "price": 61338.23,
+            "change": 251.86,
+            "p_change": 0.41,
+            "live_pct": "0.41%",
+            "title_text": "Bitcoin\nValue: 61,338\nChange: 0.41%",
+        },
+    ]
+
+    stocks = parse_treemap_records(raw[:2], AssetCategory.STOCKS)
+    nvda, aapl = stocks[0], stocks[1]
+    assert nvda.price == 136.12
+    assert nvda.pct_1d == 8.44
+    assert nvda.change is not None and abs(nvda.change - (136.12 - 136.12 / 1.0844)) < 1e-4
+    assert aapl.price == 342.56
+    assert aapl.change == -6.65
+
+    cryptos = parse_treemap_records(raw[2:], AssetCategory.CRYPTOS)
+    eth, btc = cryptos[0], cryptos[1]
+    assert eth.price == 1725.25916
+    assert btc.price == 61338.23
+
+
+def test_parse_bonds_negative_signed_chg_produces_negative_pct_1d():
+    raw_tables = [
+        {
+            "region": "Europe",
+            "rows": [
+                {
+                    "symbol": "GUKG10:IND",
+                    "country": "United Kingdom",
+                    "yield": "5.2267",
+                    "chg": "-0.0160",
+                    "weekly": "-0.12%",
+                    "monthly": "-0.12%",
+                    "ytd": "0.75%",
+                    "yoy": "0.69%",
+                }
+            ],
+        }
+    ]
+    items = parse_bonds_records(raw_tables)
+    assert len(items) == 1
+    uk = items[0]
+    assert uk.change == -0.0160
+    assert uk.pct_1d is not None and uk.pct_1d < 0
+    assert abs(uk.pct_1d - (-0.0160 / (5.2267 + 0.0160) * 100.0)) < 1e-4

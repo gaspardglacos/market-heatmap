@@ -392,8 +392,8 @@ def parse_number(raw: Any) -> float | None:
         return None
 
 
-def _parse_title_metrics(title_text: str) -> dict[str, float | None]:
-    out: dict[str, float | None] = {}
+def _parse_title_metrics(title_text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
     if not title_text:
         return out
     for line in title_text.splitlines():
@@ -401,9 +401,11 @@ def _parse_title_metrics(title_text: str) -> dict[str, float | None]:
             continue
         k, v = line.split(":", 1)
         key = k.strip().lower()
-        val = parse_number(v)
+        v_raw = v.strip()
+        val = parse_number(v_raw)
         if key == "value":
             out["value"] = val
+            out["value_raw"] = v_raw
         elif key == "change":
             out["change"] = val
         elif key == "monthly":
@@ -411,6 +413,46 @@ def _parse_title_metrics(title_text: str) -> dict[str, float | None]:
         elif key == "ytd":
             out["ytd"] = val
     return out
+
+
+def _title_value_is_live(
+    d3_price: float | None,
+    d3_pct_1d: float | None,
+    pct_1d: float | None,
+    title_val: float | None,
+    title_val_raw: str,
+) -> bool:
+    """Detect when <title> 'Value:' holds a live Socket.IO match.io.p price vs
+    the static D3 initial render (which formats d.price via d3.format(',d')/.2f/.4f).
+    """
+    if title_val is None or not math.isfinite(title_val):
+        return False
+    if d3_price is None or not math.isfinite(d3_price):
+        return True
+    if (
+        d3_pct_1d is not None
+        and pct_1d is not None
+        and abs(pct_1d - d3_pct_1d) > 0.015
+    ):
+        # Socket.IO TE_UpdateTreeMap updates Value: and Change: atomically together.
+        return True
+    abs_p = abs(d3_price)
+    if abs_p > 100.0:
+        # Initial D3 uses d3.format(",d") -> integer, comma-grouped when >= 1000.
+        # Socket.IO writes raw JS float string ('Value: ' + match.io.p): no commas,
+        # exact decimals when fractional.
+        if abs(title_val - d3_price) > 0.505:
+            return True
+        if abs(title_val) >= 1000.0 and "," not in title_val_raw:
+            return True
+        if "." in title_val_raw and abs(title_val - d3_price) > 1e-6:
+            return True
+        return False
+    if abs_p > 10.0:
+        # Initial D3 uses d3.format(".2f") (max rounding diff 0.005).
+        return abs(title_val - d3_price) > 0.0051
+    # Initial D3 uses d3.format(".4f") (max rounding diff 0.00005).
+    return abs(title_val - d3_price) > 0.000051
 
 
 def parse_treemap_records(
@@ -456,11 +498,28 @@ def parse_treemap_records(
         if title_metrics.get("ytd") is not None and ytd is None:
             ytd = title_metrics["ytd"]
 
-        # Preserve decimal precision from d3_price while adjusting for live % movement
+        # Trading Economics' Socket.IO TE_UpdateTreeMap writes the exact live
+        # price ('Value: ' + match.io.p) and live % ('Change: ' + pch) into
+        # <title> without mutating g.__data__.data (which stays at the previous
+        # session/page-load snapshot). Prefer <title> Value whenever Socket.IO
+        # has updated it; never divide a prior session's d3_price by its own
+        # prior-day % change across a session boundary!
+        title_val = title_metrics.get("value")
+        title_val_raw = str(title_metrics.get("value_raw") or "")
         price = d3_price
         change = d3_change
-        if (
-            d3_price is not None
+        if _title_value_is_live(d3_price, d3_pct_1d, pct_1d, title_val, title_val_raw):
+            price = title_val
+            if (
+                price is not None
+                and pct_1d is not None
+                and abs(1.0 + pct_1d / 100.0) > 1e-6
+            ):
+                prev_close = price / (1.0 + pct_1d / 100.0)
+                change = _finite(price - prev_close)
+        elif (
+            title_val is None
+            and d3_price is not None
             and d3_pct_1d is not None
             and pct_1d is not None
             and abs(pct_1d - d3_pct_1d) > 1e-4
@@ -470,7 +529,7 @@ def parse_treemap_records(
             price = prev_close * (1.0 + pct_1d / 100.0)
             change = price - prev_close
         elif price is None:
-            price = title_metrics.get("value")
+            price = title_val
 
         items.append(
             AssetItem(
@@ -849,6 +908,14 @@ TREEMAP_EXTRACT_JS = r"""
 
 BONDS_EXTRACT_JS = r"""
 (() => {
+  const signedChg = (td) => {
+    if (!td) return '';
+    const dv = td.getAttribute('data-value');
+    if (dv != null && dv.trim() !== '') return dv.trim();
+    const txt = td.innerText.trim();
+    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
+    return txt;
+  };
   const tables = Array.from(document.querySelectorAll('table'));
   const out = [];
   for (const tbl of tables) {
@@ -863,7 +930,7 @@ BONDS_EXTRACT_JS = r"""
         symbol: tr.getAttribute('data-symbol') || '',
         country: tds[1].innerText.trim(),
         yield: tds[2].innerText.trim(),
-        chg: tds[3].innerText.trim(),
+        chg: signedChg(tds[3]),
         weekly: tds[4].innerText.trim(),
         monthly: tds[5].innerText.trim(),
         ytd: tds[6].innerText.trim(),
@@ -881,6 +948,14 @@ BONDS_EXTRACT_JS = r"""
 
 CURRENCIES_EXTRACT_JS = r"""
 (() => {
+  const signedChg = (td) => {
+    if (!td) return '';
+    const dv = td.getAttribute('data-value');
+    if (dv != null && dv.trim() !== '') return dv.trim();
+    const txt = td.innerText.trim();
+    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
+    return txt;
+  };
   const tables = Array.from(document.querySelectorAll('table'));
   const out = [];
   for (const tbl of tables) {
@@ -916,7 +991,7 @@ CURRENCIES_EXTRACT_JS = r"""
         symbol: tr.getAttribute('data-symbol') || '',
         pair: pairText,
         price: cell(idxPrice),
-        chg: cell(idxChg),
+        chg: idxChg >= 0 && idxChg < tds.length ? signedChg(tds[idxChg]) : '',
         pct: cell(idxPct),
         weekly: cell(idxWeekly),
         monthly: cell(idxMonthly),
@@ -935,6 +1010,14 @@ CURRENCIES_EXTRACT_JS = r"""
 
 COMMODITIES_EXTRACT_JS = r"""
 (() => {
+  const signedChg = (td) => {
+    if (!td) return '';
+    const dv = td.getAttribute('data-value');
+    if (dv != null && dv.trim() !== '') return dv.trim();
+    const txt = td.innerText.trim();
+    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
+    return txt;
+  };
   const tables = Array.from(document.querySelectorAll('table'));
   const out = [];
   for (const tbl of tables) {
@@ -992,7 +1075,7 @@ COMMODITIES_EXTRACT_JS = r"""
         name,
         unit,
         price: cell(idxPrice),
-        chg: cell(idxChg),
+        chg: idxChg >= 0 && idxChg < cells.length ? signedChg(cells[idxChg]) : '',
         pct: cell(idxPct),
         weekly: cell(idxWeekly),
         monthly: cell(idxMonthly),
@@ -1025,19 +1108,34 @@ TREEMAP_DELTA_FN_JS = r"""() => {
     let intact = true;
     for (let i = 0; i < refs.length; i++) {
       const r = refs[i];
-      if (!r.g.isConnected || (r.el && !r.el.isConnected)) {
+      if (
+        !r.g.isConnected ||
+        (r.titleEl && !r.titleEl.isConnected) ||
+        (r.txtEl && !r.txtEl.isConnected)
+      ) {
         intact = false;
         break;
       }
-      const raw = r.el ? r.el.textContent : '';
-      if (raw !== r.raw) {
-        r.raw = raw;
-        if (r.isTitle) {
-          const m = raw.match(/([+-]?\d+(?:\.\d+)?%)/);
-          if (m) d.push([r.t, m[1]]);
-        } else {
-          d.push([r.t, raw.trim()]);
+      const rawTitle = r.titleEl ? r.titleEl.textContent : '';
+      const rawTxt = r.txtEl ? r.txtEl.textContent : '';
+      if (rawTitle !== r.rawTitle || rawTxt !== r.rawTxt) {
+        r.rawTitle = rawTitle;
+        r.rawTxt = rawTxt;
+        let liveVal = '';
+        let livePct = rawTxt.trim();
+        if (rawTitle) {
+          const lines = rawTitle.split('\n');
+          for (let k = 0; k < lines.length; k++) {
+            const ln = lines[k];
+            const colon = ln.indexOf(':');
+            if (colon < 0) continue;
+            const key = ln.slice(0, colon).trim().toLowerCase();
+            const val = ln.slice(colon + 1).trim();
+            if (key === 'value') liveVal = val;
+            else if (key === 'change' && !livePct) livePct = val;
+          }
         }
+        d.push([r.t, liveVal, livePct]);
       }
     }
     if (intact) {
@@ -1066,18 +1164,11 @@ TREEMAP_DELTA_FN_JS = r"""() => {
     }
     const texts = g.getElementsByTagName('text');
     const txtEl = texts.length >= 2 ? texts[1] : null;
-    const rawPct = txtEl ? txtEl.textContent : '';
-    const livePct = rawPct.trim();
-    const needTitle = !txtEl || !livePct || d.price == null || d.monthly == null || d.ytd == null;
-    const titleEl = needTitle ? g.querySelector('title') : null;
-    const titleText = titleEl ? titleEl.textContent : '';
-    if (txtEl) {
-      refs.push({ t: d.ticker, g, el: txtEl, raw: rawPct, isTitle: false });
-    } else if (titleEl) {
-      refs.push({ t: d.ticker, g, el: titleEl, raw: titleText, isTitle: true });
-    } else {
-      refs.push({ t: d.ticker, g, el: null, raw: '', isTitle: false });
-    }
+    const rawTxt = txtEl ? txtEl.textContent : '';
+    const livePct = rawTxt.trim();
+    const titleEl = g.querySelector('title');
+    const rawTitle = titleEl ? titleEl.textContent : '';
+    refs.push({ t: d.ticker, g, titleEl, txtEl, rawTitle, rawTxt });
     out.push({
       group,
       subgroup,
@@ -1093,7 +1184,7 @@ TREEMAP_DELTA_FN_JS = r"""() => {
       yoy: d.yoy,
       url: d.url,
       live_pct: livePct,
-      title_text: titleText
+      title_text: rawTitle
     });
   }
   if (treemapSvg && refs.length > 0) {
@@ -1108,6 +1199,14 @@ TREEMAP_DELTA_FN_JS = r"""() => {
 TREEMAP_DELTA_JS = f"({TREEMAP_DELTA_FN_JS})()"
 
 BONDS_DELTA_FN_JS = r"""() => {
+  const signedChg = (td) => {
+    if (!td) return '';
+    const dv = td.getAttribute('data-value');
+    if (dv != null && dv.trim() !== '') return dv.trim();
+    const txt = td.textContent.trim();
+    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
+    return txt;
+  };
   const prev = window.__tePrev;
   if (prev && prev.refs.length > 0 && prev.trs.length === prev.trLen && prev.refs[0].tr.isConnected) {
     const refs = prev.refs;
@@ -1117,7 +1216,7 @@ BONDS_DELTA_FN_JS = r"""() => {
       const r = refs[i];
       if (!r.tr.isConnected) { intact = false; break; }
       const yRaw = r.yTd.textContent;
-      const cRaw = r.cTd.textContent;
+      const cRaw = signedChg(r.cTd);
       if (yRaw !== r.yRaw || cRaw !== r.cRaw) {
         r.yRaw = yRaw;
         r.cRaw = cRaw;
@@ -1128,7 +1227,7 @@ BONDS_DELTA_FN_JS = r"""() => {
           symbol: r.symbol,
           country: r.country,
           yield: yRaw.trim(),
-          chg: cRaw.trim(),
+          chg: cRaw,
           weekly: r.wTd.textContent.trim(),
           monthly: r.mTd.textContent.trim(),
           ytd: r.ytdTd.textContent.trim(),
@@ -1174,7 +1273,7 @@ BONDS_DELTA_FN_JS = r"""() => {
       if (symKey) seenSym[symKey] = 1;
       seenCtry[ctryKey] = 1;
       const yRaw = tds[2].textContent;
-      const cRaw = tds[3].textContent;
+      const cRaw = signedChg(tds[3]);
       const anchor = tr.querySelector('a');
       const url = anchor ? (anchor.getAttribute('href') || '') : '';
       refs.push({
@@ -1186,7 +1285,7 @@ BONDS_DELTA_FN_JS = r"""() => {
         symbol,
         country,
         yield: yRaw.trim(),
-        chg: cRaw.trim(),
+        chg: cRaw,
         weekly: tds[4].textContent.trim(),
         monthly: tds[5].textContent.trim(),
         ytd: tds[6].textContent.trim(),
@@ -1203,6 +1302,14 @@ BONDS_DELTA_FN_JS = r"""() => {
 BONDS_DELTA_JS = f"({BONDS_DELTA_FN_JS})()"
 
 CURRENCIES_DELTA_FN_JS = r"""() => {
+  const signedChg = (td) => {
+    if (!td) return '';
+    const dv = td.getAttribute('data-value');
+    if (dv != null && dv.trim() !== '') return dv.trim();
+    const txt = td.textContent.trim();
+    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
+    return txt;
+  };
   const prev = window.__tePrev;
   if (prev && prev.refs.length > 0 && prev.trs.length === prev.trLen && prev.refs[0].tr.isConnected) {
     const refs = prev.refs;
@@ -1212,7 +1319,7 @@ CURRENCIES_DELTA_FN_JS = r"""() => {
       const r = refs[i];
       if (!r.tr.isConnected) { intact = false; break; }
       const pRaw = r.pTd ? r.pTd.textContent : '';
-      const cRaw = r.cTd ? r.cTd.textContent : '';
+      const cRaw = signedChg(r.cTd);
       const pctRaw = r.pctTd ? r.pctTd.textContent : '';
       const wRaw = r.wTd ? r.wTd.textContent : '';
       if (pRaw !== r.pRaw || cRaw !== r.cRaw || pctRaw !== r.pctRaw || wRaw !== r.wRaw) {
@@ -1229,7 +1336,7 @@ CURRENCIES_DELTA_FN_JS = r"""() => {
           symbol: r.symbol,
           pair: r.pair,
           price: r.pRaw.trim(),
-          chg: r.cRaw.trim(),
+          chg: r.cRaw,
           pct: r.pctRaw.trim(),
           weekly: r.wRaw.trim(),
           monthly: r.mTd ? r.mTd.textContent.trim() : '',
@@ -1301,7 +1408,7 @@ CURRENCIES_DELTA_FN_JS = r"""() => {
       const pTd = tdAt(idxPrice), cTd = tdAt(idxChg), pctTd = tdAt(idxPct);
       const wTd = tdAt(idxWeekly), mTd = tdAt(idxMonthly), ytdTd = tdAt(idxYtd), yoyTd = tdAt(idxYoy);
       const pRaw = pTd ? pTd.textContent : '';
-      const cRaw = cTd ? cTd.textContent : '';
+      const cRaw = signedChg(cTd);
       const pctRaw = pctTd ? pctTd.textContent : '';
       const wRaw = wTd ? wTd.textContent : '';
       const url = anchor ? (anchor.getAttribute('href') || '') : '';
@@ -1314,7 +1421,7 @@ CURRENCIES_DELTA_FN_JS = r"""() => {
         symbol: symRaw,
         pair: pairText,
         price: pRaw.trim(),
-        chg: cRaw.trim(),
+        chg: cRaw,
         pct: pctRaw.trim(),
         weekly: wRaw.trim(),
         monthly: mTd ? mTd.textContent.trim() : '',
@@ -1331,6 +1438,14 @@ CURRENCIES_DELTA_FN_JS = r"""() => {
 CURRENCIES_DELTA_JS = f"({CURRENCIES_DELTA_FN_JS})()"
 
 COMMODITIES_DELTA_FN_JS = r"""() => {
+  const signedChg = (td) => {
+    if (!td) return '';
+    const dv = td.getAttribute('data-value');
+    if (dv != null && dv.trim() !== '') return dv.trim();
+    const txt = td.textContent.trim();
+    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
+    return txt;
+  };
   const prev = window.__tePrev;
   if (prev && prev.refs.length > 0 && prev.trs.length === prev.trLen && prev.refs[0].tr.isConnected) {
     const refs = prev.refs;
@@ -1340,7 +1455,7 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
       const r = refs[i];
       if (!r.tr.isConnected) { intact = false; break; }
       const pRaw = r.pTd ? r.pTd.textContent : '';
-      const cRaw = r.cTd ? r.cTd.textContent : '';
+      const cRaw = signedChg(r.cTd);
       const pctRaw = r.pctTd ? r.pctTd.textContent : '';
       if (pRaw !== r.pRaw || cRaw !== r.cRaw || pctRaw !== r.pctRaw) {
         r.pRaw = pRaw; r.cRaw = cRaw; r.pctRaw = pctRaw;
@@ -1352,7 +1467,7 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
           name: r.name,
           unit: r.unit,
           price: pRaw.trim(),
-          chg: cRaw.trim(),
+          chg: cRaw,
           pct: pctRaw.trim(),
           weekly: r.wTd ? r.wTd.textContent.trim() : '',
           monthly: r.mTd ? r.mTd.textContent.trim() : '',
@@ -1471,7 +1586,7 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
       if (nameKey) seenName[nameKey] = 1;
       const url = anchor ? (anchor.getAttribute('href') || '') : '';
       const pRaw = pTd ? pTd.textContent : '';
-      const cRaw = cTd ? cTd.textContent : '';
+      const cRaw = signedChg(cTd);
       const pctRaw = pctTd ? pctTd.textContent : '';
       refs.push({
         group, symbol, name, unit, url, tr,
@@ -1483,7 +1598,7 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
         name,
         unit,
         price: pRaw.trim(),
-        chg: cRaw.trim(),
+        chg: cRaw,
         pct: pctRaw.trim(),
         weekly: wTd ? wTd.textContent.trim() : '',
         monthly: mTd ? mTd.textContent.trim() : '',
@@ -1887,10 +2002,20 @@ class TradingEconomicsClient:
     @staticmethod
     def _apply_treemap_delta(tab: CategoryTab, deltas: list[list[Any]]) -> list[AssetItem]:
         assert tab.cached_items is not None
-        updates: dict[str, float | None] = {}
-        for pair in deltas:
-            if isinstance(pair, list) and len(pair) >= 2:
-                updates[str(pair[0])] = _finite(parse_number(pair[1]))
+        # Supports 3-element [ticker, live_price_str, live_pct_str] from <title>+<text>
+        # and backward-compatible 2-element [ticker, live_pct_str].
+        updates: dict[str, tuple[float | None, float | None]] = {}
+        for entry in deltas:
+            if not isinstance(entry, list) or len(entry) < 2:
+                continue
+            ticker = str(entry[0])
+            if len(entry) >= 3:
+                live_price = _finite(parse_number(entry[1]))
+                live_pct = _finite(parse_number(entry[2]))
+            else:
+                live_price = None
+                live_pct = _finite(parse_number(entry[1]))
+            updates[ticker] = (live_price, live_pct)
         if not updates:
             tab.last_changed = False
             return tab.cached_items
@@ -1899,19 +2024,38 @@ class TradingEconomicsClient:
         new_items = list(tab.cached_items)
         prev_map = tab.cached_prev_close
         for idx, it in enumerate(new_items):
-            if it.ticker not in updates:
+            upd = updates.get(it.ticker)
+            if upd is None:
                 continue
-            new_pct = updates[it.ticker]
-            if new_pct is None or new_pct == it.pct_1d:
-                continue
-            prev_close = prev_map.get(it.ticker)
-            if prev_close is not None:
-                new_price = prev_close * (1.0 + new_pct / 100.0)
-                new_chg = new_price - prev_close
-                new_items[idx] = replace(it, price=new_price, change=new_chg, pct_1d=new_pct)
+            live_price, live_pct = upd
+            new_pct = live_pct if live_pct is not None else it.pct_1d
+
+            if live_price is not None:
+                # Exact real-time Socket.IO match.io.p price from <title>
+                new_price = live_price
+                if new_pct is not None and abs(1.0 + new_pct / 100.0) > 1e-6:
+                    prev_close = new_price / (1.0 + new_pct / 100.0)
+                    new_chg = _finite(new_price - prev_close)
+                    if math.isfinite(prev_close):
+                        prev_map[it.ticker] = prev_close
+                else:
+                    new_chg = it.change
+            elif new_pct is not None and new_pct != it.pct_1d:
+                prev_close = prev_map.get(it.ticker)
+                if prev_close is not None:
+                    new_price = prev_close * (1.0 + new_pct / 100.0)
+                    new_chg = _finite(new_price - prev_close)
+                else:
+                    new_price = it.price
+                    new_chg = it.change
             else:
-                new_items[idx] = replace(it, pct_1d=new_pct)
+                continue
+
+            if new_price == it.price and new_pct == it.pct_1d and new_chg == it.change:
+                continue
+            new_items[idx] = replace(it, price=new_price, change=new_chg, pct_1d=new_pct)
             changed = True
+
         tab.cached_items = new_items
         tab.last_changed = changed
         return new_items

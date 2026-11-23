@@ -501,3 +501,60 @@ def test_static_asset_cache_dedup_disk_and_cancel_safety(tmp_path):
     o1, o2 = asyncio.run(run_cancel())
     assert isinstance(o1, asyncio.CancelledError)
     assert isinstance(o2, asyncio.CancelledError)
+
+
+def test_treemap_3elem_delta_uses_live_socket_price_and_detects_price_only_ticks():
+    client = TradingEconomicsClient()
+    tab = _mk_tab(AssetCategory.STOCKS, 0)
+    responses = [
+        # Initial Friday close snapshot
+        {
+            "result": {
+                "result": {
+                    "value": {
+                        "full": [
+                            {
+                                "group": "Information Technology",
+                                "ticker": "NVDA",
+                                "name": "Nvidia",
+                                "value": 3.76e12,
+                                "price": 125.53,
+                                "change": -20.45,
+                                "p_change": -14.0088,
+                                "live_pct": "−14.01%",
+                                "title_text": "Nvidia\nValue: 126\nChange: -14.01%",
+                                "url": "/nvda:us",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        # Live Monday tick: [ticker, live_price, live_pct]
+        {"result": {"result": {"value": {"d": [["NVDA", "136.06", "8.39%"]]}}}},
+        # Price-only micro-tick where rounded % stays 8.39%
+        {"result": {"result": {"value": {"d": [["NVDA", "136.09", "8.39%"]]}}}},
+    ]
+    idx = 0
+
+    async def fake_call(method, params=None, session_id=None):
+        nonlocal idx
+        r = responses[idx]
+        idx += 1
+        return r
+
+    client.call = fake_call  # type: ignore[method-assign]
+
+    it1 = asyncio.run(client._extract_tab(tab))
+    assert it1[0].price == 125.53 and it1[0].pct_1d == -14.01
+
+    it2 = asyncio.run(client._extract_tab(tab))
+    assert tab.last_changed is True
+    assert it2[0].price == 136.06
+    assert it2[0].pct_1d == 8.39
+    assert it2[0].change is not None and abs(it2[0].change - (136.06 - 136.06 / 1.0839)) < 1e-4
+
+    it3 = asyncio.run(client._extract_tab(tab))
+    assert tab.last_changed is True
+    assert it3[0].price == 136.09
+    assert it3[0].pct_1d == 8.39
