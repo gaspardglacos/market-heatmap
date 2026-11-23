@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import heapq
 import math
+import unicodedata
 
 
 class AssetCategory(str, Enum):
@@ -258,8 +259,53 @@ def change_to_rgb(
     )
 
 
+_SEARCH_PUNCT_TABLE = str.maketrans("", "", "/-.'")
+
+
+def _fold_search(text: str) -> str:
+    """Lowercase and strip Unicode diacritics (e.g. 'Hermès' -> 'hermes', 'Nestlé' -> 'nestle')."""
+    if not text:
+        return ""
+    if text.isascii():
+        return text.lower()
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def _item_matches_search(
+    item: AssetItem,
+    tokens: list[str],
+    compact_tokens: list[str],
+) -> bool:
+    """Case-, accent-, and punctuation-insensitive multi-token AND match across
+    ticker, name, group, subgroup, and category display name (deliberately
+    excluding ``item.unit`` so searching 'USD' does not pull in commodities or
+    USD-converted EU/Asia stocks).
+    """
+    hay = (
+        f"{_fold_search(item.ticker)} "
+        f"{_fold_search(item.name)} "
+        f"{_fold_search(item.group)} "
+        f"{_fold_search(item.subgroup)} "
+        f"{item.category.display_name.lower()}"
+    )
+    compact_hay: str | None = None
+    for tok, ctok in zip(tokens, compact_tokens):
+        if tok in hay:
+            continue
+        if ctok:
+            if compact_hay is None:
+                compact_hay = hay.translate(_SEARCH_PUNCT_TABLE)
+            if ctok in compact_hay:
+                continue
+        return False
+    return True
+
+
 def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
-    q = state.search_query.strip().lower()
+    q_folded = _fold_search(state.search_query.strip())
+    tokens = q_folded.split() if q_folded else []
+    compact_tokens = [tok.translate(_SEARCH_PUNCT_TABLE) for tok in tokens] if tokens else []
     fx_ccy = (state.fx_currency or "").strip().upper()
     enabled = state.enabled_categories
     watch_only = state.watch_only
@@ -293,14 +339,8 @@ def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]
                 continue
         elif has_excl and item.group in excluded:
             continue
-        if q:
-            if (
-                q not in item.ticker.lower()
-                and q not in item.name.lower()
-                and q not in item.group.lower()
-                and q not in item.subgroup.lower()
-            ):
-                continue
+        if tokens and not _item_matches_search(item, tokens, compact_tokens):
+            continue
         append(item)
     return result
 

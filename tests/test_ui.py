@@ -3349,3 +3349,59 @@ def test_intl_usd_ios_switch_converts_eu_and_asia_alongside_premarket_switch(tmp
         assert win2.eu_usd_switch.isChecked()
     finally:
         win2.close()
+
+
+def test_search_bar_clear_action_zoom_reset_escape_and_hidden_hint(tmp_path):
+    """Search bar shows custom dark-theme clear action when non-empty, resets
+    zoom when typing while zoomed in, releases focus on Esc, and reports when
+    matches are hidden behind unchecked categories.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1360, 760)
+        win.show()
+        app.processEvents()
+
+        items = [
+            AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 130.0, 2.0, 1.5, market_cap=3e12),
+            AssetItem("EU Stocks:RMS", "RMS", "Hermès", AssetCategory.EU_STOCKS, "France", "Luxury", 2100.0, 20.0, 1.0, market_cap=220e9, unit="EUR"),
+        ]
+        win.load_snapshot_for_test(items, "LIVE · 2 assets")
+        app.processEvents()
+
+        assert not win._search_clear_action.isVisible()
+
+        # Searching while zoomed in resets zoom so results frame cleanly
+        win.canvas._zoom = win.canvas._target_zoom = 3.0
+        win.search_input.setText("hermes")
+        app.processEvents()
+        assert win._search_clear_action.isVisible()
+        assert [t.item.ticker for t in win.canvas._layout.tiles] == ["RMS"]
+        assert win.canvas._target_zoom == pytest.approx(1.0)
+
+        # Hidden-category hint when EU Stocks is unchecked while searching "hermes"
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert "hidden categories" in win.canvas._status_overlay
+
+        # Truly unmatched query shows direct no-match message
+        win.search_input.setText("zzzzzz")
+        app.processEvents()
+        assert 'No assets match "zzzzzz"' in win.canvas._status_overlay
+
+        # Clear action empties search and hides itself
+        win._search_clear_action.trigger()
+        app.processEvents()
+        assert win.search_input.text() == ""
+        assert not win._search_clear_action.isVisible()
+
+        # Esc clears search cleanly
+        win.search_input.setText("nvda")
+        app.processEvents()
+        win._escape()
+        app.processEvents()
+        assert win.search_input.text() == ""
+        assert not win.search_input.hasFocus()
+    finally:
+        win.close()

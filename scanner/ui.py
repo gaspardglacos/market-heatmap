@@ -757,16 +757,29 @@ class MainWindow(QMainWindow):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search ticker or asset...")
-        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setToolTip(
+            "Search by ticker, name, country, sector, or category (Ctrl+F · Esc to clear)\n"
+            "Examples: NVDA, ASML, 7203, nestle, japan autos, france luxury"
+        )
         self.search_input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.search_input.addAction(
             _make_svg_icon(SVG_SEARCH, color="#7e8594", size=13),
             QLineEdit.ActionPosition.LeadingPosition,
         )
+        # Custom high-contrast dark-theme clear button (Qt's built-in Windows
+        # clear icon renders faint dark-on-dark inside a #252932 QLineEdit).
+        self._search_clear_action = self.search_input.addAction(
+            _make_svg_icon(SVG_WIN_CLOSE, color="#9aa1b0", size=11),
+            QLineEdit.ActionPosition.TrailingPosition,
+        )
+        self._search_clear_action.setToolTip("Clear search (Esc)")
+        self._search_clear_action.setVisible(False)
+        self._search_clear_action.triggered.connect(self._clear_search)
         self.search_input.setMinimumWidth(110)
         self.search_input.setMaximumWidth(270)
         self.search_input.setFixedHeight(26)
         self.search_input.textChanged.connect(self._on_search_changed)
+        self.search_input.returnPressed.connect(self.search_input.clearFocus)
         tb_layout.addWidget(self.search_input, 1)
 
         # Subtle pill for manual polling interval (seconds + Enter)
@@ -1718,13 +1731,18 @@ class MainWindow(QMainWindow):
         if getattr(self, "_map_fullscreen", False) or not self.status_label.isVisible():
             self.canvas.show_toast(message)
 
+    def _clear_search(self) -> None:
+        if self.search_input.text():
+            self.search_input.clear()
+        self.search_input.clearFocus()
+
     def _focus_search(self) -> None:
         if self.search_input.isVisible():
             self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
             self.search_input.selectAll()
 
     def _escape(self) -> None:
-        """Esc leaves fullscreen first; otherwise clears FX currency filter or search."""
+        """Esc leaves fullscreen first; otherwise clears FX filter / search and unfocuses search."""
         if getattr(self, "_map_fullscreen", False):
             self._exit_map_fullscreen()
         elif self._filter_state.fx_currency or self.search_input.text():
@@ -1733,6 +1751,9 @@ class MainWindow(QMainWindow):
                 self.search_input.clear()
             else:
                 self._apply_filters()
+            self.search_input.clearFocus()
+        elif self.search_input.hasFocus():
+            self.search_input.clearFocus()
 
     def _enter_map_fullscreen(self) -> None:
         if getattr(self, "_map_fullscreen", False):
@@ -2003,6 +2024,7 @@ class MainWindow(QMainWindow):
             self.search_input.blockSignals(True)
             self.search_input.setText(search_raw)
             self.search_input.blockSignals(False)
+            self._search_clear_action.setVisible(True)
 
         # Watchlist. A single starred asset reads back as a bare string.
         watch_raw = s.value("v1/watchlist")
@@ -2108,6 +2130,9 @@ class MainWindow(QMainWindow):
 
     def _on_search_changed(self, text: str) -> None:
         self._filter_state.search_query = text
+        self._search_clear_action.setVisible(bool(text))
+        if self.canvas._zoom > 1.01 or self.canvas._target_zoom > 1.01:
+            self.canvas.reset_zoom()
         self._apply_filters()
 
     def _on_category_toggled(self) -> None:
@@ -2897,7 +2922,20 @@ class MainWindow(QMainWindow):
                 "or turn off Watchlist only."
             )
         elif self._all_items and not visible:
-            empty_msg = "No matching assets for the current filter."
+            q_txt = self._filter_state.search_query.strip()
+            if q_txt:
+                unfiltered_hits = filter_assets(
+                    self._all_items, FilterState(search_query=q_txt)
+                )
+                if unfiltered_hits:
+                    empty_msg = (
+                        f'No visible matches for "{q_txt}" — matches exist in hidden '
+                        "categories or filters (press Esc to clear)."
+                    )
+                else:
+                    empty_msg = f'No assets match "{q_txt}" — press Esc to clear search.'
+            else:
+                empty_msg = "No matching assets for the current filter."
 
         # Single batched canvas update: universe, pins, watchlist, color mode,
         # and visible items are handed over together so _recompute() runs once.

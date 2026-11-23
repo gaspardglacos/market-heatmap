@@ -474,3 +474,54 @@ def test_compute_fx_strength_guards_corrupt_duplicates_and_non_g8():
     usd_only = filter_assets(mixed, FilterState(fx_currency="USD"))
     assert len(usd_only) == 7
     assert all(it.category is AssetCategory.CURRENCIES and "USD" in it.ticker for it in usd_only)
+
+
+def test_filter_assets_search_handles_accents_punctuation_multiword_and_category():
+    items = [
+        make_item("RMS", "Hermès", AssetCategory.EU_STOCKS, "France", "Luxury"),
+        make_item("OR", "L'Oréal", AssetCategory.EU_STOCKS, "France", "Consumer"),
+        make_item("NESN", "Nestlé", AssetCategory.EU_STOCKS, "Switzerland", "Consumer"),
+        make_item("ACA", "Crédit Agricole", AssetCategory.EU_STOCKS, "France", "Banks"),
+        make_item("DB1", "Deutsche Börse", AssetCategory.EU_STOCKS, "Germany", "Exchanges"),
+        make_item("TOYOTA", "Toyota Motor (7203.T)", AssetCategory.ASIA_STOCKS, "Japan", "Autos"),
+        make_item("NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis"),
+        make_item("BRKB", "Berkshire Hathaway", AssetCategory.STOCKS, "Financials", "Diversified"),
+        make_item("EURUSD", "Euro / US Dollar", AssetCategory.CURRENCIES, "USD Majors", ""),
+        AssetItem(
+            id="Commodities:GOLD",
+            ticker="GOLD",
+            name="Gold",
+            category=AssetCategory.COMMODITIES,
+            group="Metals",
+            price=2700.0,
+            pct_1d=0.5,
+            unit="USD/t.oz",
+        ),
+    ]
+
+    def match(q: str) -> list[str]:
+        return [it.ticker for it in filter_assets(items, FilterState(search_query=q))]
+
+    # Diacritic-insensitive matching
+    assert match("hermes") == ["RMS"]
+    assert match("Hermès") == ["RMS"]
+    assert match("nestle") == ["NESN"]
+    assert match("credit agricole") == ["ACA"]
+    assert match("borse") == ["DB1"]
+
+    # Punctuation-tolerant matching (apostrophes, slashes, hyphens)
+    assert match("loreal") == ["OR"]
+    assert match("l'oreal") == ["OR"]
+    assert match("eur/usd") == ["EURUSD"]
+    assert match("brk-b") == ["BRKB"]
+    assert match("---") == []
+
+    # Multi-word AND across group, subgroup, and category display_name
+    assert match("france luxury") == ["RMS"]
+    assert match("japan autos") == ["TOYOTA"]
+    assert match("eu banks") == ["ACA"]
+    assert match("us semis") == ["NVDA"]
+
+    # Unit stays excluded so "USD" never leaks commodities
+    assert "GOLD" not in match("USD")
+    assert "EURUSD" in match("USD")
