@@ -2968,3 +2968,62 @@ def test_topbar_click_double_click_and_stale_drag_guard(tmp_path):
         assert win.isMaximized()
     finally:
         win.close()
+
+
+def test_win32_topbar_hit_test_classifies_caption_max_button_and_controls(tmp_path):
+    """Native Win32 WM_NCHITTEST classification exposes HTCAPTION on empty topbar
+    space (for Snap Layouts bar & Aero Snap), HTMAXBUTTON on max_btn (for Win11
+    Snap Layouts hover flyout), and HTCLIENT on all interactive controls.
+    """
+    from scanner.win_native import HTCAPTION, HTCLIENT, HTMAXBUTTON
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1280, 740)
+        win.show()
+        app.processEvents()
+
+        # Empty stretch space in topbar -> HTCAPTION (including y=0 edge)
+        tb_mid = win._topbar.mapTo(win, QPoint(win._topbar.width() // 2, 18))
+        assert win._hit_test_topbar_local(tb_mid) == HTCAPTION
+        assert win._hit_test_topbar_local(QPoint(tb_mid.x(), 0)) == HTCAPTION
+
+        # Status & session labels inside topbar -> HTCAPTION (generous drag target)
+        st_pt = win.status_label.mapTo(win, win.status_label.rect().center())
+        assert win._hit_test_topbar_local(st_pt) == HTCAPTION
+
+        # Maximize button -> HTMAXBUTTON (triggers Win11 Snap Layouts flyout)
+        mx_pt = win.max_btn.mapTo(win, win.max_btn.rect().center())
+        assert win._hit_test_topbar_local(mx_pt) == HTMAXBUTTON
+
+        # Interactive topbar controls -> HTCLIENT
+        for widget in (
+            win.search_input,
+            win._poll_island,
+            win.poll_input,
+            win.zoom_btn,
+            win.pin_btn,
+            win.fullscreen_btn,
+            win.min_btn,
+            win.close_btn,
+        ):
+            pt = widget.mapTo(win, widget.rect().center())
+            assert win._hit_test_topbar_local(pt) == HTCLIENT, f"{widget.objectName()} should be HTCLIENT"
+
+        # Canvas body -> HTCLIENT
+        body_pt = win.canvas.mapTo(win, win.canvas.rect().center())
+        assert win._hit_test_topbar_local(body_pt) == HTCLIENT
+
+        # Non-client max_btn visual state helper updates QSS properties cleanly
+        win._set_max_btn_nc_state(hover=True, pressed=False)
+        assert win.max_btn.property("ncHover") is True
+        assert not win.max_btn.property("ncPressed")
+        win._set_max_btn_nc_state(hover=False, pressed=True)
+        assert win.max_btn.property("ncHover") is False
+        assert win.max_btn.property("ncPressed") is True
+        win._set_max_btn_nc_state(hover=False, pressed=False)
+        assert win.max_btn.property("ncHover") is False
+        assert win.max_btn.property("ncPressed") is False
+    finally:
+        win.close()

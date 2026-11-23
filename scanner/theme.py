@@ -765,12 +765,14 @@ QPushButton#winBtn {
     padding: 0px;
 }
 
-QPushButton#winBtn:hover {
+QPushButton#winBtn:hover,
+QPushButton#winBtn[ncHover="true"] {
     background-color: #2d323e;
     color: #ffffff;
 }
 
-QPushButton#winBtn:pressed {
+QPushButton#winBtn:pressed,
+QPushButton#winBtn[ncPressed="true"] {
     background-color: #252a35;
 }
 

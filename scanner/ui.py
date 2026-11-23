@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import ctypes
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
 import time
+
+if sys.platform == "win32":
+    import ctypes.wintypes
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, QUrl, QVariantAnimation
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QComboBox,
     QFileDialog,
@@ -78,7 +84,31 @@ from scanner.theme import (
     _ui_font_family as _ui_font_family,
     load_app_icon,
 )
-from scanner.win_native import apply_dwm_to_widget, set_windows_app_id
+from scanner.win_native import (
+    HTCAPTION,
+    HTCLIENT,
+    HTMAXBUTTON,
+    NCCALCSIZE_PARAMS,
+    WM_ACTIVATE,
+    WM_LBUTTONUP,
+    WM_MOUSELEAVE,
+    WM_MOUSEMOVE,
+    WM_NCCALCSIZE,
+    WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP,
+    WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE,
+    adjust_maximized_client_rect,
+    apply_dwm_to_widget,
+    compute_nchittest_edge,
+    enable_native_frameless_for_widget,
+    get_window_hit_geometry,
+    set_windows_app_id,
+    track_nonclient_mouse_leave,
+    unpack_lparam_xy,
+)
 from scanner.workers import (
     ScannerWorker as ScannerWorker,
     VolumeWorker as VolumeWorker,
@@ -184,6 +214,9 @@ class MainWindow(QMainWindow):
         self._drag_offset: QPoint | None = None
         self._drag_press_global: QPoint | None = None
         self._drag_from_maximized: bool = False
+        self._native_win32_frame: bool = False
+        self._nc_max_hover: bool = False
+        self._nc_max_pressed: bool = False
 
         self._settings = (
             settings if settings is not None else QSettings(_SETTINGS_ORG, _SETTINGS_APP)
@@ -1150,18 +1183,138 @@ class MainWindow(QMainWindow):
         self.move(gp - self._drag_offset)
 
     def _sync_native_window_chrome(self) -> None:
-        """Apply native Windows 11 rounded corners & drop shadow when unmaximized."""
-        want_rounded = (
-            not self.isMaximized()
-            and not self.isFullScreen()
-            and not getattr(self, "_map_fullscreen", False)
-        )
+        """Apply native Windows 11 Snap/Aero-Snap styles, rounded corners, and shadow."""
+        # Gate on _map_fullscreen rather than isFullScreen(): on Windows with a
+        # hidden/auto-hide taskbar where rcWork == rcMonitor, Qt also sets
+        # WindowFullScreen on a maximized frameless window.
+        in_fullscreen = bool(getattr(self, "_map_fullscreen", False))
+        if not in_fullscreen:
+            self._native_win32_frame = enable_native_frameless_for_widget(self)
+        want_rounded = not self.isMaximized() and not in_fullscreen
         dwm_rounded = apply_dwm_to_widget(self, rounded=want_rounded)
         root = self.centralWidget()
-        if root is not None and bool(root.property("dwmRounded")) != dwm_rounded:
-            root.setProperty("dwmRounded", dwm_rounded)
+        hide_css_border = dwm_rounded or self.isMaximized()
+        if root is not None and bool(root.property("dwmRounded")) != hide_css_border:
+            root.setProperty("dwmRounded", hide_css_border)
             root.style().unpolish(root)
             root.style().polish(root)
+
+    def _set_max_btn_nc_state(
+        self,
+        *,
+        hover: bool | None = None,
+        pressed: bool | None = None,
+    ) -> None:
+        """Mirror Win32 non-client HTMAXBUTTON hover/pressed visuals onto max_btn."""
+        btn = getattr(self, "max_btn", None)
+        if btn is None:
+            return
+        changed = False
+        if hover is not None and hover != self._nc_max_hover:
+            self._nc_max_hover = hover
+            btn.setProperty("ncHover", hover)
+            changed = True
+        if pressed is not None and pressed != self._nc_max_pressed:
+            self._nc_max_pressed = pressed
+            btn.setProperty("ncPressed", pressed)
+            changed = True
+        if changed:
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _hit_test_topbar_local(self, local_pt: QPoint) -> int:
+        """Classify a window-local point for Win32 WM_NCHITTEST:
+        HTMAXBUTTON over max_btn (Windows 11 Snap Layouts flyout),
+        HTCLIENT over interactive topbar widgets, HTCAPTION over draggable titlebar space.
+        """
+        topbar = getattr(self, "_topbar", None)
+        if topbar is None or not topbar.isVisible():
+            return HTCLIENT
+        tb_pt = topbar.mapFrom(self, local_pt)
+        if tb_pt.y() < 0 and local_pt.y() >= 0:
+            tb_pt = QPoint(tb_pt.x(), 0)
+        if not topbar.rect().contains(tb_pt):
+            return HTCLIENT
+        max_btn = getattr(self, "max_btn", None)
+        if max_btn is not None and max_btn.isVisible():
+            mb_pt = max_btn.mapFrom(topbar, tb_pt)
+            if max_btn.rect().contains(mb_pt):
+                return HTMAXBUTTON
+        poll_island = getattr(self, "_poll_island", None)
+        w = topbar.childAt(tb_pt)
+        while w is not None and w is not topbar:
+            if w is poll_island or isinstance(w, (QAbstractButton, QLineEdit, QComboBox)):
+                return HTCLIENT
+            w = w.parentWidget()
+        return HTCAPTION
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            m = msg.message
+            if m == WM_NCCALCSIZE:
+                if msg.wParam:
+                    params = NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                    if not getattr(self, "_map_fullscreen", False):
+                        adjust_maximized_client_rect(int(msg.hWnd), params.rgrc[0])
+                    return True, 0
+            elif m == WM_NCHITTEST:
+                if getattr(self, "_map_fullscreen", False):
+                    return True, HTCLIENT
+                geom = get_window_hit_geometry(int(msg.hWnd))
+                if geom is not None:
+                    (wr_l, wr_t, wr_r, wr_b), (org_x, org_y), dpi, is_zoomed = geom
+                    x_phys, y_phys = unpack_lparam_xy(int(msg.lParam))
+                    if not is_zoomed:
+                        bw = max(5, round(self._EDGE_MARGIN * dpi / 96.0))
+                        edge_ht = compute_nchittest_edge(
+                            x_phys, y_phys, wr_l, wr_t, wr_r, wr_b, bw
+                        )
+                        if edge_ht is not None:
+                            return True, edge_ht
+                    dpr = self.devicePixelRatioF() or (dpi / 96.0) or 1.0
+                    local_pt = QPoint(
+                        int((x_phys - org_x) / dpr),
+                        int((y_phys - org_y) / dpr),
+                    )
+                    return True, self._hit_test_topbar_local(local_pt)
+            elif m == WM_NCMOUSEMOVE:
+                if int(msg.wParam) == HTMAXBUTTON:
+                    if not self._nc_max_hover:
+                        self._set_max_btn_nc_state(hover=True)
+                        track_nonclient_mouse_leave(int(msg.hWnd))
+                elif self._nc_max_hover:
+                    self._set_max_btn_nc_state(hover=False)
+                # Let DefWindowProc see hover so Windows 11 opens Snap Layouts flyout.
+                return False, 0
+            elif m == WM_NCLBUTTONDOWN:
+                if int(msg.wParam) == HTMAXBUTTON:
+                    self._set_max_btn_nc_state(hover=True, pressed=True)
+                    return True, 0
+            elif m == WM_NCLBUTTONUP:
+                if int(msg.wParam) == HTMAXBUTTON:
+                    was_pressed = self._nc_max_pressed
+                    self._set_max_btn_nc_state(hover=False, pressed=False)
+                    if was_pressed:
+                        self._toggle_maximized()
+                    return True, 0
+                if self._nc_max_pressed:
+                    self._set_max_btn_nc_state(pressed=False)
+            elif m == WM_NCLBUTTONDBLCLK:
+                if int(msg.wParam) == HTMAXBUTTON:
+                    return True, 0
+            elif m in (WM_NCMOUSELEAVE, WM_MOUSELEAVE, WM_LBUTTONUP):
+                if self._nc_max_hover or self._nc_max_pressed:
+                    self._set_max_btn_nc_state(hover=False, pressed=False)
+            elif m == WM_MOUSEMOVE:
+                if self._nc_max_hover:
+                    self._set_max_btn_nc_state(hover=False)
+            elif m == WM_ACTIVATE:
+                if (int(msg.wParam) & 0xFFFF) == 0 and (
+                    self._nc_max_hover or self._nc_max_pressed
+                ):
+                    self._set_max_btn_nc_state(hover=False, pressed=False)
+        return super().nativeEvent(eventType, message)
 
     def _sync_max_button_icon(self) -> None:
         is_max = self.isMaximized()
@@ -1323,7 +1476,8 @@ class MainWindow(QMainWindow):
         # Edge-to-edge frameless resize: any edge-touching widget reports
         # pointer activity within _EDGE_MARGIN of the outer window perimeter.
         if (
-            watched in self._edge_widgets_set
+            not self._native_win32_frame
+            and watched in self._edge_widgets_set
             and self._drag_offset is None
             and not self.isMaximized()
             and not self.isFullScreen()
