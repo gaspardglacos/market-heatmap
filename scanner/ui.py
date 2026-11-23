@@ -182,6 +182,8 @@ class MainWindow(QMainWindow):
         self._resize_start_geo: QRect | None = None
         self._resize_start_pos: QPoint | None = None
         self._drag_offset: QPoint | None = None
+        self._drag_press_global: QPoint | None = None
+        self._drag_from_maximized: bool = False
 
         self._settings = (
             settings if settings is not None else QSettings(_SETTINGS_ORG, _SETTINGS_APP)
@@ -1098,6 +1100,54 @@ class MainWindow(QMainWindow):
     # ---- Frameless window: drag to move, edges to resize, double-click to maximize ----
 
     _EDGE_MARGIN = 6
+    _DRAG_RESTORE_THRESHOLD = 6
+
+    def _clear_window_drag(self) -> None:
+        self._drag_offset = None
+        self._drag_press_global = None
+        self._drag_from_maximized = False
+
+    def _restore_for_drag(self, gp: QPoint) -> None:
+        """Un-maximize during a topbar drag and anchor the restored window under gp."""
+        press = self._drag_press_global if self._drag_press_global is not None else gp
+        old_geo = self.frameGeometry()
+        tb_left_before = self._topbar.mapTo(self, QPoint(0, 0)).x()
+        tb_w_before = max(1, self._topbar.width())
+        tb_ratio = max(
+            0.0,
+            min(1.0, (press.x() - (old_geo.left() + tb_left_before)) / tb_w_before),
+        )
+        min_y = self._EDGE_MARGIN + 2
+        max_y = max(min_y, self._topbar.height() - 4)
+        offset_y = max(min_y, min(max_y, press.y() - old_geo.top()))
+
+        # Read normalGeometry() before showNormal(): on some QPA backends
+        # (including offscreen), the restored width briefly lags until resize runs.
+        pre_norm = self.normalGeometry()
+        norm_w = pre_norm.width() if pre_norm.isValid() and pre_norm.width() > 0 else 0
+
+        self.showNormal()
+        self._sync_max_button_icon()
+        self._sync_native_window_chrome()
+
+        if norm_w <= 0:
+            norm_w = self.width()
+        tb_left = (
+            self._sidebar_width
+            if self._sidebar_pinned
+            else (self.collapsed_rail.width() if self.collapsed_rail.isVisible() else 0)
+        )
+        restored_tb_w = max(1, norm_w - tb_left)
+        raw_anchor_x = tb_left + int(round(tb_ratio * restored_tb_w))
+        max_anchor_x = max(16, norm_w - 150)
+        min_anchor_x = min(tb_left + 16, max_anchor_x)
+        anchor_x = max(min_anchor_x, min(max_anchor_x, raw_anchor_x))
+
+        self._drag_offset = QPoint(anchor_x, offset_y)
+        self._drag_press_global = None
+        self._drag_from_maximized = False
+        self._set_edge_cursor_shape(None)
+        self.move(gp - self._drag_offset)
 
     def _sync_native_window_chrome(self) -> None:
         """Apply native Windows 11 rounded corners & drop shadow when unmaximized."""
@@ -1274,7 +1324,9 @@ class MainWindow(QMainWindow):
         # pointer activity within _EDGE_MARGIN of the outer window perimeter.
         if (
             watched in self._edge_widgets_set
+            and self._drag_offset is None
             and not self.isMaximized()
+            and not self.isFullScreen()
             and not getattr(self, "_map_fullscreen", False)
         ):
             if et == QEvent.Type.MouseMove:
@@ -1308,23 +1360,41 @@ class MainWindow(QMainWindow):
                 return True
 
         if watched is getattr(self, "_topbar", None):
-            # The topbar is the title bar: drag empty space, double-click maximizes.
+            # The topbar is the title bar: drag empty space (including drag-to-restore
+            # from maximized), double-click maximizes/restores.
             if et == QEvent.Type.MouseButtonPress:
                 if event.button() == Qt.MouseButton.LeftButton:
-                    self._drag_offset = (
-                        event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-                    )
+                    gp = event.globalPosition().toPoint()
+                    self._drag_press_global = gp
+                    self._drag_from_maximized = self.isMaximized() or self.isFullScreen()
+                    self._drag_offset = gp - self.frameGeometry().topLeft()
                     return True
             elif et == QEvent.Type.MouseMove:
-                if self._drag_offset is not None and not self.isMaximized():
-                    self.move(event.globalPosition().toPoint() - self._drag_offset)
+                if self._drag_offset is not None:
+                    if not (event.buttons() & Qt.MouseButton.LeftButton):
+                        self._clear_window_drag()
+                        return False
+                    gp = event.globalPosition().toPoint()
+                    if self._drag_from_maximized:
+                        if (
+                            self._drag_press_global is not None
+                            and (gp - self._drag_press_global).manhattanLength()
+                            < self._DRAG_RESTORE_THRESHOLD
+                        ):
+                            return True
+                        self._restore_for_drag(gp)
+                    else:
+                        self.move(gp - self._drag_offset)
                     return True
             elif et == QEvent.Type.MouseButtonRelease:
-                self._drag_offset = None
-                return True
+                if self._drag_offset is not None or event.button() == Qt.MouseButton.LeftButton:
+                    self._clear_window_drag()
+                    return True
             elif et == QEvent.Type.MouseButtonDblClick:
-                self._toggle_maximized()
-                return True
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._clear_window_drag()
+                    self._toggle_maximized()
+                    return True
         elif et == QEvent.Type.Enter and watched is getattr(self, "collapsed_rail", None):
             if not self._sidebar_pinned:
                 self._show_hover_drawer()

@@ -2805,3 +2805,166 @@ def test_resize_after_live_tick_preserves_fresh_items_and_tooltip_cache_safety(t
         assert not win.canvas._tooltip_timer.isActive()
     finally:
         win.close()
+
+
+def test_topbar_drag_from_maximized_restores_and_moves(tmp_path):
+    """Grabbing and dragging the top bar while maximized restores to normal size,
+    anchors proportionally under the cursor (away from caption buttons), and keeps dragging.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 620)
+        win.move(80, 60)
+        win.show()
+        app.processEvents()
+
+        win.showMaximized()
+        app.processEvents()
+        assert win.isMaximized()
+        assert win.max_btn.toolTip() == "Restore down"
+
+        tb = win._topbar
+
+        def send(kind, local: QPoint, glob: QPoint, btn, btns):
+            ev = QMouseEvent(
+                kind,
+                QPointF(local),
+                QPointF(glob),
+                btn,
+                btns,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(tb, ev)
+            app.processEvents()
+
+        local_press = QPoint(tb.width() // 2, 14)
+        g0 = tb.mapToGlobal(local_press)
+        send(
+            QEvent.Type.MouseButtonPress,
+            local_press,
+            g0,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+        )
+
+        # Tiny sub-threshold jitter must not un-maximize
+        send(
+            QEvent.Type.MouseMove,
+            local_press + QPoint(1, 2),
+            g0 + QPoint(1, 2),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+        )
+        assert win.isMaximized()
+
+        # Dragging past threshold restores and anchors window beneath the pointer
+        drag1 = g0 + QPoint(0, 20)
+        send(
+            QEvent.Type.MouseMove,
+            local_press + QPoint(0, 20),
+            drag1,
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+        )
+        assert not win.isMaximized()
+        assert win.max_btn.toolTip() == "Maximize"
+        pos_after_restore = win.frameGeometry().topLeft()
+        rel_x = drag1.x() - pos_after_restore.x()
+        rel_y = drag1.y() - pos_after_restore.y()
+        # Cursor stays horizontally inside the restored topbar and clear of right caption buttons
+        assert win._sidebar_width <= rel_x <= win.width() - 140
+        assert win._EDGE_MARGIN < rel_y < tb.height()
+        # Active drag must not trigger a top-edge resize cursor
+        assert win._edge_cursor_shape is None
+
+        # Continued dragging moves the restored window 1:1 with the cursor
+        drag2 = drag1 + QPoint(70, 45)
+        send(
+            QEvent.Type.MouseMove,
+            local_press + QPoint(70, 65),
+            drag2,
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+        )
+        assert win.frameGeometry().topLeft() == pos_after_restore + QPoint(70, 45)
+
+        # Release ends the drag cleanly; subsequent hover motion must not move window
+        send(
+            QEvent.Type.MouseButtonRelease,
+            local_press,
+            drag2,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+        )
+        assert win._drag_offset is None
+        assert win._drag_press_global is None
+        assert win._drag_from_maximized is False
+
+        final_pos = win.frameGeometry().topLeft()
+        send(
+            QEvent.Type.MouseMove,
+            local_press,
+            drag2 + QPoint(50, 50),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+        )
+        assert win.frameGeometry().topLeft() == final_pos
+    finally:
+        win.close()
+
+
+def test_topbar_click_double_click_and_stale_drag_guard(tmp_path):
+    """Clicks with micro-jitter stay maximized, double-click toggles maximize,
+    right double-click is ignored, and hover without LeftButton clears stale drag state.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1000, 620)
+        win.show()
+        app.processEvents()
+        win.showMaximized()
+        app.processEvents()
+        assert win.isMaximized()
+
+        tb = win._topbar
+        local_pt = QPoint(tb.width() // 2, 16)
+        g0 = tb.mapToGlobal(local_pt)
+
+        def send(kind, glob: QPoint, btn, btns):
+            ev = QMouseEvent(
+                kind,
+                QPointF(local_pt),
+                QPointF(glob),
+                btn,
+                btns,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(tb, ev)
+            app.processEvents()
+
+        # Press + 2px jitter + release -> stays maximized
+        send(QEvent.Type.MouseButtonPress, g0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        send(QEvent.Type.MouseMove, g0 + QPoint(1, 1), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        send(QEvent.Type.MouseButtonRelease, g0 + QPoint(1, 1), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+        assert win.isMaximized()
+
+        # Right double-click must not toggle maximize
+        send(QEvent.Type.MouseButtonDblClick, g0, Qt.MouseButton.RightButton, Qt.MouseButton.RightButton)
+        assert win.isMaximized()
+
+        # Left double-click restores, then maximizes again
+        send(QEvent.Type.MouseButtonDblClick, g0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        assert not win.isMaximized()
+        send(QEvent.Type.MouseButtonDblClick, g0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        assert win.isMaximized()
+
+        # Stale drag state without LeftButton held clears without moving/restoring
+        send(QEvent.Type.MouseButtonPress, g0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        assert win._drag_offset is not None
+        send(QEvent.Type.MouseMove, g0 + QPoint(0, 40), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+        assert win._drag_offset is None
+        assert win.isMaximized()
+    finally:
+        win.close()
