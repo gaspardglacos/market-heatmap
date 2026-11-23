@@ -8,11 +8,20 @@ import math
 
 class AssetCategory(str, Enum):
     STOCKS = "Stocks"
+    EU_STOCKS = "EU Stocks"
+    ASIA_STOCKS = "Asia Stocks"
     INDEXES = "Indexes"
     CRYPTOS = "Cryptos"
     BONDS = "Bonds"
     CURRENCIES = "Currencies"
     COMMODITIES = "Commodities"
+
+    @property
+    def display_name(self) -> str:
+        """User-facing label (keeps STOCKS.value == 'Stocks' for QSettings/ID compatibility)."""
+        if self is AssetCategory.STOCKS:
+            return "US Stocks"
+        return self.value
 
 
 # Canonical G8 currencies in interbank base/quote priority order.
@@ -433,3 +442,11 @@ def asset_page_url(item: AssetItem) -> str | None:
     if not path.startswith("/"):
         path = "/" + path
     return TE_BASE_URL + path
+
+
+def asset_source_name(item: AssetItem) -> str:
+    """Human-readable site name for an asset's clickable external quote page."""
+    url = (item.url or "").lower()
+    if "finance.yahoo.com" in url:
+        return "Yahoo Finance"
+    return "Trading Economics"

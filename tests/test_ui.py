@@ -3145,3 +3145,93 @@ def test_extended_hours_ios_switch_toggles_live_premarket_vs_frozen_close(tmp_pa
         assert not win_open._ext_hours_wrap.isVisible()
     finally:
         win_open.close()
+
+
+def test_eu_and_asia_stocks_sidebar_labels_health_merge_and_tooltips(tmp_path):
+    """Sidebar lists US Stocks, EU Stocks, Asia Stocks in order; TE and Intl
+    health reports merge without clobbering dots; EU/Asia tooltips show native
+    currency + Yahoo Finance link and are unaffected by US session freezing.
+    """
+    from scanner.te_client import CategoryHealth
+
+    class _AlwaysPreClock(SessionClock):
+        def is_trading_day(self, day) -> bool:
+            return True
+
+        def state_at(self, moment):
+            return SessionState.PRE
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path), session_clock=_AlwaysPreClock())
+    try:
+        win.resize(1360, 760)
+        win.show()
+        app.processEvents()
+
+        # Sidebar category button order & US Stocks rename
+        labels = [win.category_checks[cat].text().strip() for cat in AssetCategory]
+        assert labels == [
+            "US Stocks",
+            "EU Stocks",
+            "Asia Stocks",
+            "Indexes",
+            "Cryptos",
+            "Bonds",
+            "Currencies",
+            "Commodities",
+        ]
+        # Internal enum value stays "Stocks" for QSettings / ID compatibility
+        assert AssetCategory.STOCKS.value == "Stocks"
+        assert AssetCategory.STOCKS.display_name == "US Stocks"
+
+        # Load US + EU + Asia stocks together
+        items = [
+            AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 125.53, -20.45, -14.01, market_cap=3.1e12, url="/nvda:us"),
+            AssetItem("EU Stocks:ASML", "ASML", "ASML", AssetCategory.EU_STOCKS, "Benelux", "Semis", 1220.6, 52.5, 4.50, market_cap=515e9, dollar_volume=400e6, url="https://finance.yahoo.com/quote/ASML.AS", unit="EUR"),
+            AssetItem("Asia Stocks:TSMC", "TSMC", "TSMC (2330.TW)", AssetCategory.ASIA_STOCKS, "Taiwan", "Semis", 2030.0, 30.0, 1.50, market_cap=1.6e12, dollar_volume=4.2e9, url="https://finance.yahoo.com/quote/2330.TW", unit="TWD"),
+        ]
+        win.load_snapshot_for_test(items, "LIVE · 3 assets")
+        app.processEvents()
+
+        # Health updates from TE worker and Intl worker merge cleanly without clobbering
+        win._on_category_health({
+            AssetCategory.STOCKS: CategoryHealth(AssetCategory.STOCKS, ok=True, item_count=494),
+        })
+        assert win._category_dot_state[AssetCategory.STOCKS] == "live"
+        win._on_category_health({
+            AssetCategory.EU_STOCKS: CategoryHealth(AssetCategory.EU_STOCKS, ok=True, item_count=114),
+            AssetCategory.ASIA_STOCKS: CategoryHealth(AssetCategory.ASIA_STOCKS, ok=True, item_count=96),
+        })
+        assert win._category_dot_state[AssetCategory.STOCKS] == "live"
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "live"
+        assert win._category_dot_state[AssetCategory.ASIA_STOCKS] == "live"
+
+        # Empty health reset still clears all dots back to stale
+        win._on_category_health({})
+        assert win._category_dot_state[AssetCategory.STOCKS] == "stale"
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "stale"
+
+        # Tooltips show display_name, native currency unit, Yahoo Finance link, and no US session freeze note on EU/Asia
+        nvda_tip = win.canvas._format_tooltip(_by_ticker(win, "NVDA"))
+        asml_tip = win.canvas._format_tooltip(_by_ticker(win, "ASML"))
+        tsmc_tip = win.canvas._format_tooltip(_by_ticker(win, "TSMC"))
+        assert "US Stocks" in nvda_tip
+        assert "Trading Economics" in nvda_tip
+        assert "not live" in nvda_tip
+
+        assert "EU Stocks · Benelux / Semis" in asml_tip
+        assert "1,220.60 EUR" in asml_tip
+        assert "Yahoo Finance" in asml_tip
+        assert "not live" not in asml_tip
+
+        assert "Asia Stocks · Taiwan / Semis" in tsmc_tip
+        assert "2,030.00 TWD" in tsmc_tip
+        assert "Yahoo Finance" in tsmc_tip
+        assert "not live" not in tsmc_tip
+
+        # Pinning an EU/Asia country group does not collide with US Stocks
+        win._on_pin_toggled(AssetCategory.EU_STOCKS, "Benelux")
+        assert win._filter_state.pinned_groups == {AssetCategory.EU_STOCKS: "Benelux"}
+        assert "Benelux (EU Stocks)" in win.summary_label.text()
+    finally:
+        win.close()

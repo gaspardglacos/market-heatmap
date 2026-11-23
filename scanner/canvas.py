@@ -14,6 +14,7 @@ from scanner.models import (
     ColorMode,
     SizeMode,
     Timeframe,
+    asset_source_name,
     change_to_rgb,
     format_market_cap,
     format_pct,
@@ -909,7 +910,7 @@ class TreemapCanvas(QWidget):
             html = (
                 ("Unpin " if pinned else "Pin only ")
                 + f"<b>{grp}</b>"
-                + ("" if pinned else f" in {cat.value}")
+                + ("" if pinned else f" in {cat.display_name}")
             )
             QToolTip.showText(gpos, html, self)
             self._tooltip_visible = True
@@ -1095,7 +1096,7 @@ class TreemapCanvas(QWidget):
         price_str = format_price(item.price, item.category, item.ticker) + unit
         lines = [
             f"<b>{item.ticker}</b> — {item.name}",
-            f"<span style='color:#9aa6bd'>{item.category.value} · {item.group}"
+            f"<span style='color:#9aa6bd'>{item.category.display_name} · {item.group}"
             + (f" / {item.subgroup}" if item.subgroup else "")
             + "</span>",
             f"{price_lbl}: <b>{price_str}</b>",
@@ -1112,7 +1113,7 @@ class TreemapCanvas(QWidget):
             )
         if item.url:
             lines.append(
-                "<span style='color:#6f7a8d'>Double-click to open on Trading Economics</span>"
+                f"<span style='color:#6f7a8d'>Double-click to open on {asset_source_name(item)}</span>"
             )
         return "<br>".join(lines)
 
@@ -1414,7 +1415,7 @@ class TreemapCanvas(QWidget):
             if hx + hw < 0 or hx > cw or hy + hh < 0 or hy > ch:
                 continue
             painter.fillRect(QRectF(hx, hy, hw, hh), _CLR_CAT_HDR)
-            txt = cbox.category.value.upper()
+            txt = cbox.category.display_name.upper()
             if not interacting:
                 txt = cat_fm.elidedText(txt, elide_right, max(10, int(hw - 8)))
             painter.drawText(QRectF(hx + 6.0, hy, hw - 10.0, hh), align_left, txt)

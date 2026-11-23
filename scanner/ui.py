@@ -40,6 +40,7 @@ from scanner.models import (
     Timeframe,
     TIMEFRAME_COLOR_SCALE,
     asset_page_url,
+    asset_source_name,
     change_to_rgb,
     color_stops,
     compute_fx_strength,
@@ -114,6 +115,7 @@ from scanner.win_native import (
 )
 from scanner.workers import (
     ExtendedHoursWorker as ExtendedHoursWorker,
+    IntlStocksWorker as IntlStocksWorker,
     ScannerWorker as ScannerWorker,
     VolumeWorker as VolumeWorker,
     _remaining_wait as _remaining_wait,
@@ -155,7 +157,7 @@ class MainWindow(QMainWindow):
         "off": "color: #6b7280; font-size: 8px; background: transparent;",
     }
     _DOT_TOOLTIPS = {
-        "live": "Live Socket.IO feed",
+        "live": "Live feed",
         "stale": "Feed quiet or cooling down",
         "error": "Feed error or rate-limited",
         "off": "Category disabled",
@@ -280,6 +282,8 @@ class MainWindow(QMainWindow):
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
         self._ext_worker: ExtendedHoursWorker | None = None
+        self._intl_worker: IntlStocksWorker | None = None
+        self._category_health: dict[AssetCategory, object] = {}
 
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
@@ -326,6 +330,17 @@ class MainWindow(QMainWindow):
             self._ext_worker.quotes_ready.connect(self._on_extended_quotes_ready)
             self._sync_extended_hours_worker()
             self._ext_worker.start()
+
+            self._intl_worker = IntlStocksWorker(
+                poll_interval=max(15.0, self._current_poll_interval)
+            )
+            self._intl_worker.snapshot_ready.connect(self._on_snapshot)
+            self._intl_worker.category_health_ready.connect(self._on_category_health)
+            if verbose:
+                self._intl_worker.snapshot_ready.connect(self._verbose_snapshot)
+            if restored_categories is not None:
+                self._intl_worker.set_enabled_categories(restored_categories)
+            self._intl_worker.start()
 
     def _build_ui(self, poll_interval: float) -> None:
         root = QFrame()
@@ -437,7 +452,7 @@ class MainWindow(QMainWindow):
             row_l = QHBoxLayout(row)
             row_l.setContentsMargins(0, 0, 0, 0)
             row_l.setSpacing(4)
-            btn = QPushButton(f"  {cat.value}")
+            btn = QPushButton(f"  {cat.display_name}")
             btn.setObjectName("viewAsBtn")
             btn.setIcon(_make_svg_icon(CATEGORY_SVGS[cat], color="#c2c8d4", size=13))
             btn.setIconSize(QSize(13, 13))
@@ -2037,6 +2052,8 @@ class MainWindow(QMainWindow):
             self._current_poll_interval = actual
             if self._worker is not None:
                 self._worker.set_poll_interval(actual)
+            if self._intl_worker is not None:
+                self._intl_worker.set_poll_interval(max(10.0, actual))
             self.poll_input.setText(f"{int(actual)}" if actual.is_integer() else f"{actual:g}")
             self.poll_input.clearFocus()
             self._poll_island.setStyleSheet("")
@@ -2056,6 +2073,9 @@ class MainWindow(QMainWindow):
             self._filter_state.fx_currency = None
         if self._worker is not None:
             self._worker.set_enabled_categories(enabled)
+        if self._intl_worker is not None:
+            self._intl_worker.set_enabled_categories(enabled)
+        self._refresh_category_dots()
         self._rebuild_group_checkboxes()
         self._apply_filters()
 
@@ -2399,14 +2419,14 @@ class MainWindow(QMainWindow):
                 f"US {session_name} (live extended hours)"
             )
             self.session_label.setToolTip(
-                f"{state.value} — showing live US {session_name} quotes for Stocks. "
+                f"{state.value} — showing live US {session_name} quotes for US Stocks. "
                 "Switch OFF to freeze on the last completed regular session."
             )
         else:
             self.canvas.set_session_note("Last completed US session — not live")
             self.session_label.setToolTip(
-                f"{state.value} — stocks show the last completed US session while closed. "
-                "Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
+                f"{state.value} — US Stocks show the last completed US session while closed. "
+                "EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
             )
         self._sync_extended_hours_worker()
         self._update_responsive_chrome()
@@ -2417,10 +2437,15 @@ class MainWindow(QMainWindow):
         if not self._restoring_state:
             self._reapply_session_items()
 
+    def _format_live_status(self, status: str) -> str:
+        if status.startswith("LIVE ·") and self._all_items:
+            return f"LIVE · {len(self._all_items)} assets"
+        return status
+
     def _on_heartbeat(self, status: str) -> None:
         """Fast path when a poll tick confirmed zero price/pct changes across all feeds."""
         self._last_update_str = time.strftime("%H:%M:%S")
-        self.status_label.setText(f"{status} · {self._last_update_str}")
+        self.status_label.setText(f"{self._format_live_status(status)} · {self._last_update_str}")
         self._refresh_session_state()
 
     def _set_status_dot_style(self, style: str) -> None:
@@ -2447,7 +2472,7 @@ class MainWindow(QMainWindow):
                 self._ext_worker.submit_items(self._raw_items)
         self._last_update_str = time.strftime("%H:%M:%S")
         self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
-        self.status_label.setText(f"{status} · {self._last_update_str}")
+        self.status_label.setText(f"{self._format_live_status(status)} · {self._last_update_str}")
         self._refresh_session_state()
         self._rebuild_group_checkboxes()
         self._apply_filters()
@@ -2641,17 +2666,17 @@ class MainWindow(QMainWindow):
                         state[idx] = (False, prev_txt)
             self._mover_tickers[kind] = tickers
 
-    def _on_category_health(self, health: dict) -> None:
+    def _refresh_category_dots(self) -> None:
         for cat, dot in self._category_dots.items():
             if cat not in self._filter_state.enabled_categories:
                 state = "off"
             else:
-                h = health.get(cat)
+                h = self._category_health.get(cat)
                 if h is None:
                     state = "stale"  # no report yet (startup or cooldown)
-                elif h.rate_limited_status is not None or not h.ok:
+                elif getattr(h, "rate_limited_status", None) is not None or not getattr(h, "ok", False):
                     state = "error"
-                elif h.stale:
+                elif getattr(h, "stale", False):
                     state = "stale"
                 else:
                     state = "live"
@@ -2659,6 +2684,15 @@ class MainWindow(QMainWindow):
                 self._category_dot_state[cat] = state
                 dot.setStyleSheet(self._DOT_STYLES[state])
                 dot.setToolTip(self._DOT_TOOLTIPS[state])
+
+    def _on_category_health(self, health: dict) -> None:
+        # Merge per-worker health reports so TE feeds and EU/Asia feeds never
+        # clobber each other's status dots; an empty dict resets all cached health.
+        if not health:
+            self._category_health.clear()
+        else:
+            self._category_health.update(health)
+        self._refresh_category_dots()
 
     def _on_startup_progress(self, opened: int, total: int) -> None:
         self.canvas.set_loading_progress(opened, total)
@@ -2669,14 +2703,14 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _on_asset_activated(self, item: AssetItem) -> None:
-        """Open the asset's Trading Economics page in the default browser."""
+        """Open the asset's quote page (Trading Economics or Yahoo Finance) in the browser."""
         url = asset_page_url(item)
         if not url:
             # The source page exposed no link for this asset; nothing to open.
             self.status_label.setText(f"No page available for {item.ticker}")
             return
         QDesktopServices.openUrl(QUrl(url))
-        self.status_label.setText(f"Opened {item.ticker} on Trading Economics")
+        self.status_label.setText(f"Opened {item.ticker} on {asset_source_name(item)}")
 
     def _toggle_watch(self, item: AssetItem) -> None:
         """Star or unstar an asset (Ctrl+click on its tile)."""
@@ -2730,7 +2764,7 @@ class MainWindow(QMainWindow):
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
         if not self._filter_state.enabled_categories:
-            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, Bonds, Currencies, or Commodities in the sidebar."
+            empty_msg = "All categories hidden — enable US Stocks, EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies, or Commodities in the sidebar."
         elif not visible and self._filter_state.watch_only:
             empty_msg = (
                 "Watchlist is empty — Ctrl+click a tile to star it, "
@@ -2781,7 +2815,7 @@ class MainWindow(QMainWindow):
         pin_note = ""
         if self._filter_state.pinned_groups:
             names = ", ".join(
-                f"{g} ({c.value})"
+                f"{g} ({c.display_name})"
                 for c, g in sorted(
                     self._filter_state.pinned_groups.items(), key=lambda kv: kv[0].value
                 )
@@ -2899,6 +2933,11 @@ class MainWindow(QMainWindow):
             if not self._ext_worker.wait(2000):
                 self._ext_worker.terminate()
                 self._ext_worker.wait(500)
+        if self._intl_worker is not None:
+            self._intl_worker.stop()
+            if not self._intl_worker.wait(2000):
+                self._intl_worker.terminate()
+                self._intl_worker.wait(500)
         if self._worker is not None:
             self._worker.stop()
             if not self._worker.wait(4000):

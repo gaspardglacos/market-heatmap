@@ -8,8 +8,16 @@ import time
 
 from PySide6.QtCore import QThread, Signal
 
+from scanner.intl_stocks import (
+    ALL_INTL_STOCK_SPECS,
+    INTL_STOCK_CATEGORIES,
+    HistoryAnchors,
+    fetch_intl_history_anchors,
+    fetch_intl_stocks_quotes,
+    specs_for_categories,
+)
 from scanner.models import AssetCategory, AssetItem
-from scanner.te_client import TradingEconomicsClient
+from scanner.te_client import CategoryHealth, TE_CATEGORIES, TradingEconomicsClient
 from scanner.volume_client import (
     fetch_dollar_volumes,
     fetch_stock_session_quotes,
@@ -265,6 +273,165 @@ def _remaining_wait(cycle_start: float, interval: float, now: float) -> float:
     return max(0.0, cycle_start + interval - now)
 
 
+class IntlStocksWorker(QThread):
+    """Background worker streaming curated EU & Asia blue-chip stocks via Yahoo Finance.
+
+    - Live 1D prices, USD-normalized market caps, and USD dollar volumes load
+      in ~400ms (2 compact batch requests) on a gentle cadence (min 10s, default 15s).
+    - 1W / 1M / YTD / YoY anchor closes fetch once in a background daemon thread
+      so multi-timeframe returns populate cleanly without delaying initial paint.
+    """
+
+    snapshot_ready = Signal(list, str)
+    category_health_ready = Signal(dict)
+
+    def __init__(self, poll_interval: float = 15.0) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._poll_interval = max(10.0, float(poll_interval))
+        self._enabled_categories: set[AssetCategory] = set(INTL_STOCK_CATEGORIES)
+        self._stop = False
+        self._wake = threading.Event()
+        self._anchors: dict[str, HistoryAnchors] = {}
+        self._anchors_ver: int = 0
+        self._history_started: bool = False
+        self._last_sig: tuple[tuple[str, float | None, float | None], ...] = ()
+        self._last_anchors_ver: int = -1
+        self._next_fetch_at: float = 0.0
+        self._fail_streak: int = 0
+
+    def set_enabled_categories(self, categories: set[AssetCategory]) -> None:
+        intl = set(categories) & INTL_STOCK_CATEGORIES
+        with self._lock:
+            added = bool(intl - self._enabled_categories)
+            self._enabled_categories = intl
+            if added:
+                self._next_fetch_at = 0.0
+        if added:
+            self._wake.set()
+
+    def set_poll_interval(self, seconds: float) -> None:
+        with self._lock:
+            self._poll_interval = max(10.0, float(seconds))
+        self._wake.set()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop = True
+        self._wake.set()
+
+    def _start_history_fetch_once(self) -> None:
+        with self._lock:
+            if self._history_started or self._stop:
+                return
+            self._history_started = True
+
+        def _bg() -> None:
+            try:
+                anchors = fetch_intl_history_anchors(ALL_INTL_STOCK_SPECS)
+            except Exception:
+                anchors = {}
+            with self._lock:
+                if self._stop:
+                    return
+                if anchors:
+                    self._anchors = anchors
+                    self._anchors_ver += 1
+                    self._next_fetch_at = 0.0
+                else:
+                    # Allow retry on a subsequent cycle if offline at startup.
+                    self._history_started = False
+            if anchors:
+                self._wake.set()
+
+        threading.Thread(
+            target=_bg, name="intl-history-anchors", daemon=True
+        ).start()
+
+    def run(self) -> None:
+        yf_data = None
+        while True:
+            with self._lock:
+                if self._stop:
+                    return
+                enabled = set(self._enabled_categories)
+                now = time.perf_counter()
+                wait_s = (
+                    max(0.0, self._next_fetch_at - now)
+                    if enabled
+                    else 3600.0
+                )
+            if wait_s > 0.0:
+                self._wake.wait(timeout=wait_s)
+            self._wake.clear()
+            with self._lock:
+                if self._stop:
+                    return
+                enabled = set(self._enabled_categories)
+                if not enabled or time.perf_counter() < self._next_fetch_at:
+                    continue
+                anchors_copy = dict(self._anchors)
+                anchors_ver = self._anchors_ver
+                interval = self._poll_interval
+
+            specs = specs_for_categories(enabled)
+            if not specs:
+                continue
+
+            items: list[AssetItem] = []
+            try:
+                if yf_data is None:
+                    import yfinance as yf  # type: ignore[import-untyped]
+
+                    yf_data = yf.data.YfData()
+                items = fetch_intl_stocks_quotes(
+                    specs, anchors=anchors_copy, yf_data=yf_data
+                )
+            except Exception:
+                items = []
+                yf_data = None
+
+            now_perf = time.perf_counter()
+            health: dict[AssetCategory, CategoryHealth] = {}
+            counts: dict[AssetCategory, int] = {c: 0 for c in enabled}
+            for it in items:
+                if it.category in counts:
+                    counts[it.category] += 1
+
+            for cat in enabled:
+                cnt = counts.get(cat, 0)
+                health[cat] = CategoryHealth(
+                    category=cat,
+                    ok=cnt > 0,
+                    item_count=cnt,
+                    heartbeat_age_s=0.0 if cnt > 0 else None,
+                    stale=cnt == 0,
+                )
+
+            if items:
+                sig = tuple((it.id, it.price, it.pct_1d) for it in items)
+                changed = (
+                    sig != self._last_sig
+                    or anchors_ver != self._last_anchors_ver
+                )
+                with self._lock:
+                    self._fail_streak = 0
+                    self._next_fetch_at = now_perf + interval
+                if changed:
+                    self._last_sig = sig
+                    self._last_anchors_ver = anchors_ver
+                    self.snapshot_ready.emit(items, f"LIVE · {len(items)} assets")
+                self.category_health_ready.emit(health)
+                self._start_history_fetch_once()
+            else:
+                yf_data = None
+                with self._lock:
+                    self._fail_streak += 1
+                    backoff = min(300.0, 20.0 * (2 ** (self._fail_streak - 1)))
+                    self._next_fetch_at = now_perf + backoff
+                self.category_health_ready.emit(health)
+
+
 class ScannerWorker(QThread):
     snapshot_ready = Signal(list, str)
     heartbeat_ready = Signal(str)
@@ -372,9 +539,10 @@ class ScannerWorker(QThread):
                     interval = self._poll_interval
 
                 cycle_start = time.perf_counter()
-                if cats:
+                te_cats = cats & TE_CATEGORIES
+                if te_cats:
                     result = await self._client.poll_categories(
-                        cats,
+                        te_cats,
                         on_progress=self._emit_startup_progress,
                         on_partial=self._emit_partial_snapshot,
                     )
@@ -388,8 +556,9 @@ class ScannerWorker(QThread):
                     self.category_health_ready.emit(result.health)
                 else:
                     await self._client.close_disabled_tabs(set())
-                    self.snapshot_ready.emit([], "No categories selected")
-                    self.category_health_ready.emit({})
+                    if not cats:
+                        self.snapshot_ready.emit([], "No categories selected")
+                        self.category_health_ready.emit({})
 
                 # Fixed cadence: the next tick lands at cycle_start + interval,
                 # so poll duration no longer stretches the refresh cycle.

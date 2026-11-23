@@ -37,6 +37,8 @@ CATEGORY_URLS: dict[AssetCategory, str] = {
     AssetCategory.COMMODITIES: "https://tradingeconomics.com/commodities",
 }
 
+TE_CATEGORIES: frozenset[AssetCategory] = frozenset(CATEGORY_URLS)
+
 # All 28 G8 major forex pairs (7 USD majors + 21 crosses) in canonical order.
 MAJOR_FOREX_PAIRS: tuple[tuple[str, str], ...] = tuple(
     (G8_CURRENCIES[i], G8_CURRENCIES[j])
@@ -2217,8 +2219,9 @@ class TradingEconomicsClient:
         and 6h recycles also run concurrently so one slow tab never stalls the
         other feeds.
         """
-        await self.close_disabled_tabs(enabled_categories)
-        if not enabled_categories:
+        te_enabled = set(enabled_categories) & TE_CATEGORIES
+        await self.close_disabled_tabs(te_enabled)
+        if not te_enabled:
             return PollResult([], "No categories selected")
 
         now = time.perf_counter()
@@ -2242,7 +2245,7 @@ class TradingEconomicsClient:
             )
             try:
                 await new_client.start()
-                recycle_cats = [c for c in AssetCategory if c in enabled_categories]
+                recycle_cats = [c for c in AssetCategory if c in te_enabled]
                 recycle_tasks: list[asyncio.Task[tuple[AssetCategory, CategoryTab]]] = []
 
                 async def _open_for_recycle(c: AssetCategory) -> tuple[AssetCategory, CategoryTab]:
@@ -2295,7 +2298,7 @@ class TradingEconomicsClient:
                 delay = self._trigger_backoff()
                 return PollResult([], f"Recycle failed ({exc}); backing off {delay:.0f}s")
 
-        ordered_cats = [c for c in AssetCategory if c in enabled_categories]
+        ordered_cats = [c for c in AssetCategory if c in te_enabled]
         health: dict[AssetCategory, CategoryHealth] = {}
         pre_extracted: dict[AssetCategory, list[AssetItem]] = {}
 
