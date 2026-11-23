@@ -524,6 +524,7 @@ def fetch_intl_stocks_quotes(
     yf_data: Any = None,
     chunk_size: int = 180,
     timeout: float = 10.0,
+    rates_out: dict[str, float] | None = None,
 ) -> list[AssetItem]:
     """Fetch live EU & Asia stock quotes plus USD FX rates atomically per category.
 
@@ -604,6 +605,11 @@ def fetch_intl_stocks_quotes(
                 rate = _clean_positive(fx_q.get("regularMarketPrice"))
                 if rate is not None:
                     usd_rates[ccy] = (1.0 / rate) if invert else rate
+        if rates_out is not None:
+            for ccy in fx_ccys:
+                if ccy in usd_rates:
+                    rates_out[ccy] = usd_rates[ccy]
+            rates_out["USD"] = 1.0
 
         for spec in cat_specs:
             q = raw_quotes.get(spec.yf_symbol)
@@ -668,3 +674,54 @@ def fetch_intl_stocks_quotes(
             )
 
     return items
+
+
+def convert_eu_stocks_to_usd(
+    items: list[AssetItem],
+    usd_rates: Mapping[str, float] | None = None,
+) -> list[AssetItem]:
+    """Convert display ``price`` and ``change`` of EU Stocks from local currencies
+    (EUR, GBP, CHF, DKK, SEK, NOK) into USD using live FX rates (falling back to
+    ``_FALLBACK_USD_RATES``). Percentage returns, USD market_cap, USD dollar_volume,
+    and all non-EU categories remain untouched.
+    """
+    if not items:
+        return items
+    rates = usd_rates or {}
+    out: list[AssetItem] = []
+    changed = False
+    for it in items:
+        if it.category is not AssetCategory.EU_STOCKS or it.price is None:
+            out.append(it)
+            continue
+        ccy = (it.unit or "USD").strip().upper()
+        if ccy == "USD":
+            out.append(it)
+            continue
+        fx = rates.get(ccy) or _FALLBACK_USD_RATES.get(ccy)
+        if fx is None or not math.isfinite(fx) or fx <= 0.0:
+            out.append(it)
+            continue
+        changed = True
+        out.append(
+            AssetItem(
+                id=it.id,
+                ticker=it.ticker,
+                name=it.name,
+                category=it.category,
+                group=it.group,
+                subgroup=it.subgroup,
+                price=it.price * fx,
+                change=(it.change * fx) if it.change is not None else None,
+                pct_1d=it.pct_1d,
+                pct_1w=it.pct_1w,
+                pct_1m=it.pct_1m,
+                pct_ytd=it.pct_ytd,
+                pct_yoy=it.pct_yoy,
+                market_cap=it.market_cap,
+                dollar_volume=it.dollar_volume,
+                url=it.url,
+                unit="USD",
+            )
+        )
+    return out if changed else items

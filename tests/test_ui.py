@@ -2985,9 +2985,10 @@ def test_win32_topbar_hit_test_classifies_caption_max_button_and_controls(tmp_pa
         app.processEvents()
 
         # Empty stretch space between left cluster and right icon cluster -> HTCAPTION
-        left_anchor = (
-            win._ext_hours_wrap if win._ext_hours_wrap.isVisible() else win.session_label
-        )
+        left_anchor = win.session_label
+        for cand in (win._ext_hours_wrap, win._eu_usd_wrap):
+            if cand.isVisible():
+                left_anchor = cand
         stretch_x = (left_anchor.geometry().right() + win._tb_sep_left.geometry().left()) // 2
         tb_mid = win._topbar.mapTo(win, QPoint(stretch_x, 18))
         assert win._hit_test_topbar_local(tb_mid) == HTCAPTION
@@ -3261,3 +3262,74 @@ def test_eu_and_asia_stocks_sidebar_labels_health_merge_and_tooltips(tmp_path):
         assert "#30cc5a" in win._status_dot_style
     finally:
         win.close()
+
+
+def test_eu_usd_ios_switch_converts_eu_prices_and_persists(tmp_path):
+    """iOS 'EU USD' switch converts EU Stocks prices/changes to USD using live FX
+    rates (leaving Asia/US untouched), stays HTCLIENT, hides when EU Stocks is
+    unchecked, and persists via QSettings.
+    """
+    from scanner.win_native import HTCLIENT
+
+    app = _app()
+    settings = _fresh_settings(tmp_path)
+    win = MainWindow(start_worker=False, settings=settings)
+    try:
+        win.resize(1400, 760)
+        win.show()
+        app.processEvents()
+
+        assert win._eu_usd_wrap.isVisible()
+        assert not win.eu_usd_switch.isChecked()
+        sw_pt = win.eu_usd_switch.mapTo(win, win.eu_usd_switch.rect().center())
+        lbl_pt = win._eu_usd_lbl.mapTo(win, win._eu_usd_lbl.rect().center())
+        assert win._hit_test_topbar_local(sw_pt) == HTCLIENT
+        assert win._hit_test_topbar_local(lbl_pt) == HTCLIENT
+
+        win.load_snapshot_for_test(
+            [
+                AssetItem("EU Stocks:ASML", "ASML", "ASML", AssetCategory.EU_STOCKS, "Benelux", "Semis", 1200.0, 24.0, 2.04, market_cap=500e9, unit="EUR"),
+                AssetItem("EU Stocks:AZN", "AZN", "AstraZeneca", AssetCategory.EU_STOCKS, "United Kingdom", "Pharma", 134.50, 0.50, 0.37, market_cap=260e9, unit="GBP"),
+                AssetItem("Asia Stocks:TOYOTA", "TOYOTA", "Toyota Motor", AssetCategory.ASIA_STOCKS, "Japan", "Autos", 3300.0, -33.0, -0.99, market_cap=244e9, unit="JPY"),
+            ],
+            "LIVE · 3 assets",
+        )
+        win._on_intl_fx_rates({"EUR": 1.10, "GBP": 1.30})
+        app.processEvents()
+
+        # Switch OFF -> native currencies
+        assert _by_ticker(win, "ASML").price == pytest.approx(1200.0)
+        assert _by_ticker(win, "ASML").unit == "EUR"
+        assert _by_ticker(win, "AZN").price == pytest.approx(134.50)
+        assert _by_ticker(win, "AZN").unit == "GBP"
+
+        # Flip EU USD switch ON -> EU prices convert immediately; Asia stays JPY
+        win.eu_usd_switch.click()
+        app.processEvents()
+        assert win.eu_usd_switch.isChecked()
+        assert _by_ticker(win, "ASML").price == pytest.approx(1320.0)
+        assert _by_ticker(win, "ASML").unit == "USD"
+        assert "1,320.00 USD" in win.canvas._format_tooltip(_by_ticker(win, "ASML"))
+        assert _by_ticker(win, "AZN").price == pytest.approx(134.50 * 1.30)
+        assert _by_ticker(win, "AZN").unit == "USD"
+        assert _by_ticker(win, "TOYOTA").price == pytest.approx(3300.0)
+        assert _by_ticker(win, "TOYOTA").unit == "JPY"
+
+        # Disabling EU Stocks hides the switch; re-enabling restores it
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert not win._eu_usd_wrap.isVisible()
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(True)
+        app.processEvents()
+        assert win._eu_usd_wrap.isVisible()
+
+        # Persist across restart
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=settings)
+    try:
+        assert win2.eu_usd_switch.isChecked()
+    finally:
+        win2.close()

@@ -288,6 +288,7 @@ class IntlStocksWorker(QThread):
     snapshot_ready = Signal(list, str)
     heartbeat_ready = Signal(str)
     category_health_ready = Signal(dict)
+    fx_rates_ready = Signal(dict)
 
     _ANCHOR_TTL_S = 6.0 * 3600.0
     _ANCHOR_RETRY_S = 60.0
@@ -417,6 +418,7 @@ class IntlStocksWorker(QThread):
                 continue
 
             items: list[AssetItem] = []
+            live_rates: dict[str, float] = {}
             try:
                 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
                 if yf_data is None:
@@ -424,10 +426,15 @@ class IntlStocksWorker(QThread):
 
                     yf_data = yf.data.YfData()
                 items = fetch_intl_stocks_quotes(
-                    specs, anchors=anchors_copy, yf_data=yf_data, timeout=10.0
+                    specs,
+                    anchors=anchors_copy,
+                    yf_data=yf_data,
+                    timeout=10.0,
+                    rates_out=live_rates,
                 )
             except Exception:
                 items = []
+                live_rates = {}
                 yf_data = None
 
             now_perf = time.perf_counter()
@@ -465,6 +472,8 @@ class IntlStocksWorker(QThread):
                     self._next_fetch_at = 0.0 if needs_recheck else (now_perf + backoff)
 
             if items:
+                if live_rates:
+                    self.fx_rates_ready.emit(live_rates)
                 sig = tuple(
                     (it.id, it.price, it.pct_1d, round(it.dollar_volume or 0.0, -6))
                     for it in items

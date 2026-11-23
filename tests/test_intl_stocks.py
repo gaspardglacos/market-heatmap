@@ -250,3 +250,38 @@ def test_fetch_intl_history_anchors_handles_single_symbol_multiindex_dataframe()
     assert "ASML.AS" in anchors
     assert anchors["ASML.AS"].close_ytd == 1000.0
     assert anchors["ASML.AS"].close_1w == 1150.0
+
+
+def test_convert_eu_stocks_to_usd_converts_only_eu_and_preserves_pct_and_usd_items():
+    from scanner.intl_stocks import convert_eu_stocks_to_usd
+    from scanner.models import AssetItem
+
+    items = [
+        AssetItem("EU Stocks:ASML", "ASML", "ASML", AssetCategory.EU_STOCKS, "Benelux", "Semis", 1200.0, 24.0, 2.04, market_cap=500e9, dollar_volume=400e6, unit="EUR"),
+        AssetItem("EU Stocks:AZN", "AZN", "AstraZeneca", AssetCategory.EU_STOCKS, "United Kingdom", "Pharma", 134.50, 0.50, 0.37, market_cap=260e9, dollar_volume=50e6, unit="GBP"),
+        AssetItem("EU Stocks:CPG", "CPG", "Compass Group", AssetCategory.EU_STOCKS, "United Kingdom", "Services", 33.60, 0.20, 0.60, market_cap=57e9, dollar_volume=40e6, unit="USD"),
+        AssetItem("Asia Stocks:TOYOTA", "TOYOTA", "Toyota Motor", AssetCategory.ASIA_STOCKS, "Japan", "Autos", 3300.0, -33.0, -0.99, market_cap=244e9, dollar_volume=560e6, unit="JPY"),
+        AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 125.53, -20.45, -14.01, market_cap=3.1e12),
+    ]
+    out = convert_eu_stocks_to_usd(items, {"EUR": 1.10, "GBP": 1.30})
+    by_id = {it.id: it for it in out}
+
+    # EU non-USD stocks convert price & change to USD; pct, mcap, dollar_volume stay exact
+    asml = by_id["EU Stocks:ASML"]
+    assert asml.unit == "USD"
+    assert asml.price == pytest.approx(1320.0)
+    assert asml.change == pytest.approx(26.4)
+    assert asml.pct_1d == pytest.approx(2.04)
+    assert asml.market_cap == pytest.approx(500e9)
+
+    azn = by_id["EU Stocks:AZN"]
+    assert azn.unit == "USD"
+    assert azn.price == pytest.approx(134.50 * 1.30)
+    assert azn.change == pytest.approx(0.50 * 1.30)
+
+    # Already-USD EU stock, Asia stocks, and US stocks are untouched
+    assert by_id["EU Stocks:CPG"].price == pytest.approx(33.60)
+    assert by_id["EU Stocks:CPG"].unit == "USD"
+    assert by_id["Asia Stocks:TOYOTA"].price == pytest.approx(3300.0)
+    assert by_id["Asia Stocks:TOYOTA"].unit == "JPY"
+    assert by_id["Stocks:NVDA"].price == pytest.approx(125.53)

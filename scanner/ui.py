@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from scanner.canvas import TreemapCanvas
+from scanner.intl_stocks import convert_eu_stocks_to_usd
 from scanner.models import (
     AssetCategory,
     AssetItem,
@@ -240,6 +241,8 @@ class MainWindow(QMainWindow):
         self._raw_items: list[AssetItem] = []
         self._ext_quotes: dict[str, StockSessionQuote] = {}
         self._extended_hours_live: bool = False
+        self._eu_usd_mode: bool = False
+        self._intl_fx_rates: dict[str, float] = {}
         self._dollar_volumes: dict[str, float] = {}
         self._filter_state = FilterState()
         self._mover_tickers: dict[str, list[str]] = {"gain": [], "lose": []}
@@ -297,6 +300,7 @@ class MainWindow(QMainWindow):
         self.canvas._timeframe = self._filter_state.timeframe
         self._refresh_legend_labels(self._filter_state.timeframe)
         self._sync_extended_hours_ui()
+        self._sync_eu_usd_ui()
         self._update_responsive_chrome()
 
         if start_worker:
@@ -337,6 +341,7 @@ class MainWindow(QMainWindow):
             self._intl_worker.snapshot_ready.connect(self._on_snapshot)
             self._intl_worker.heartbeat_ready.connect(self._on_heartbeat)
             self._intl_worker.category_health_ready.connect(self._on_category_health)
+            self._intl_worker.fx_rates_ready.connect(self._on_intl_fx_rates)
             if verbose:
                 self._intl_worker.snapshot_ready.connect(self._verbose_snapshot)
                 self._intl_worker.heartbeat_ready.connect(self._verbose_status)
@@ -867,6 +872,33 @@ class MainWindow(QMainWindow):
         self._ext_hours_wrap.setVisible(False)
         tb_layout.addWidget(self._ext_hours_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        # Inline iOS-style switch to convert European stock prices into USD
+        self._eu_usd_wrap = QWidget(topbar)
+        self._eu_usd_wrap.setObjectName("euUsdWrap")
+        eu_l = QHBoxLayout(self._eu_usd_wrap)
+        eu_l.setContentsMargins(6, 0, 0, 0)
+        eu_l.setSpacing(5)
+
+        self.eu_usd_switch = _IosToggleSwitch(self._eu_usd_wrap)
+        self.eu_usd_switch.setObjectName("euUsdSwitch")
+        self.eu_usd_switch.toggled.connect(self._on_eu_usd_toggled)
+        eu_l.addWidget(self.eu_usd_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._eu_usd_lbl = QPushButton("EU USD", self._eu_usd_wrap)
+        self._eu_usd_lbl.setObjectName("euUsdLbl")
+        self._eu_usd_lbl.setFlat(True)
+        self._eu_usd_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._eu_usd_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._eu_usd_lbl.setStyleSheet(
+            "QPushButton#euUsdLbl { background: transparent; border: none;"
+            " padding: 0px; color: #8c92a0; font-size: 10px; font-weight: 500; }"
+            "QPushButton#euUsdLbl:hover { color: #d8dce4; }"
+        )
+        self._eu_usd_lbl.clicked.connect(self.eu_usd_switch.toggle)
+        eu_l.addWidget(self._eu_usd_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._eu_usd_wrap.setVisible(False)
+        tb_layout.addWidget(self._eu_usd_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._session_pill = QFrame()
         self._session_pill.setVisible(False)
         self._session_pill.setFixedSize(0, 0)
@@ -1301,11 +1333,13 @@ class MainWindow(QMainWindow):
                 return HTMAXBUTTON
         poll_island = getattr(self, "_poll_island", None)
         ext_wrap = getattr(self, "_ext_hours_wrap", None)
+        eu_usd_wrap = getattr(self, "_eu_usd_wrap", None)
         w = topbar.childAt(tb_pt)
         while w is not None and w is not topbar:
             if (
                 w is poll_island
                 or w is ext_wrap
+                or w is eu_usd_wrap
                 or isinstance(w, (QAbstractButton, QLineEdit, QComboBox))
             ):
                 return HTCLIENT
@@ -2007,6 +2041,13 @@ class MainWindow(QMainWindow):
             self.ext_hours_switch.setChecked(ext_live)
             self.ext_hours_switch.blockSignals(False)
 
+        eu_usd = _settings_bool(s.value("v1/eu_stocks_usd"))
+        if eu_usd is not None:
+            self._eu_usd_mode = eu_usd
+            self.eu_usd_switch.blockSignals(True)
+            self.eu_usd_switch.setChecked(eu_usd)
+            self.eu_usd_switch.blockSignals(False)
+
         return restored_categories
 
     def _save_settings(self) -> None:
@@ -2042,6 +2083,7 @@ class MainWindow(QMainWindow):
         s.setValue("v1/alert_threshold", float(self._filter_state.alert_threshold or 0.0))
         s.setValue("v1/color_mode", self._filter_state.color_mode.value)
         s.setValue("v1/extended_hours_live", bool(self._extended_hours_live))
+        s.setValue("v1/eu_stocks_usd", bool(self._eu_usd_mode))
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
@@ -2083,6 +2125,7 @@ class MainWindow(QMainWindow):
         if self._intl_worker is not None:
             self._intl_worker.set_enabled_categories(enabled)
         self._refresh_category_dots()
+        self._update_responsive_chrome()
         cur_status = self.status_label.text()
         if cur_status.startswith("LIVE ·"):
             base_status = cur_status.rsplit(" · ", 1)[0]
@@ -2339,28 +2382,35 @@ class MainWindow(QMainWindow):
     def _resolve_session_items(
         self, raw_items: list[AssetItem], now: datetime
     ) -> list[AssetItem]:
-        """Resolve off-hours US stocks to either live extended-hours quotes or
-        the clean frozen previous regular-session close."""
+        """Resolve off-hours US stocks (live vs regular close) and optional EU USD prices."""
         state = self._session_freezer.clock.state_at(now)
         if state is SessionState.OPEN:
-            return self._session_freezer.apply(raw_items, now)
-        live_ext = self._extended_hours_live and state in (
-            SessionState.PRE,
-            SessionState.POST,
-        )
-        if live_ext:
-            if self._ext_quotes:
-                return apply_stock_session_quotes(
-                    raw_items, self._ext_quotes, state, live_extended=True
-                )
-            return raw_items
-        if self._session_freezer.has_frozen:
-            return self._session_freezer.apply(raw_items, now)
-        if self._ext_quotes:
-            return apply_stock_session_quotes(
-                raw_items, self._ext_quotes, state, live_extended=False
+            resolved = self._session_freezer.apply(raw_items, now)
+        else:
+            live_ext = self._extended_hours_live and state in (
+                SessionState.PRE,
+                SessionState.POST,
             )
-        return raw_items
+            if live_ext:
+                resolved = (
+                    apply_stock_session_quotes(
+                        raw_items, self._ext_quotes, state, live_extended=True
+                    )
+                    if self._ext_quotes
+                    else raw_items
+                )
+            elif self._session_freezer.has_frozen:
+                resolved = self._session_freezer.apply(raw_items, now)
+            elif self._ext_quotes:
+                resolved = apply_stock_session_quotes(
+                    raw_items, self._ext_quotes, state, live_extended=False
+                )
+            else:
+                resolved = raw_items
+
+        if self._eu_usd_mode:
+            resolved = convert_eu_stocks_to_usd(resolved, self._intl_fx_rates)
+        return resolved
 
     def _reapply_session_items(self) -> None:
         if not self._raw_items:
@@ -2369,6 +2419,44 @@ class MainWindow(QMainWindow):
             self._raw_items, datetime.now(timezone.utc)
         )
         self._apply_filters()
+
+    def _on_intl_fx_rates(self, rates: dict[str, float]) -> None:
+        if not rates:
+            return
+        self._intl_fx_rates.update(rates)
+        if self._eu_usd_mode and self._raw_items:
+            self._reapply_session_items()
+
+    def _sync_eu_usd_ui(self) -> None:
+        usd = bool(self._eu_usd_mode)
+        if usd:
+            self._eu_usd_lbl.setStyleSheet(
+                "QPushButton#euUsdLbl { background: transparent; border: none;"
+                " padding: 0px; color: #34c759; font-size: 10px; font-weight: 600; }"
+                "QPushButton#euUsdLbl:hover { color: #52dc75; }"
+            )
+            tip = (
+                "EU Stocks prices are converted to USD using live FX rates.\n"
+                "Switch OFF to show native local currencies (EUR, GBP, CHF, DKK, SEK, NOK)."
+            )
+        else:
+            self._eu_usd_lbl.setStyleSheet(
+                "QPushButton#euUsdLbl { background: transparent; border: none;"
+                " padding: 0px; color: #8c92a0; font-size: 10px; font-weight: 500; }"
+                "QPushButton#euUsdLbl:hover { color: #d8dce4; }"
+            )
+            tip = (
+                "EU Stocks prices are shown in native local currencies (EUR, GBP, CHF, DKK, SEK, NOK).\n"
+                "Switch ON to convert all EU Stocks prices to USD using live FX rates."
+            )
+        self.eu_usd_switch.setToolTip(tip)
+        self._eu_usd_lbl.setToolTip(tip)
+
+    def _on_eu_usd_toggled(self, checked: bool) -> None:
+        self._eu_usd_mode = bool(checked)
+        self._sync_eu_usd_ui()
+        if not self._restoring_state:
+            self._reapply_session_items()
 
     def _on_extended_quotes_ready(self, quotes: dict[str, StockSessionQuote]) -> None:
         if not quotes:
@@ -2899,6 +2987,10 @@ class MainWindow(QMainWindow):
             self._session_state in (SessionState.PRE, SessionState.POST)
             and eff_w >= 930
         )
+        show_eu_usd = (
+            AssetCategory.EU_STOCKS in self._filter_state.enabled_categories
+            and eff_w >= (1020 if show_ext_toggle else 930)
+        )
 
         vis = (
             show_badge,
@@ -2911,6 +3003,7 @@ class MainWindow(QMainWindow):
             eff_w >= 775,
             eff_w >= 835,
             show_ext_toggle,
+            show_eu_usd,
             bar_w >= 295,
             bar_w >= 430,
             self._fx_has_data and not map_fs and bar_w >= 680,
@@ -2943,11 +3036,13 @@ class MainWindow(QMainWindow):
         if prev is None or vis[9] != prev[9]:
             self._ext_hours_wrap.setVisible(vis[9])
         if prev is None or vis[10] != prev[10]:
-            self._legend.setVisible(vis[10])
+            self._eu_usd_wrap.setVisible(vis[10])
         if prev is None or vis[11] != prev[11]:
-            self.summary_label.setVisible(vis[11])
+            self._legend.setVisible(vis[11])
         if prev is None or vis[12] != prev[12]:
-            self._fx_strip.setVisible(vis[12])
+            self.summary_label.setVisible(vis[12])
+        if prev is None or vis[13] != prev[13]:
+            self._fx_strip.setVisible(vis[13])
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
