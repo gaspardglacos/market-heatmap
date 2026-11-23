@@ -82,10 +82,12 @@ MARKET_HOLIDAYS: frozenset[date] = frozenset(
 
 @dataclass(frozen=True)
 class SessionClock:
-    """Regular US equity trading hours, in Eastern local time."""
+    """US equity trading hours (NYSE / Nasdaq), in Eastern local time."""
 
     open_time: time = time(9, 30)
     close_time: time = time(16, 0)
+    pre_open_time: time = time(4, 0)
+    post_close_time: time = time(20, 0)
 
     def _local(self, moment: datetime) -> datetime:
         if moment.tzinfo is None:
@@ -101,11 +103,13 @@ class SessionClock:
         if not self.is_trading_day(local.date()):
             return SessionState.CLOSED
         clock = local.time()
-        if clock < self.open_time:
+        if self.open_time <= clock < self.close_time:
+            return SessionState.OPEN
+        if self.pre_open_time <= clock < self.open_time:
             return SessionState.PRE
-        if clock >= self.close_time:
+        if self.close_time <= clock < self.post_close_time:
             return SessionState.POST
-        return SessionState.OPEN
+        return SessionState.CLOSED
 
     def is_open(self, moment: datetime) -> bool:
         return self.state_at(moment) is SessionState.OPEN

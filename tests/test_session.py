@@ -76,10 +76,14 @@ def test_holiday_never_lands_on_a_weekend() -> None:
 
 
 def test_state_boundaries_are_exact() -> None:
+    assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 3, 59)) is SessionState.CLOSED
+    assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 4, 0)) is SessionState.PRE
     assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 9, 29)) is SessionState.PRE
     assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 9, 30)) is SessionState.OPEN
     assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 15, 59)) is SessionState.OPEN
     assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 16, 0)) is SessionState.POST
+    assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 19, 59)) is SessionState.POST
+    assert DEFAULT_CLOCK.state_at(_et(2026, 11, 19, 20, 0)) is SessionState.CLOSED
 
 
 def test_weekend_is_closed_regardless_of_clock_time() -> None:
