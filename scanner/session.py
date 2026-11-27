@@ -132,19 +132,6 @@ class SessionClock:
             candidate -= timedelta(days=1)
         return datetime.combine(candidate, self.close_time, tzinfo=US_EASTERN)
 
-    def next_open_at(self, moment: datetime) -> datetime:
-        """Next regular-session open after ``moment``."""
-        local = self._local(moment)
-        day = local.date()
-        if self.is_trading_day(day):
-            today_open = datetime.combine(day, self.open_time, tzinfo=US_EASTERN)
-            if local < today_open:
-                return today_open
-        candidate = day + timedelta(days=1)
-        while not self.is_trading_day(candidate):
-            candidate += timedelta(days=1)
-        return datetime.combine(candidate, self.open_time, tzinfo=US_EASTERN)
-
 
 DEFAULT_CLOCK = SessionClock()
 
@@ -253,9 +240,6 @@ class SessionFreezer:
                 )
             )
         return out
-
-    def frozen_at(self, item_id: str) -> FrozenQuote | None:
-        return self._frozen.get(item_id)
 
     @property
     def has_frozen(self) -> bool:

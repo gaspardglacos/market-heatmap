@@ -87,7 +87,6 @@ class StockSessionQuote:
     post_price: float | None = None
     post_change: float | None = None
     post_pct: float | None = None
-    market_state: str = ""
 
 
 _QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
@@ -161,7 +160,6 @@ def fetch_stock_session_quotes(
                 post_price=_clean_positive(q.get("postMarketPrice")),
                 post_change=_clean_finite(q.get("postMarketChange")),
                 post_pct=_clean_finite(q.get("postMarketChangePercent")),
-                market_state=str(q.get("marketState") or ""),
             )
             if (
                 quote.reg_price is None
@@ -231,11 +229,7 @@ def fetch_dollar_volumes(items: Iterable[AssetItem]) -> dict[str, float]:
         if latest_dv is None:
             continue
 
-        for item_id, is_usd_vol in targets:
-            if is_usd_vol:
-                # Recompute if mixed flag, though per yf_sym it's uniform
-                out[item_id] = latest_dv
-            else:
-                out[item_id] = latest_dv
+        for item_id, _is_usd_vol in targets:
+            out[item_id] = latest_dv
 
     return out

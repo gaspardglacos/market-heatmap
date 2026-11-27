@@ -44,7 +44,6 @@ _USER_AGENT = (
 )
 
 TE_SOURCE = "TE"
-YAHOO_SOURCE = "Yahoo"
 
 
 @dataclass(frozen=True)
@@ -108,11 +107,6 @@ ALL_MARKETS: tuple[TeMarket, ...] = EU_MARKETS + ASIA_MARKETS
 # of what still needs the fallback - kept explicit rather than inferred, so a
 # new market can never silently fall back to Yahoo without being listed here.
 TE_UNCOVERED_YAHOO_GROUPS: frozenset[str] = frozenset({"South Korea"})
-
-TE_MARKET_BY_CATEGORY: dict[AssetCategory, tuple[TeMarket, ...]] = {
-    AssetCategory.EU_STOCKS: EU_MARKETS,
-    AssetCategory.ASIA_STOCKS: ASIA_MARKETS,
-}
 
 
 def markets_for_categories(
@@ -292,7 +286,6 @@ def _reject_foreign_market(items: list[AssetItem], market: TeMarket) -> list[Ass
     with the requested country's group and currency."""
     if not items:
         return items
-    prefix = f"/{market.country.split('-')[0]}"
     foreign = 0
     kept: list[AssetItem] = []
     for item in items:
@@ -389,16 +382,3 @@ def fetch_markets(
         if chunk:
             out.extend(chunk)
     return out
-
-
-def covered_tickers() -> set[str]:
-    """Tickers TE covers, for deciding which stocks need the Yahoo fallback.
-
-    Built from the live pages at call time is expensive, so this is only used
-    by tooling/tests; the runtime path uses the per-market categories directly.
-    """
-    found: set[str] = set()
-    for market in ALL_MARKETS:
-        for item in fetch_market(market):
-            found.add(item.ticker.upper())
-    return found

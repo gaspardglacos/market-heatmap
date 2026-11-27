@@ -158,17 +158,6 @@ def toggle_pinned_group(
         state.pinned_groups[category] = group
 
 
-def apply_pins(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
-    """Drop items whose class has a pin and whose group is not the pinned one."""
-    if not state.pinned_groups:
-        return items
-    return [
-        it
-        for it in items
-        if state.pinned_groups.get(it.category, it.group) == it.group
-    ]
-
-
 # Finviz heatmap color stops: -3%, -2%, -1%, 0%, +1%, +2%, +3%
 # The ramp stays on a warm-red / neutral-grey / green axis. Earlier values had
 # a blue-heavy dark red (#8b444e) fading into a blue-grey neutral (#414554),

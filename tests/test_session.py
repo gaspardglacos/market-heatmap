@@ -143,13 +143,6 @@ def test_holiday_monday_resolves_to_prior_friday() -> None:
     assert close == _et(2026, 5, 22, 16, 0)
 
 
-def test_next_open_skips_weekend_and_holiday() -> None:
-    # Friday evening -> Monday open.
-    assert DEFAULT_CLOCK.next_open_at(_et(2026, 11, 20, 18, 0)) == _et(2026, 11, 23, 9, 30)
-    # Wednesday before Thanksgiving (holiday on Thu 26th) -> Friday open.
-    assert DEFAULT_CLOCK.next_open_at(_et(2026, 11, 25, 18, 0)) == _et(2026, 11, 27, 9, 30)
-
-
 # --- freezing behaviour ------------------------------------------------------
 
 
@@ -158,7 +151,7 @@ def test_freezer_passes_through_while_open() -> None:
     live = [_stock(price=200.0, change=2.0, pct=1.0)]
     out = freezer.apply(live, _et(2026, 11, 19, 12, 0))
     assert out == live
-    assert freezer.frozen_at("Stocks:AAPL") is not None
+    assert freezer.has_frozen
 
 
 def test_freezer_serves_last_open_price_after_the_bell() -> None:

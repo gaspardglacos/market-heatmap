@@ -6,7 +6,6 @@ from scanner.models import (
     FilterState,
     SizeMode,
     Timeframe,
-    apply_pins,
     asset_page_url,
     change_to_rgb,
     color_stops,
@@ -262,11 +261,6 @@ def test_pin_overrides_group_exclusion():
     )
     out = filter_assets(_pin_items(), state)
     assert {i.ticker for i in out if i.category is AssetCategory.STOCKS} == {"NVDA", "AAPL"}
-
-
-def test_apply_pins_is_a_noop_without_pins():
-    items = _pin_items()
-    assert apply_pins(items, FilterState()) == items
 
 
 def test_pin_still_respects_category_visibility_and_search():
