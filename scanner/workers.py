@@ -33,6 +33,8 @@ from scanner.volume_client import (
     te_to_yf_symbol,
 )
 
+log = logging.getLogger(__name__)
+
 
 class VolumeWorker(QThread):
     """On-demand background worker refreshing dollar volume via yfinance.
@@ -345,6 +347,13 @@ class IntlStocksWorker(QThread):
         self._wake.set()
 
     def _maybe_refresh_history_anchors(self) -> None:
+        # yfinance is an optional dependency; without it every anchor fetch
+        # returns {} and the retry timer would spawn a doomed daemon thread
+        # every _ANCHOR_RETRY_S forever. Nothing to refresh in that case.
+        try:
+            import yfinance  # noqa: F401  # availability probe only
+        except ImportError:
+            return
         now_perf = time.perf_counter()
         utc_now = datetime.now(timezone.utc)
         utc_day = (utc_now.year, utc_now.month, utc_now.day)
