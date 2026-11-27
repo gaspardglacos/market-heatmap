@@ -45,7 +45,10 @@ def _sample_items() -> list[AssetItem]:
 
 def test_main_window_filters_controls_and_click_is_noop(tmp_path):
     app = _app()
-    win = MainWindow(start_worker=True, settings=_fresh_settings(tmp_path))
+    # start_worker=False keeps the suite hermetic: this test feeds its own
+    # snapshot, and a real ScannerWorker would spawn an actual obscura
+    # browser and race live TE snapshots into the assertions below.
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
     try:
         win.load_snapshot_for_test(_sample_items(), "LIVE · 10 assets")
         win.resize(1000, 620)
@@ -84,7 +87,11 @@ def test_main_window_filters_controls_and_click_is_noop(tmp_path):
         # Switch Poll Interval
         win.poll_input.setText("10")
         win.poll_input.returnPressed.emit()
-        assert win._worker._poll_interval == 10.0
+        # start_worker=False keeps this hermetic; the state change is what
+        # the UI owns, and worker propagation is pinned by
+        # test_settings_roundtrip_restores_state + the worker-thread tests.
+        assert win._current_poll_interval == 10.0
+        assert win.poll_input.text() == "10"
 
         # Collapse sidebar -> slim hover rail appears; hovering opens drawer; dock re-pins
         win.sidebar_btn.setChecked(False)
