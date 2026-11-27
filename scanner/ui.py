@@ -49,6 +49,7 @@ from scanner.models import (
     compute_top_movers,
     filter_assets,
     format_pct,
+    item_passes_group_filter,
     toggle_pinned_group,
 )
 from scanner.session import (
@@ -2728,16 +2729,17 @@ class MainWindow(QMainWindow):
         """True when Currencies is enabled and at least one FX pair can appear."""
         if AssetCategory.CURRENCIES not in self._filter_state.enabled_categories:
             return False
-        pinned = self._filter_state.pinned_groups.get(AssetCategory.CURRENCIES)
         for item in self._all_items:
             if item.category is not AssetCategory.CURRENCIES:
                 continue
             if self._filter_state.watch_only and item.id not in self._filter_state.watchlist:
                 continue
-            if pinned is not None:
-                if item.group != pinned:
-                    continue
-            elif item.group in self._filter_state.excluded_groups:
+            if not item_passes_group_filter(
+                item.category,
+                item.group,
+                self._filter_state.pinned_groups,
+                self._filter_state.excluded_groups,
+            ):
                 continue
             return True
         return False

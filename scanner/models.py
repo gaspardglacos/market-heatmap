@@ -158,6 +158,25 @@ def toggle_pinned_group(
         state.pinned_groups[category] = group
 
 
+def item_passes_group_filter(
+    category: AssetCategory,
+    group: str,
+    pinned_groups: dict[AssetCategory, str],
+    excluded_groups: set[str],
+) -> bool:
+    """The single group-visibility rule: a pin overrides the group exclusion.
+
+    Pinning a sector means "show me only this", so it must win over stale
+    MAP FILTER checkboxes. Both filter_assets and the FX-universe check
+    (and any future consumer) go through this one predicate so the
+    precedence can never diverge between call sites.
+    """
+    pinned = pinned_groups.get(category)
+    if pinned is not None:
+        return group == pinned
+    return group not in excluded_groups
+
+
 # Finviz heatmap color stops: -3%, -2%, -1%, 0%, +1%, +2%, +3%
 # The ramp stays on a warm-red / neutral-grey / green axis. Earlier values had
 # a blue-heavy dark red (#8b444e) fading into a blue-grey neutral (#414554),
@@ -322,17 +341,9 @@ def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]
                 continue
         if watch_only and item.id not in watchlist:
             continue
-        # A pin overrides the group exclusion: pinning a sector means "show me
-        # only this", so it should win over stale MAP FILTER checkboxes.
-        if has_pins:
-            pinned = pinned_groups.get(cat)
-            if pinned is not None:
-                if item.group != pinned:
-                    continue
-            elif has_excl and item.group in excluded:
+        if has_pins or has_excl:
+            if not item_passes_group_filter(cat, item.group, pinned_groups, excluded):
                 continue
-        elif has_excl and item.group in excluded:
-            continue
         if tokens and not _item_matches_search(item, tokens, compact_tokens):
             continue
         append(item)
