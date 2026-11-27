@@ -70,7 +70,6 @@ $env:QT_QPA_PLATFORM="offscreen"; python -m pytest tests/ -v
 ## Project Structure
 
 ```text
-obscura_test/
 ├── SPEC.md                 → Living project specification
 ├── market_scanner.py       → CLI entry point launching QApplication + MainWindow
 ├── requirements.txt        → Pinned runtime & test dependencies
@@ -80,6 +79,8 @@ obscura_test/
 │   ├── models.py           → AssetItem, AssetCategory, FilterState, color ramp, FX strength & movers
 │   ├── session.py          → US regular session clock, holiday calendar & close-state freezer
 │   ├── te_client.py        → Obscura CDP multi-tab Trading Economics live extractor & parsers
+│   ├── te_intl.py          → Per-market TE shares treemaps for EU & Asia (one request per country)
+│   ├── intl_stocks.py      → Yahoo quotes for markets TE has no treemap for (South Korea), FX rates
 │   ├── treemap.py          → Squarified treemap geometry & category/group/tile weights
 │   ├── volume_client.py    → Optional background yfinance dollar-volume enrichment
 │   ├── win_native.py       → Windows 11 DWM rounded corners, dark border & drop shadow (ctypes)
@@ -88,15 +89,21 @@ obscura_test/
 │   ├── canvas.py           → QPainter TreemapCanvas with zoom/pan, caching & hover tooltips
 │   └── ui.py               → MainWindow chrome, sidebar, FX Strength Meter & settings persistence
 └── tests/
+    ├── test_cli.py         → CLI entry point smoke test
     ├── test_models.py      → Color scaling, filtering, pins, top movers, G8 FX strength math
     ├── test_session.py     → US session clock, holidays, close freezing
     ├── test_te_client.py   → Concurrent tab open/extract, health/staleness, backoff
     ├── test_te_parser.py   → Treemap, Bonds, 28-pair Currencies & Commodities parsers
+    ├── test_te_intl.py     → TE market fetch/parse, parallel fetch bounds & USD coverage
+    ├── test_intl_stocks.py → Yahoo intl quotes, pence handling, FX & USD conversion
     ├── test_treemap.py     → Squarify geometry, category balance, FX & Commodity weighting
     ├── test_ui.py          → Offscreen GUI, pixel regressions, responsive chrome, FX meter
     ├── test_volume.py      → yfinance symbol mapping & Dollar Volume sizing
     └── test_win_native.py  → Win32 COLORREF & DWM frame calls / fallback behavior
 ```
+
+The tree is rooted at the project folder but deliberately does not name it, so
+the folder can be renamed without the spec going stale.
 
 ---
 

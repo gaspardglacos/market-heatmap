@@ -1,3 +1,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Ad-hoc debug screenshots
+*.png
+!scanner/assets/*.png
