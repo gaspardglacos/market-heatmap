@@ -2158,38 +2158,11 @@ class MainWindow(QMainWindow):
                 f"{self._format_live_status(base_status)} · {self._last_update_str}"
             )
         self._rebuild_group_checkboxes()
-        # With 31 country groups the list scrolls, and South Korea sat 11 rows
-        # below the fold - present but effectively undiscoverable. Scroll the
-        # newly enabled category's first group into view so clicking a category
-        # actually reveals its countries.
-        self._scroll_groups_to_category(enabled)
+        # Deliberately NO auto-scroll here. Toggling a category used to jump the
+        # sidebar to that class's first group, which yanked the view out from
+        # under anyone clicking several categories in a row. The EU/ASIA
+        # headers keep the list navigable without hijacking the scroll position.
         self._apply_filters()
-
-    def _scroll_groups_to_category(self, enabled: set[AssetCategory]) -> None:
-        """Scroll the MAP FILTER list to the first group of an enabled class."""
-        areas = getattr(self, "sb_scroll", None)
-        if areas is None or not enabled:
-            return
-        bar = areas.verticalScrollBar()
-        if bar.maximum() <= 0:
-            return
-        cache = getattr(self, "_group_categories_cache", {})
-        inner = areas.widget()
-        for group in sorted(cache):
-            if not (cache[group] & enabled):
-                continue
-            btn = self._group_checkboxes.get(group)
-            if btn is None or inner is None:
-                continue
-            # btn.y() is relative to its parent, so map it into the scrolled
-            # content before converting to a scroll offset.
-            try:
-                y_in_content = btn.mapTo(inner, btn.rect().topLeft()).y()
-            except Exception:
-                return
-            target = y_in_content - areas.viewport().height() // 3
-            bar.setValue(max(0, min(bar.maximum(), target)))
-            return
 
     def _update_group_row_style(
         self, group: str, checked: bool, *, pinned: bool | None = None

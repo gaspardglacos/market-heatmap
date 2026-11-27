@@ -3405,3 +3405,61 @@ def test_search_bar_clear_action_zoom_reset_escape_and_hidden_hint(tmp_path):
         assert not win.search_input.hasFocus()
     finally:
         win.close()
+
+
+def test_toggling_categories_does_not_move_the_sidebar_scroll(tmp_path):
+    """Regression: an auto-scroll on category toggle jumped the sidebar to that
+    class's first group, so deselecting several categories in a row yanked the
+    view away after every click."""
+    from PySide6.QtWidgets import QApplication  # noqa: F401
+
+    from scanner.models import AssetCategory, AssetItem
+
+    app = _app()
+
+    def mk(group, cat):
+        return AssetItem(
+            id=f"{cat.value}:{group}:X", ticker="X", name="X", category=cat,
+            group=group, price=100.0, pct_1d=1.0, unit="EUR",
+        )
+
+    items = [mk(g, AssetCategory.EU_STOCKS)
+             for g in ("Austria", "Belgium", "Denmark", "Finland", "France",
+                       "Germany", "Greece", "Ireland", "Italy")]
+    items += [mk(g, AssetCategory.ASIA_STOCKS)
+              for g in ("Japan", "China", "Taiwan", "India", "Turkey")]
+    items.append(AssetItem(
+        id="Cryptos:BTCUSD", ticker="BTCUSD", name="Bitcoin",
+        category=AssetCategory.CRYPTOS, group="Cryptos", price=71000.0, pct_1d=-3.5,
+    ))
+    items.append(AssetItem(
+        id="Commodities:GOLD", ticker="GOLD", name="Gold",
+        category=AssetCategory.COMMODITIES, group="Metals", price=2400.0, pct_1d=0.4,
+    ))
+
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1200, 620)
+        win._set_sidebar_pinned(True)
+        win.load_snapshot_for_test(items, "LIVE")
+        win.show()
+        for _ in range(4):
+            app.processEvents()
+
+        bar = win.sb_scroll.verticalScrollBar()
+        assert bar.maximum() > 0, "need a scrollable sidebar for this test"
+
+        bar.setValue(min(120, bar.maximum()))
+        app.processEvents()
+        before = bar.value()
+
+        for cat in (AssetCategory.COMMODITIES, AssetCategory.CRYPTOS,
+                    AssetCategory.ASIA_STOCKS):
+            win.category_checks[cat].setChecked(False)
+            for _ in range(2):
+                app.processEvents()
+            assert bar.value() == before, (
+                f"toggling {cat.value} moved the scroll from {before} to {bar.value()}"
+            )
+    finally:
+        win.close()
