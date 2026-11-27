@@ -678,10 +678,29 @@ def fetch_intl_stocks_quotes(
                     dollar_volume=dollar_vol_usd,
                     url=f"https://finance.yahoo.com/quote/{spec.yf_symbol}",
                     unit=display_ccy,
+                    # Marks this as a Yahoo fallback so the tile shows the
+                    # source badge. Without it every item silently claimed to
+                    # be TE and the badge could never appear.
+                    source="Yahoo",
                 )
             )
 
     return items
+
+
+def _static_rates(currencies: Iterable[str]) -> dict[str, float]:
+    """Fallback rates for currencies we know, omitting ones we do not.
+
+    Omitting is deliberate: the converter treats a missing pair as "cannot
+    convert" and leaves the item in its native unit, which is honest. A
+    fabricated 1.0 would print a CNY price as if it were USD.
+    """
+    out: dict[str, float] = {"USD": 1.0}
+    for ccy in currencies:
+        rate = _FALLBACK_USD_RATES.get(ccy)
+        if rate is not None:
+            out[ccy] = rate
+    return out
 
 
 def fetch_fx_rates_usd(
@@ -703,11 +722,11 @@ def fetch_fx_rates_usd(
         return rates
     if yf_data is None:
         if yf is None:
-            return {**{c: _FALLBACK_USD_RATES.get(c, 1.0) for c in wanted}, "USD": 1.0}
+            return _static_rates(wanted)
         yf_data = yf.data.YfData()
     syms = [_FX_SPECS[c][0] for c in wanted if c in _FX_SPECS]
     if not syms:
-        return {**{c: _FALLBACK_USD_RATES.get(c, 1.0) for c in wanted}, "USD": 1.0}
+        return _static_rates(wanted)
     try:
         try:
             resp = yf_data.get(
@@ -730,14 +749,19 @@ def fetch_fx_rates_usd(
     for ccy in wanted:
         entry = _FX_SPECS.get(ccy)
         if entry is None:
-            rates[ccy] = _FALLBACK_USD_RATES.get(ccy, 1.0)
+            # No ticker for this currency (CNY, IDR, MYR, TRY, ILS, AED, NGN,
+            # NZD...). Emitting a 1.0 rate would relabel the price as USD at
+            # 1:1, so the pair is simply absent and the converter leaves those
+            # items in their native unit.
             continue
         sym, invert = entry
         rate = _clean_positive(live.get(sym))
         if rate is None:
-            rates[ccy] = _FALLBACK_USD_RATES.get(ccy, 1.0)
-        else:
-            rates[ccy] = (1.0 / rate) if invert else rate
+            fallback = _FALLBACK_USD_RATES.get(ccy)
+            if fallback is not None:
+                rates[ccy] = fallback
+            continue
+        rates[ccy] = (1.0 / rate) if invert else rate
     return rates
 
 
@@ -790,6 +814,7 @@ def convert_intl_stocks_to_usd(
                 dollar_volume=it.dollar_volume,
                 url=it.url,
                 unit="USD",
+                source=it.source,
             )
         )
     return out if changed else items

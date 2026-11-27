@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from scanner.models import AssetCategory, AssetItem
@@ -289,19 +289,75 @@ def fetch_markets(
     *,
     timeout: float = 20.0,
     fetcher=None,
+    max_workers: int = 8,
+    deadline: float | None = 6.0,
 ) -> list[AssetItem]:
-    """Fetch several markets in order.
+    """Fetch several markets concurrently, under a hard wall-clock deadline.
+
+    The markets are independent HTTP reads, so they run in parallel: 30 markets
+    serially took ~11s per refresh cycle, which is slower than the 5s poll
+    interval. Results are re-assembled in the original market order so the map
+    is deterministic regardless of which request finishes first.
+
+    ``deadline`` is a total budget for the whole batch, not per request. That
+    distinction matters: with 30 markets and 8 workers the worst case is
+    ``ceil(30/8)`` waves, so a per-request timeout alone stalled the cycle for
+    32s (and 80s at the old 20s value). Markets still running when the deadline
+    passes are abandoned and simply missing from this cycle; the next poll picks
+    them up again.
 
     ``fetcher`` is injectable so tests never touch the network.
     """
     if fetcher is None:
         fetcher = fetch_market
-    out: list[AssetItem] = []
-    for market in markets:
+    if not markets:
+        return []
+
+    def one(market: TeMarket) -> list[AssetItem]:
         try:
-            out.extend(fetcher(market, timeout=timeout))
+            result = fetcher(market, timeout=timeout)
         except Exception as exc:  # a single market must not kill the cycle
             log.warning("TE market %s raised: %s", market.country, exc)
+            return []
+        # A fetcher that returns a non-iterable or None must not empty the
+        # whole batch; treat it as "this market had nothing".
+        return result if isinstance(result, list) else []
+
+    # A single market needs no thread hop.
+    if len(markets) == 1:
+        return one(markets[0])
+
+    workers = max(1, min(int(max_workers), len(markets)))
+    results: list[list[AssetItem] | None] = [None] * len(markets)
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="te-intl")
+    try:
+        futures = {pool.submit(one, m): idx for idx, m in enumerate(markets)}
+        # Bound the join, not the shutdown: cleanup must never block the cycle.
+        try:
+            for future in as_completed(futures, timeout=deadline):
+                idx = futures[future]
+                try:
+                    results[idx] = future.result()
+                except Exception as exc:  # defensive: `one` already swallows
+                    log.warning("TE market %s failed: %s", markets[idx].country, exc)
+                    results[idx] = []
+        except TimeoutError:
+            pending = sum(1 for f in futures if not f.done())
+            log.warning(
+                "TE intl deadline %.1fs reached with %d/%d markets pending",
+                deadline or 0.0,
+                pending,
+                len(markets),
+            )
+    finally:
+        # wait=False so a hung socket cannot stall the poll loop; the worker
+        # threads are daemons-to-be and their results are simply dropped.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    out: list[AssetItem] = []
+    for chunk in results:
+        if chunk:
+            out.extend(chunk)
     return out
 
 

@@ -249,6 +249,7 @@ class SessionFreezer:
                     dollar_volume=item.dollar_volume,
                     url=item.url,
                     unit=item.unit,
+                    source=item.source,
                 )
             )
         return out
@@ -363,6 +364,7 @@ def apply_stock_session_quotes(
                 dollar_volume=item.dollar_volume,
                 url=item.url,
                 unit=item.unit,
+                source=item.source,
             )
         )
     return out

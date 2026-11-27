@@ -439,7 +439,21 @@ class IntlStocksWorker(QThread):
             # them rather than passing them off as TE.
             if te_markets:
                 try:
-                    items.extend(fetch_te_markets(te_markets, timeout=20.0))
+                    # Both budgets must stay under the 2s the UI waits before
+                    # falling through to QThread.terminate(): killing this
+                    # thread while its thread pool is alive corrupts the
+                    # interpreter (verified access violation). The deadline caps
+                    # the whole batch, so this is a real wall-clock bound rather
+                    # than waves x timeout.
+                    # 16 workers is what makes this fast (30 markets in ~0.2s);
+                    # with 8 the 4 waves alone ate the budget. The 1.5s deadline
+                    # then rarely binds and keeps the whole call inside the 2s
+                    # the UI waits before QThread.terminate().
+                    items.extend(
+                        fetch_te_markets(
+                            te_markets, timeout=1.5, deadline=1.5, max_workers=16
+                        )
+                    )
                 except Exception:
                     log.exception("TE international fetch failed")
             if specs:

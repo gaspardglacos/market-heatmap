@@ -151,3 +151,195 @@ def test_yahoo_fallback_list_is_explicit_and_small():
     # Every TE-covered market must NOT be in the fallback list.
     for m in ALL_MARKETS:
         assert m.group not in TE_UNCOVERED_YAHOO_GROUPS
+
+
+def test_fetch_markets_runs_concurrently():
+    """30 serial market fetches took ~11s per cycle, slower than the 5s poll.
+    They are independent HTTP reads, so they run in parallel."""
+    import time
+
+    def slow(market, timeout=20.0):
+        time.sleep(0.15)
+        return parse_te_market(_page([{"ticker": market.country.upper(), "name": "X", "price": 1.0}]), market)
+
+    markets = [TeMarket(f"c{i}", f"G{i}", "EUR", AssetCategory.EU_STOCKS) for i in range(8)]
+    t0 = time.perf_counter()
+    out = fetch_markets(markets, fetcher=slow)
+    elapsed = time.perf_counter() - t0
+    assert len(out) == 8
+    # Serial would be ~1.2s. Parallel with 8 workers is ~0.15s; allow 0.45s so
+    # the assertion also fails if the pool ran fewer than 3 workers (which
+    # 0.6s did not catch).
+    assert elapsed < 0.45, f"not parallel: {elapsed:.2f}s for 8 x 0.15s fetches"
+
+
+def test_fetch_markets_preserves_market_order():
+    """Results must come back in market order regardless of which HTTP call
+    finishes first, so the map layout is deterministic."""
+    import random
+    import time
+
+    def jittery(market, timeout=20.0):
+        time.sleep(random.uniform(0.0, 0.08))
+        return parse_te_market(
+            _page([{"ticker": market.country.upper(), "name": "X", "price": 1.0}]), market
+        )
+
+    markets = [TeMarket(f"c{i}", f"G{i}", "EUR", AssetCategory.EU_STOCKS) for i in range(10)]
+    runs = [[i.ticker for i in fetch_markets(markets, fetcher=jittery)] for _ in range(4)]
+    assert all(r == runs[0] for r in runs), runs
+    assert runs[0] == [f"C{i}" for i in range(10)]
+
+
+def test_fetch_markets_isolates_a_failing_market():
+    def failing(market, timeout=20.0):
+        if market.country == "c2":
+            raise TimeoutError("boom")
+        return parse_te_market(
+            _page([{"ticker": market.country.upper(), "name": "X", "price": 1.0}]), market
+        )
+
+    markets = [TeMarket(f"c{i}", f"G{i}", "EUR", AssetCategory.EU_STOCKS) for i in range(5)]
+    out = fetch_markets(markets, fetcher=failing)
+    assert len(out) == 4
+    assert not any(i.ticker == "C2" for i in out)
+
+
+def test_fetch_markets_handles_empty_and_single_inputs():
+    assert fetch_markets([]) == []
+    solo = TeMarket("solo", "Solo", "EUR", AssetCategory.EU_STOCKS)
+    got = fetch_markets(
+        [solo],
+        fetcher=lambda m, timeout=20.0: parse_te_market(
+            _page([{"ticker": "SOLO", "name": "Solo", "price": 2.0}]), m
+        ),
+    )
+    assert [i.ticker for i in got] == ["SOLO"]
+
+
+def test_fetch_markets_is_bounded_by_the_deadline():
+    """A per-request timeout alone is not a bound: with 30 markets and 8 workers
+    the worst case is ceil(30/8) waves, which stalled the cycle for 32s (80s at
+    the old 20s value) against a 5s poll. The deadline caps the whole batch."""
+    import time
+
+    def hang(market, timeout=20.0):
+        time.sleep(timeout)
+        return []
+
+    markets = [TeMarket(f"c{i}", f"G{i}", "EUR", AssetCategory.EU_STOCKS) for i in range(30)]
+    t0 = time.perf_counter()
+    out = fetch_markets(markets, fetcher=hang, timeout=8.0, max_workers=8, deadline=0.5)
+    elapsed = time.perf_counter() - t0
+
+    assert out == []
+    assert elapsed < 1.5, f"deadline not enforced: {elapsed:.2f}s"
+
+
+def test_fetch_markets_returns_partial_results_when_the_deadline_hits():
+    """Markets that finish in time are kept; stragglers are dropped, not fatal."""
+    import time
+
+    def mixed(market, timeout=20.0):
+        n = int(market.country[1:])
+        if n >= 8:
+            time.sleep(5.0)
+        return parse_te_market(
+            _page([{"ticker": market.country.upper(), "name": "X", "price": 1.0}]), market
+        )
+
+    markets = [TeMarket(f"c{i}", f"G{i}", "EUR", AssetCategory.EU_STOCKS) for i in range(12)]
+    out = fetch_markets(markets, fetcher=mixed, max_workers=8, deadline=1.0)
+    tickers = [i.ticker for i in out]
+    assert len(out) == 8, tickers
+    assert "C0" in tickers and "C11" not in tickers
+
+
+def test_fetch_markets_tolerates_a_fetcher_returning_the_wrong_type():
+    """A fetcher returning None/int must cost one market, not the whole batch."""
+    def weird(market, timeout=20.0):
+        if market.country == "a":
+            return 42
+        if market.country == "b":
+            return None
+        return parse_te_market(
+            _page([{"ticker": market.country.upper(), "name": "X", "price": 1.0}]), market
+        )
+
+    markets = [TeMarket(c, c, "EUR", AssetCategory.EU_STOCKS) for c in ("a", "b", "c", "d")]
+    out = fetch_markets(markets, fetcher=weird, deadline=3.0)
+    assert [i.ticker for i in out] == ["C", "D"]
+
+
+def test_fetch_markets_does_not_leak_threads():
+    import threading
+
+    before = threading.active_count()
+    markets = [TeMarket(f"c{i}", f"G{i}", "EUR", AssetCategory.EU_STOCKS) for i in range(6)]
+    fetch_markets(
+        markets,
+        fetcher=lambda m, timeout=20.0: parse_te_market(
+            _page([{"ticker": m.country.upper(), "name": "X", "price": 1.0}]), m
+        ),
+        deadline=5.0,
+    )
+    # Pool threads may still be winding down; they must not accumulate.
+    import time
+    for _ in range(20):
+        if threading.active_count() <= before:
+            break
+        time.sleep(0.1)
+    assert threading.active_count() <= before, threading.active_count()
+
+
+def test_unknown_currency_is_omitted_not_fabricated_as_one():
+    """A 1.0 rate relabels a CNY/IDR/RUB price as USD at 1:1, which is a lie.
+    Missing pairs must be absent so the converter leaves the item native."""
+    from scanner.intl_stocks import fetch_fx_rates_usd
+
+    rates = fetch_fx_rates_usd({"EUR", "RUB", "CNY", "IDR", "MYR", "TRY", "ILS", "AED", "NGN"})
+    for unknown in ("RUB", "CNY", "IDR", "MYR", "TRY", "ILS", "AED", "NGN"):
+        assert unknown not in rates, f"{unknown} was fabricated as {rates.get(unknown)}"
+
+
+def test_converter_leaves_unconvertible_items_in_their_native_unit():
+    """End to end: only pairs we have a rate for may become USD."""
+    from scanner.intl_stocks import convert_intl_stocks_to_usd, fetch_fx_rates_usd
+    from scanner.models import AssetCategory, AssetItem
+
+    def mk(t, ccy, price):
+        return AssetItem(
+            id=f"EU Stocks:{t}", ticker=t, name=t, category=AssetCategory.EU_STOCKS,
+            group="X", price=price, pct_1d=1.0, unit=ccy, source="TE",
+        )
+
+    items = [mk("EURONE", "EUR", 1000.0), mk("CNYONE", "CNY", 1500.0)]
+    rates = fetch_fx_rates_usd({"EUR"})
+    rates["EUR"] = 1.10  # pin so the assertion is not network dependent
+    out = convert_intl_stocks_to_usd(items, rates)
+
+    assert out[0].unit == "USD" and out[0].price == pytest.approx(1100.0)
+    # CNY has no rate, so it must NOT be relabelled USD at 1:1.
+    assert out[1].unit == "CNY"
+    assert out[1].price == pytest.approx(1500.0)
+
+
+def test_yahoo_items_are_tagged_and_the_tag_survives_usd_conversion():
+    """Regression: `source` was never set, so the tile badge could never show
+    and Yahoo quotes silently claimed to be TE."""
+    from scanner.intl_stocks import convert_intl_stocks_to_usd
+    from scanner.models import AssetCategory, AssetItem
+
+    yahoo = AssetItem(
+        id="Asia Stocks:SAMSUNG", ticker="SAMSUNG", name="Samsung",
+        category=AssetCategory.ASIA_STOCKS, group="South Korea",
+        price=70000.0, pct_1d=1.0, unit="KRW", source="Yahoo",
+    )
+    te = AssetItem(
+        id="EU Stocks:LLOY", ticker="LLOY", name="Lloyds",
+        category=AssetCategory.EU_STOCKS, group="United Kingdom",
+        price=96.8, pct_1d=1.0, unit="GBp", source="TE",
+    )
+    out = convert_intl_stocks_to_usd([yahoo, te], {"KRW": 0.00074, "GBP": 1.31})
+    assert out[0].source == "Yahoo", "USD conversion dropped the Yahoo tag"
+    assert out[1].source == "TE"
