@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import sys
 import time
@@ -141,13 +142,17 @@ def _settings_bool(raw: object) -> bool | None:
 
 def _settings_float(raw: object) -> float | None:
     if isinstance(raw, (int, float)):
-        return float(raw)
-    if isinstance(raw, str):
+        val = float(raw)
+    elif isinstance(raw, str):
         try:
-            return float(raw)
+            val = float(raw)
         except ValueError:
             return None
-    return None
+    else:
+        return None
+    # A stored inf/nan (writable by an older build via the poll box) must
+    # never come back as a live interval: it would freeze the poll loop.
+    return val if math.isfinite(val) else None
 
 
 class MainWindow(QMainWindow):
@@ -2104,9 +2109,12 @@ class MainWindow(QMainWindow):
         text = self.poll_input.text().strip()
         try:
             sec = float(text)
-            if sec <= 0:
-                raise ValueError("must be positive")
-            actual = max(5.0, sec)
+            # inf/nan pass `sec <= 0`, and an infinite interval makes the
+            # fixed-cadence wait sleep forever after one poll - so only
+            # finite values may become an interval (B2).
+            if not math.isfinite(sec) or sec <= 0:
+                raise ValueError("must be a finite positive number")
+            actual = min(max(5.0, sec), 86400.0)
             self._current_poll_interval = actual
             if self._worker is not None:
                 self._worker.set_poll_interval(actual)

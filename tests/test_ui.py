@@ -341,6 +341,43 @@ def test_remaining_wait_computes_fixed_cadence():
     assert _remaining_wait(0.0, 5.0, 7.5) == 0.0
 
 
+def test_poll_input_rejects_non_finite_values(tmp_path):
+    """'inf' / '1e999' / 'nan' in the poll box must never reach the workers.
+
+    B2 regression: float('inf') passed the `sec <= 0` guard, so
+    set_poll_interval(inf) made asyncio.wait_for sleep forever after one
+    poll - and the value persisted via QSettings, freezing across
+    restarts. The box must fall back to the last good interval instead.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win._current_poll_interval = 5.0
+        for bad in ("inf", "1e999", "nan"):
+            win.poll_input.setText(bad)
+            win._on_manual_poll_changed()
+            # The interval must stay at the last good value; the box keeps
+            # the bad text and shows the red-border error affordance.
+            assert win._current_poll_interval == 5.0, f"{bad} leaked into the interval"
+            assert win._poll_island.styleSheet() != "", f"{bad} did not flag the error border"
+    finally:
+        win.close()
+
+
+def test_stored_non_finite_poll_interval_falls_back_to_default(tmp_path):
+    """A frozen 'inf' persisted by an older build must not freeze the app at launch."""
+    app = _app()
+    s = _fresh_settings(tmp_path)
+    s.setValue("v1/poll_interval", "inf")
+    s.sync()
+    win = MainWindow(start_worker=False, settings=s)
+    try:
+        assert win._current_poll_interval == 5.0
+        assert win.poll_input.text() == "5"
+    finally:
+        win.close()
+
+
 def _fresh_settings(tmp_path) -> QSettings:
     return QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
 
