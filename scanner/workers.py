@@ -18,6 +18,7 @@ from scanner.intl_stocks import (
     fetch_intl_history_anchors,
     fetch_fx_rates_usd,
     fetch_intl_stocks_quotes,
+    quiet_yfinance_logger,
     specs_for_categories,
 )
 from scanner.te_intl import (
@@ -500,7 +501,7 @@ class IntlStocksWorker(QThread):
                     log.exception("TE international fetch failed")
             if specs:
                 try:
-                    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+                    quiet_yfinance_logger()
                     if yf_data is None:
                         import yfinance as yf  # type: ignore[import-untyped]
 

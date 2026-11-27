@@ -17,7 +17,7 @@ Design choices:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 import logging
 import math
@@ -29,6 +29,16 @@ try:
     import yfinance as yf
 except ImportError:  # pragma: no cover - optional runtime dep
     yf = None  # type: ignore[assignment]
+
+
+def quiet_yfinance_logger() -> None:
+    """Silence yfinance's chatty per-request logging (single canonical helper).
+
+    Every module that touches yfinance used to repeat
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL); one helper keeps
+    the policy in one place.
+    """
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 
 INTL_STOCK_CATEGORIES: frozenset[AssetCategory] = frozenset(
@@ -492,7 +502,7 @@ def fetch_intl_history_anchors(
     if download_fn is None:
         if yf is None:
             return {}
-        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+        quiet_yfinance_logger()
         download_fn = yf.download
 
     symbols = sorted({s.yf_symbol for s in spec_list})
@@ -562,7 +572,7 @@ def fetch_intl_stocks_quotes(
     spec_list = list(specs)
     if not spec_list:
         return []
-    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+    quiet_yfinance_logger()
     if yf_data is None:
         if yf is None:
             return []
@@ -820,25 +830,11 @@ def convert_intl_stocks_to_usd(
         unit_scale = 0.01 if ccy.lower() == "gbp" and ccy != "GBP" else 1.0
         changed = True
         out.append(
-            AssetItem(
-                id=it.id,
-                ticker=it.ticker,
-                name=it.name,
-                category=it.category,
-                group=it.group,
-                subgroup=it.subgroup,
+            replace(
+                it,
                 price=it.price * unit_scale * fx,
                 change=(it.change * unit_scale * fx) if it.change is not None else None,
-                pct_1d=it.pct_1d,
-                pct_1w=it.pct_1w,
-                pct_1m=it.pct_1m,
-                pct_ytd=it.pct_ytd,
-                pct_yoy=it.pct_yoy,
-                market_cap=it.market_cap,
-                dollar_volume=it.dollar_volume,
-                url=it.url,
                 unit="USD",
-                source=it.source,
             )
         )
     return out if changed else items

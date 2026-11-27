@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from dataclasses import replace
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -2408,28 +2409,7 @@ class MainWindow(QMainWindow):
                 out.append(it)
             else:
                 changed = True
-                out.append(
-                    AssetItem(
-                        id=it.id,
-                        ticker=it.ticker,
-                        name=it.name,
-                        category=it.category,
-                        group=it.group,
-                        subgroup=it.subgroup,
-                        price=it.price,
-                        change=it.change,
-                        pct_1d=it.pct_1d,
-                        pct_1w=it.pct_1w,
-                        pct_1m=it.pct_1m,
-                        pct_ytd=it.pct_ytd,
-                        pct_yoy=it.pct_yoy,
-                        market_cap=it.market_cap,
-                        dollar_volume=dv,
-                        url=it.url,
-                        unit=it.unit,
-                        source=it.source,
-                    )
-                )
+                out.append(replace(it, dollar_volume=dv))
         return out if changed else items
 
     def _on_volumes_ready(self, vols: dict[str, float]) -> None:

@@ -9,7 +9,7 @@ only. Other asset classes are deliberately unaffected.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Mapping, Protocol
@@ -219,26 +219,7 @@ class SessionFreezer:
                 append(item)
                 continue
             append(
-                AssetItem(
-                    id=item.id,
-                    ticker=item.ticker,
-                    name=item.name,
-                    category=item.category,
-                    group=item.group,
-                    subgroup=item.subgroup,
-                    price=new_price,
-                    change=new_change,
-                    pct_1d=new_pct_1d,
-                    pct_1w=item.pct_1w,
-                    pct_1m=item.pct_1m,
-                    pct_ytd=item.pct_ytd,
-                    pct_yoy=item.pct_yoy,
-                    market_cap=item.market_cap,
-                    dollar_volume=item.dollar_volume,
-                    url=item.url,
-                    unit=item.unit,
-                    source=item.source,
-                )
+                replace(item, price=new_price, change=new_change, pct_1d=new_pct_1d)
             )
         return out
 
@@ -331,25 +312,6 @@ def apply_stock_session_quotes(
             continue
 
         append(
-            AssetItem(
-                id=item.id,
-                ticker=item.ticker,
-                name=item.name,
-                category=item.category,
-                group=item.group,
-                subgroup=item.subgroup,
-                price=new_price,
-                change=new_change,
-                pct_1d=new_pct,
-                pct_1w=item.pct_1w,
-                pct_1m=item.pct_1m,
-                pct_ytd=item.pct_ytd,
-                pct_yoy=item.pct_yoy,
-                market_cap=item.market_cap,
-                dollar_volume=item.dollar_volume,
-                url=item.url,
-                unit=item.unit,
-                source=item.source,
-            )
+            replace(item, price=new_price, change=new_change, pct_1d=new_pct)
         )
     return out

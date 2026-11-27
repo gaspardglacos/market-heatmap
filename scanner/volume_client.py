@@ -6,6 +6,7 @@ import math
 from typing import Any, Iterable
 
 from scanner.models import AssetCategory, AssetItem
+from scanner.intl_stocks import quiet_yfinance_logger
 
 try:
     import yfinance as yf
@@ -120,7 +121,7 @@ def fetch_stock_session_quotes(
     if yf_data is None:
         if yf is None:
             return {}
-        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+        quiet_yfinance_logger()
         yf_data = yf.data.YfData()
 
     mapping: dict[str, list[str]] = {}
@@ -186,7 +187,7 @@ def fetch_dollar_volumes(items: Iterable[AssetItem]) -> dict[str, float]:
     if yf is None:
         return {}
 
-    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+    quiet_yfinance_logger()
 
     mapping: dict[str, list[tuple[str, bool]]] = {}
     for item in items:
