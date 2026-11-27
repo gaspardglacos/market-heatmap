@@ -537,3 +537,69 @@ def test_parse_bonds_negative_signed_chg_produces_negative_pct_1d():
     assert uk.change == -0.0160
     assert uk.pct_1d is not None and uk.pct_1d < 0
     assert abs(uk.pct_1d - (-0.0160 / (5.2267 + 0.0160) * 100.0)) < 1e-4
+
+
+def test_parse_bonds_negative_yield_pct_keeps_the_change_sign():
+    """B5 regression: with a negative prev yield, chg/prev flips the sign of
+    pct_1d - a RISING negative yield rendered red and a falling one green.
+    The percent must carry the sign of the move, not of prev.
+    """
+    raw_tables = [
+        {
+            "region": "Major 10Y",
+            "rows": [
+                {
+                    "symbol": "GJGB10:IND",
+                    "country": "Japan",
+                    "yield": "-0.10",
+                    "chg": "+0.01",
+                    "weekly": "",
+                    "monthly": "",
+                    "ytd": "",
+                    "yoy": "",
+                },
+                {
+                    "symbol": "GSWISS10:IND",
+                    "country": "Switzerland",
+                    "yield": "-0.05",
+                    "chg": "-0.01",
+                    "weekly": "",
+                    "monthly": "",
+                    "ytd": "",
+                    "yoy": "",
+                },
+            ],
+        }
+    ]
+    items = parse_bonds_records(raw_tables)
+    by_name = {i.name: i for i in items}
+    # Japan's yield ROSE 1bp from -0.11 to -0.10: pct must be positive.
+    assert by_name["Japan"].pct_1d is not None and by_name["Japan"].pct_1d > 0
+    # Switzerland's yield FELL 1bp: pct must be negative.
+    assert by_name["Switzerland"].pct_1d is not None and by_name["Switzerland"].pct_1d < 0
+
+
+def test_parse_bonds_near_zero_prev_yield_is_not_a_200_percent_move():
+    """A prev close within a rounding whisker of zero must not explode the
+    displayed percent to +/-200%; treat it as unknown instead.
+    """
+    raw_tables = [
+        {
+            "region": "Major 10Y",
+            "rows": [
+                {
+                    "symbol": "GZERO10:IND",
+                    "country": "ZeroLand",
+                    "yield": "0.005",
+                    "chg": "+0.010",
+                    "weekly": "",
+                    "monthly": "",
+                    "ytd": "",
+                    "yoy": "",
+                }
+            ],
+        }
+    ]
+    items = parse_bonds_records(raw_tables)
+    assert items[0].pct_1d is None
+

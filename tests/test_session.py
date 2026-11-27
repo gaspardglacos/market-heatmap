@@ -56,15 +56,36 @@ def test_known_holidays_are_closed() -> None:
         date(2026, 7, 3),  # Independence Day observed
         date(2026, 11, 26),  # Thanksgiving
         date(2026, 12, 25),  # Christmas
+        date(2027, 12, 24),  # Christmas Day observed (Dec 25, 2027 is a Saturday)
     ):
         assert day in MARKET_HOLIDAYS
         assert not DEFAULT_CLOCK.is_trading_day(day)
 
 
+def test_new_years_eve_2027_is_a_trading_day() -> None:
+    """B4b regression: NYSE's own calendar observes no year-end closure for
+    2027 ("Because the holiday falls on Saturday, January 1, 2028, no New
+    Year's Day holiday is observed"), and Dec 31, 2021 traded a full session.
+    The table wrongly closed it, freezing live quotes all day.
+    """
+    assert date(2027, 12, 31) not in MARKET_HOLIDAYS
+    assert DEFAULT_CLOCK.is_trading_day(date(2027, 12, 31))
+    assert DEFAULT_CLOCK.state_at(_et(2027, 12, 31, 12, 0)) is SessionState.OPEN
+    # The next session after the Dec 24 holiday weekend resolves through
+    # Dec 31 rather than skipping to 2028.
+    assert DEFAULT_CLOCK.last_close_at(_et(2028, 1, 3, 12, 0)) == _et(
+        2027, 12, 31, 16, 0
+    )
+
+
 def test_observed_shift_moves_saturday_holiday_to_friday() -> None:
-    # 2028-01-01 is a Saturday -> NYSE closes Friday 2027-12-31.
-    assert date(2027, 12, 31) in MARKET_HOLIDAYS
-    assert not DEFAULT_CLOCK.is_trading_day(date(2027, 12, 31))
+    # 2027-12-25 is a Saturday -> NYSE closes Friday 2027-12-24. By contrast,
+    # 2028-01-01 is also a Saturday but NYSE explicitly observes NO New Year
+    # holiday for 2028, so Dec 31, 2027 stays a regular trading day.
+    assert date(2027, 12, 24) in MARKET_HOLIDAYS
+    assert not DEFAULT_CLOCK.is_trading_day(date(2027, 12, 24))
+    assert date(2027, 12, 31) not in MARKET_HOLIDAYS
+    assert DEFAULT_CLOCK.is_trading_day(date(2027, 12, 31))
 
 
 def test_holiday_never_lands_on_a_weekend() -> None:

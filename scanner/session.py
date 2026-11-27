@@ -65,8 +65,9 @@ MARKET_HOLIDAYS: frozenset[date] = frozenset(
         date(2027, 9, 6),
         date(2027, 11, 25),
         date(2027, 12, 24),
-        # 2028 — Jan 1 falls on a Saturday, so the exchange closes Fri Dec 31 2027
-        date(2027, 12, 31),
+        # 2028 — Jan 1 falls on a Saturday, so NYSE observes NO New Year
+        # holiday for 2028 and Dec 31, 2027 is a regular full trading day
+        # (NYSE Rule 7.2 year-end accounting; cf. Dec 31, 2021).
         date(2028, 1, 17),
         date(2028, 2, 21),
         date(2028, 4, 14),

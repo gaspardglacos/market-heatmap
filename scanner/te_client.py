@@ -590,8 +590,13 @@ def parse_bonds_records(raw_tables: list[dict[str, Any]]) -> list[AssetItem]:
             pct_1d: float | None = None
             if yield_val is not None and chg is not None:
                 prev = yield_val - chg
-                if abs(prev) > 1e-6:
-                    pct_1d = (chg / prev) * 100.0
+                # pct carries the sign of the MOVE, not of the previous
+                # yield: chg/prev inverted the sign for negative-yielding
+                # sovereigns (a rising -0.10% JGB rendered red). Near-zero
+                # prev closes make chg/prev explode to absurd percentages,
+                # so treat those as unknown rather than printing +/-200%.
+                if abs(prev) >= 0.01:
+                    pct_1d = (chg / abs(prev)) * 100.0
 
             group = "Major" if is_major else region
             items_by_symbol[key] = AssetItem(
