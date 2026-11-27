@@ -119,6 +119,13 @@ class VolumeWorker(QThread):
                 items = list(self._items)
                 fetched_cats = set(self._fetched_cats)
                 has_initial = self._has_initial
+                # Categories this iteration was told to fetch; a snapshot
+                # arriving mid-fetch can request more (submit_items sets
+                # _next_fetch_at = 0.0 for a new category), and the stamp
+                # below must not clobber that immediate-retry signal.
+                requested_cats = {
+                    it.category for it in items if te_to_yf_symbol(it) is not None
+                }
             eligible = [it for it in items if te_to_yf_symbol(it) is not None]
             if not eligible:
                 continue
@@ -141,13 +148,28 @@ class VolumeWorker(QThread):
                     self._has_initial = True
                     self._fetched_cats.update(it.category for it in batch)
                     self._fail_streak = 0
-                    self._next_fetch_at = now + self._refresh_seconds
+                    # Don't clobber a fetch-now signal written by a snapshot
+                    # that arrived mid-fetch requesting a category this
+                    # iteration did not cover (mirror IntlStocksWorker).
+                    new_pending = any(
+                        te_to_yf_symbol(it) is not None
+                        and it.category not in self._fetched_cats
+                        for it in self._items
+                    )
+                    self._next_fetch_at = (
+                        0.0 if new_pending else (now + self._refresh_seconds)
+                    )
                 self.volumes_ready.emit(vols)
             else:
                 with self._lock:
                     self._fail_streak += 1
                     backoff = min(900.0, 120.0 * (2 ** (self._fail_streak - 1)))
-                    self._next_fetch_at = now + backoff
+                    new_pending = any(
+                        te_to_yf_symbol(it) is not None
+                        and it.category not in self._fetched_cats
+                        for it in self._items
+                    )
+                    self._next_fetch_at = 0.0 if new_pending else (now + backoff)
 
 
 class ExtendedHoursWorker(QThread):
