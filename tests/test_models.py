@@ -85,6 +85,14 @@ def test_bond_color_scaling_is_more_sensitive_on_1d():
     neutral = change_to_rgb(0.0, AssetCategory.BONDS, Timeframe.D1)
     # 0.5% move on a Bond saturates green noticeably more than 0.5% on a Stock
     assert (bond_rgb[1] - neutral[1]) > (stock_rgb[1] - neutral[1])
+    # Exact 1D bond saturation window: the x2.5 sensitivity means +/-1.2%
+    # fully saturates the +/-3% stop range. Pin the multiplier itself, not
+    # just its direction, so a retune is a deliberate act.
+    assert change_to_rgb(1.2, AssetCategory.BONDS, Timeframe.D1) == (32, 200, 88)
+    assert change_to_rgb(-1.2, AssetCategory.BONDS, Timeframe.D1) == (221, 45, 45)
+    assert change_to_rgb(1.2, AssetCategory.BONDS, Timeframe.D1) != change_to_rgb(
+        1.2, AssetCategory.STOCKS, Timeframe.D1
+    )
 
 
 def test_timeframe_color_scale_regression_1d():
@@ -95,6 +103,21 @@ def test_timeframe_color_scale_regression_1d():
 
 
 def test_negative_ramp_has_no_purple_cast():
+    # Pure red axis: at every stop and interpolation, r must dominate the
+    # blue channel so small negative moves never read mauve.
+    for pct in (-3.0, -2.5, -2.0, -1.5, -1.0, -0.5, -0.1):
+        r, g, b = change_to_rgb(pct, AssetCategory.STOCKS, Timeframe.D1)
+        assert r > b, f"{pct}% renders with a blue cast: {(r, g, b)}"
+
+
+def test_non_finite_pct_renders_unknown_grey_not_a_crash():
+    """NaN/inf arrive here from bad feed values ("Infinity", near-zero
+    prev-close division). Without the isfinite guard, nan reaches
+    int(nan) inside the paint path and raises ValueError, crashing the
+    whole canvas for that sector.
+    """
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert change_to_rgb(bad, AssetCategory.STOCKS, Timeframe.D1) == (50, 54, 66)
     """Regression: the dark red stop must stay red, not drift mauve.
 
     The old ramp mixed a blue-heavy dark red (#8b444e, b=78) with a blue-grey

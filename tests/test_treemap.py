@@ -40,6 +40,31 @@ def test_squarify_rects_covers_bounds_without_overlap():
             assert not _overlaps(rects[i], rects[j])
 
 
+def test_squarify_produces_squarish_tiles_not_slice_and_dice_slivers():
+    """The 'squarified' property itself: aspect ratios stay bounded.
+
+    Coverage/proportionality tests alone pass for a slice-and-dice mutant
+    (every row flushes immediately -> pure slivers, identical areas), so
+    the layout's defining quality needs its own assertion. Slice-and-dice
+    on the classic weights produces aspect ratios well above 20; a real
+    squarifier stays under ~6 for this input on a 4:3 canvas.
+    """
+    bounds = Rect(0, 0, 800, 600)
+    weights = [60.0, 25.0, 10.0, 5.0]
+    rects = squarify_rects(weights, bounds)
+    worst = 1.0
+    for r in rects:
+        aspect = max(r.w / r.h, r.h / r.w)
+        worst = max(worst, aspect)
+    assert worst <= 6.0, f"squarify degenerated into slivers (worst aspect {worst:.1f})"
+
+    # A steeper distribution must still avoid slivers on the dominant tile.
+    rects = squarify_rects([85.0, 9.0, 4.0, 2.0], bounds)
+    for r in rects:
+        aspect = max(r.w / r.h, r.h / r.w)
+        assert aspect <= 12.0, f"worst aspect {aspect:.1f} on steep weights"
+
+
 def test_compute_treemap_balanced_across_categories_and_no_tile_overlap():
     items = [
         _item("US500", AssetCategory.INDEXES, "America", 65_000_000_000_000.0),
