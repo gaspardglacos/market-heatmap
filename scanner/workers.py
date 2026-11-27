@@ -14,6 +14,7 @@ from scanner.intl_stocks import (
     ALL_INTL_STOCK_SPECS,
     INTL_STOCK_CATEGORIES,
     HistoryAnchors,
+    _FX_SPECS,
     fetch_intl_history_anchors,
     fetch_fx_rates_usd,
     fetch_intl_stocks_quotes,
@@ -475,26 +476,34 @@ class IntlStocksWorker(QThread):
                 except Exception:
                     live_rates = {}
                     yf_data = None
-            if items and not live_rates:
-                # TE supplies the equities but no FX, so the USD switch would
-                # have no rates to convert with. Fetch them separately for the
-                # currencies actually present.
-                wanted = sorted(
-                    {
-                        (it.unit or "").upper()
-                        for it in items
-                        if it.category in INTL_STOCK_CATEGORIES
-                    }
-                    - {"", "USD", "GBP"}
-                )
-                # "GBp" upper-cases to "GBP"; the pence scale is applied by the
-                # converter, which needs the GBP rate for it.
-                if any((it.unit or "") == "GBp" for it in items):
-                    wanted.append("GBP")
-                try:
-                    live_rates = fetch_fx_rates_usd(set(wanted), yf_data=yf_data, timeout=10.0)
-                except Exception:
-                    live_rates = {}
+            # The Yahoo quote batch only returns rates for the currencies it was
+            # asked about (its own _CATEGORY_FX_CURRENCIES, 13 of them), so it
+            # does NOT cover the TE markets. Gating on `not live_rates` meant
+            # that whenever the South Korea Yahoo call succeeded the gate stayed
+            # shut and every TE currency fell back to the hardcoded table - the
+            # normal path, not an edge case. Always ask for the currencies
+            # actually present in this snapshot and merge them in.
+            if items:
+                present = {
+                    (it.unit or "").strip()
+                    for it in items
+                    if it.category in INTL_STOCK_CATEGORIES
+                }
+                # "GBp" is pence; the converter scales it by 0.01 and then needs
+                # the GBP rate, so request GBP under its currency name.
+                wanted = {("GBP" if c == "GBp" else c) for c in present}
+                wanted -= {"", "USD"}
+                wanted = {c for c in wanted if c in _FX_SPECS}
+                if wanted:
+                    try:
+                        fetched = fetch_fx_rates_usd(
+                            wanted, yf_data=yf_data, timeout=10.0
+                        )
+                        # Live values win; anything the batch already had and the
+                        # new fetch missed is preserved.
+                        live_rates = {**live_rates, **fetched}
+                    except Exception:
+                        log.exception("intl FX fetch failed")
 
             now_perf = time.perf_counter()
             health: dict[AssetCategory, CategoryHealth] = {}

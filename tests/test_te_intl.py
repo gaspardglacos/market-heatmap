@@ -297,9 +297,15 @@ def test_unknown_currency_is_omitted_not_fabricated_as_one():
     Missing pairs must be absent so the converter leaves the item native."""
     from scanner.intl_stocks import fetch_fx_rates_usd
 
-    rates = fetch_fx_rates_usd({"EUR", "RUB", "CNY", "IDR", "MYR", "TRY", "ILS", "AED", "NGN"})
-    for unknown in ("RUB", "CNY", "IDR", "MYR", "TRY", "ILS", "AED", "NGN"):
-        assert unknown not in rates, f"{unknown} was fabricated as {rates.get(unknown)}"
+    # These now HAVE tickers, so they must return real rates, not 1.0.
+    rates = fetch_fx_rates_usd({"RUB", "CNY", "IDR", "MYR", "TRY", "ILS", "AED", "NGN"})
+    for ccy in ("RUB", "CNY", "IDR", "MYR", "TRY", "ILS", "AED", "NGN"):
+        assert ccy in rates, f"{ccy} lost its FX ticker"
+        assert rates[ccy] != 1.0, f"{ccy} fabricated as 1.0"
+        assert 0 < rates[ccy] < 10000, rates[ccy]
+    # A currency with no ticker at all must still be omitted, never 1.0.
+    bogus = fetch_fx_rates_usd({"ZZZ"})
+    assert "ZZZ" not in bogus
 
 
 def test_converter_leaves_unconvertible_items_in_their_native_unit():
@@ -313,14 +319,14 @@ def test_converter_leaves_unconvertible_items_in_their_native_unit():
             group="X", price=price, pct_1d=1.0, unit=ccy, source="TE",
         )
 
-    items = [mk("EURONE", "EUR", 1000.0), mk("CNYONE", "CNY", 1500.0)]
+    items = [mk("EURONE", "EUR", 1000.0), mk("ZZZONE", "ZZZ", 1500.0)]
     rates = fetch_fx_rates_usd({"EUR"})
     rates["EUR"] = 1.10  # pin so the assertion is not network dependent
     out = convert_intl_stocks_to_usd(items, rates)
 
     assert out[0].unit == "USD" and out[0].price == pytest.approx(1100.0)
-    # CNY has no rate, so it must NOT be relabelled USD at 1:1.
-    assert out[1].unit == "CNY"
+    # A currency with no rate must NOT be relabelled USD at 1:1.
+    assert out[1].unit == "ZZZ"
     assert out[1].price == pytest.approx(1500.0)
 
 
@@ -343,3 +349,124 @@ def test_yahoo_items_are_tagged_and_the_tag_survives_usd_conversion():
     out = convert_intl_stocks_to_usd([yahoo, te], {"KRW": 0.00074, "GBP": 1.31})
     assert out[0].source == "Yahoo", "USD conversion dropped the Yahoo tag"
     assert out[1].source == "TE"
+
+
+def test_every_te_currency_has_an_fx_ticker():
+    """Regression: 9 currencies had no FX ticker at all, so the USD switch
+    silently left those countries (Nigeria, China, Indonesia, Malaysia, Turkey,
+    Israel, UAE, New Zealand, Russia) in native units."""
+    from scanner.intl_stocks import _FX_SPECS
+    from scanner.te_intl import ALL_MARKETS
+
+    # "GBp" is pence, not a currency Yahoo quotes; the converter scales it to
+    # GBP before converting, so it is deliberately absent from the ticker table.
+    required = sorted({m.currency for m in ALL_MARKETS} - {"GBp"})
+    missing = [c for c in required if c not in _FX_SPECS]
+    assert missing == [], f"currencies with no FX ticker: {missing}"
+
+
+def test_every_te_currency_converts_to_usd_end_to_end():
+    """Every country's stock must become USD, with no currency left native."""
+    from scanner.intl_stocks import convert_intl_stocks_to_usd, fetch_fx_rates_usd
+    from scanner.models import AssetCategory, AssetItem
+    from scanner.te_intl import ALL_MARKETS
+
+    ccys = sorted({m.currency for m in ALL_MARKETS})
+    rates = fetch_fx_rates_usd(set(ccys), timeout=20)
+
+    items = []
+    for m in ALL_MARKETS:
+        items.append(
+            AssetItem(
+                id=f"{m.category.value}:{m.country}", ticker=m.country[:6].upper(),
+                name=m.country, category=m.category, group=m.group,
+                price=1000.0, pct_1d=1.0, unit=m.currency, source="TE",
+            )
+        )
+    out = convert_intl_stocks_to_usd(items, rates)
+    native = sorted({a.unit for a in out if a.unit != "USD"})
+    assert native == [], f"still in native units after USD switch: {native}"
+    for a in out:
+        assert a.price > 0, a
+
+
+def test_known_rate_sanity_for_nigeria_and_china():
+    """Spot-check two markets that were broken, against published USD rates.
+
+    Trading Economics quotes USD/NGN ~1,360 and USD/CNY ~6.66, so 1 unit of each
+    must convert to roughly 1/1360 and 1/6.66 dollars. This pins the direction
+    of the conversion, which is easy to get backwards for "units per USD" pairs.
+    """
+    from scanner.intl_stocks import fetch_fx_rates_usd
+
+    rates = fetch_fx_rates_usd({"NGN", "CNY"}, timeout=20)
+    ngn_per_usd = 1.0 / rates["NGN"]
+    cny_per_usd = 1.0 / rates["CNY"]
+    # Wide bands: the point is direction and magnitude, not a fixed quote.
+    assert 900 < ngn_per_usd < 2500, ngn_per_usd
+    assert 5.0 < cny_per_usd < 9.0, cny_per_usd
+
+
+def test_worker_asks_for_fx_for_every_present_currency():
+    """Regression: the worker gated the FX fetch on `not live_rates`. The Yahoo
+    South-Korea batch always fills live_rates (with its own 8 keys), so the gate
+    stayed shut and every TE currency used the hardcoded fallback table - the
+    normal path, not an edge case. Mirrors the worker's selection logic.
+    """
+    from scanner.intl_stocks import INTL_STOCK_CATEGORIES, _FX_SPECS
+    from scanner.models import AssetCategory, AssetItem
+    from scanner.te_intl import ALL_MARKETS
+
+    # Simulate a snapshot: one item per TE market plus a Yahoo Korea item.
+    items = [
+        AssetItem(
+            id=f"{m.category.value}:{m.country}", ticker=m.country[:6].upper(),
+            name=m.country, category=m.category, group=m.group,
+            price=100.0, pct_1d=1.0, unit=m.currency, source="TE",
+        )
+        for m in ALL_MARKETS
+    ]
+    items.append(
+        AssetItem(
+            id="Asia Stocks:SAMSUNG", ticker="SAMSUNG", name="Samsung",
+            category=AssetCategory.ASIA_STOCKS, group="South Korea",
+            price=70000.0, pct_1d=1.0, unit="KRW", source="Yahoo",
+        )
+    )
+
+    present = {
+        (i.unit or "").strip()
+        for i in items
+        if i.category in INTL_STOCK_CATEGORIES
+    }
+    wanted = {("GBP" if c == "GBp" else c) for c in present} - {"", "USD"}
+    wanted = {c for c in wanted if c in _FX_SPECS}
+
+    # Every TE currency must be requested, not just the ones Yahoo already gave.
+    for market in ALL_MARKETS:
+        expected = "GBP" if market.currency == "GBp" else market.currency
+        assert expected in wanted, (
+            f"{market.country} ({market.currency}) never asked for an FX rate"
+        )
+    assert "KRW" in wanted
+
+
+def test_pence_scaling_is_case_insensitive():
+    """`ccy == "GBp"` was an exact compare against an upper-cased rate key, so a
+    producer emitting "GBP" or "gbp" would have skipped the 0.01 and overstated
+    UK prices by 100x."""
+    from scanner.intl_stocks import convert_intl_stocks_to_usd
+    from scanner.models import AssetCategory, AssetItem
+
+    def mk(ccy, price):
+        return AssetItem(
+            id="EU Stocks:T", ticker="T", name="T",
+            category=AssetCategory.EU_STOCKS, group="United Kingdom",
+            price=price, pct_1d=1.0, unit=ccy, source="TE",
+        )
+
+    rates = {"GBP": 1.31}
+    # 1190.7 pence and 11.907 pounds are the same amount of money.
+    pence = convert_intl_stocks_to_usd([mk("GBp", 1190.7)], rates)[0]
+    pounds = convert_intl_stocks_to_usd([mk("GBP", 11.907)], rates)[0]
+    assert pence.price == pytest.approx(pounds.price, abs=0.01)

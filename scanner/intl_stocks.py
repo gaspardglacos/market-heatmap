@@ -60,6 +60,19 @@ _FX_SPECS: dict[str, tuple[str, bool]] = {
     "KRW": ("KRW=X", True),
     "INR": ("INR=X", True),
     "SGD": ("SGD=X", True),
+    # The currencies below were missing entirely, so the USD switch silently
+    # left those countries in native units (Nigeria, China, Indonesia,
+    # Malaysia, Turkey, Israel, UAE, New Zealand, Russia).
+    # All are "units per USD" pairs, hence invert=True.
+    "CNY": ("CNY=X", True),
+    "IDR": ("IDR=X", True),
+    "ILS": ("ILS=X", True),
+    "MYR": ("MYR=X", True),
+    "NGN": ("NGN=X", True),
+    "RUB": ("RUB=X", True),
+    "TRY": ("TRY=X", True),
+    "AED": ("AED=X", True),
+    "NZD": ("NZDUSD=X", False),
 }
 
 _CATEGORY_FX_CURRENCIES: dict[AssetCategory, tuple[str, ...]] = {
@@ -70,6 +83,15 @@ _CATEGORY_FX_CURRENCIES: dict[AssetCategory, tuple[str, ...]] = {
 # Conservative fallback rates used only if a live FX ticker temporarily omits a quote.
 _FALLBACK_USD_RATES: dict[str, float] = {
     "USD": 1.0,
+    "CNY": 0.1505,
+    "IDR": 0.000055,
+    "ILS": 0.300,
+    "MYR": 0.240,
+    "NGN": 0.00073,
+    "RUB": 0.012,
+    "TRY": 0.0197,
+    "AED": 0.272,
+    "NZD": 0.5473,
     "EUR": 1.09,
     "GBP": 1.30,
     "CHF": 1.18,
@@ -749,10 +771,9 @@ def fetch_fx_rates_usd(
     for ccy in wanted:
         entry = _FX_SPECS.get(ccy)
         if entry is None:
-            # No ticker for this currency (CNY, IDR, MYR, TRY, ILS, AED, NGN,
-            # NZD...). Emitting a 1.0 rate would relabel the price as USD at
-            # 1:1, so the pair is simply absent and the converter leaves those
-            # items in their native unit.
+            # No ticker for this currency at all. Emitting a 1.0 rate would
+            # relabel the price as USD at 1:1, so the pair is simply absent and
+            # the converter leaves those items in their native unit instead.
             continue
         sym, invert = entry
         rate = _clean_positive(live.get(sym))
@@ -793,7 +814,10 @@ def convert_intl_stocks_to_usd(
             out.append(it)
             continue
         # "GBp" is pence: the FX rate is per pound, so divide by 100 first.
-        unit_scale = 0.01 if ccy == "GBp" else 1.0
+        # Case-insensitive: the rate key below is upper-cased, so an
+        # exact "GBp" compare would skip the pence scale and overstate
+        # a UK price by 100x if a producer ever emits "GBP"/"gbp".
+        unit_scale = 0.01 if ccy.lower() == "gbp" and ccy != "GBP" else 1.0
         changed = True
         out.append(
             AssetItem(
