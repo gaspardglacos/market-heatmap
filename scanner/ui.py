@@ -2158,7 +2158,38 @@ class MainWindow(QMainWindow):
                 f"{self._format_live_status(base_status)} · {self._last_update_str}"
             )
         self._rebuild_group_checkboxes()
+        # With 31 country groups the list scrolls, and South Korea sat 11 rows
+        # below the fold - present but effectively undiscoverable. Scroll the
+        # newly enabled category's first group into view so clicking a category
+        # actually reveals its countries.
+        self._scroll_groups_to_category(enabled)
         self._apply_filters()
+
+    def _scroll_groups_to_category(self, enabled: set[AssetCategory]) -> None:
+        """Scroll the MAP FILTER list to the first group of an enabled class."""
+        areas = getattr(self, "sb_scroll", None)
+        if areas is None or not enabled:
+            return
+        bar = areas.verticalScrollBar()
+        if bar.maximum() <= 0:
+            return
+        cache = getattr(self, "_group_categories_cache", {})
+        inner = areas.widget()
+        for group in sorted(cache):
+            if not (cache[group] & enabled):
+                continue
+            btn = self._group_checkboxes.get(group)
+            if btn is None or inner is None:
+                continue
+            # btn.y() is relative to its parent, so map it into the scrolled
+            # content before converting to a scroll offset.
+            try:
+                y_in_content = btn.mapTo(inner, btn.rect().topLeft()).y()
+            except Exception:
+                return
+            target = y_in_content - areas.viewport().height() // 3
+            bar.setValue(max(0, min(bar.maximum(), target)))
+            return
 
     def _update_group_row_style(
         self, group: str, checked: bool, *, pinned: bool | None = None
@@ -2239,7 +2270,19 @@ class MainWindow(QMainWindow):
                 group_counts[g] = group_counts.get(g, 0) + 1
         self._group_categories_cache = group_cats
         self._group_cats_source = (id(self._all_items), len(self._all_items))
-        available_groups = sorted(group_counts.keys())
+        # Order by asset class first, then alphabetically inside it. Plain
+        # alphabetical sorting scattered the 31 country groups across classes,
+        # so "South Korea" sat 24th of 31 - present but 440px below the fold and
+        # effectively undiscoverable. Grouping by class keeps each tab's
+        # countries adjacent, which is what the sidebar is for.
+        def _sort_key(name: str) -> tuple[int, str]:
+            cats = group_cats.get(name) or set()
+            if cats:
+                order = sorted(cats, key=lambda c: list(AssetCategory).index(c))
+                return (list(AssetCategory).index(order[0]), name.lower())
+            return (len(AssetCategory), name.lower())
+
+        available_groups = sorted(group_counts.keys(), key=_sort_key)
 
         existing = list(self._group_checkboxes.keys())
         if existing == available_groups:
@@ -2285,7 +2328,30 @@ class MainWindow(QMainWindow):
         self._group_counts_cache.clear()
         self._group_pin_active_cache.clear()
 
+        # A header whenever the owning asset class changes, so 31 country rows
+        # read as "these are the EU countries, these are the Asia ones" instead
+        # of one undifferentiated alphabetical wall. This is what makes a late
+        # entry like South Korea findable without scrolling blind.
+        last_cat: AssetCategory | None = None
         for grp in available_groups:
+            owners = group_cats.get(grp) or set()
+            cat = (
+                sorted(owners, key=lambda c: list(AssetCategory).index(c))[0]
+                if owners
+                else None
+            )
+            if cat is not None and cat is not last_cat:
+                last_cat = cat
+                hdr = QLabel(cat.display_name.upper())
+                hdr.setObjectName("mapFilterHdr")
+                hdr.setStyleSheet(
+                    "color: #7e8594; font-size: 9px; font-weight: 700;"
+                    " letter-spacing: 0.8px; padding: 6px 2px 1px 2px;"
+                )
+                self._groups_layout.insertWidget(
+                    self._groups_layout.count() - 1, hdr
+                )
+
             is_checked = grp not in self._filter_state.excluded_groups
             cnt = group_counts[grp]
             btn = QPushButton()

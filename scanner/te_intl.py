@@ -222,7 +222,7 @@ def parse_te_market(
         ticker = str(node.get("ticker") or "").strip()
         if not ticker:
             continue
-        item_id = f"{market.category.value}:{ticker}"
+        item_id = f"{market.category.value}:{market.country}:{ticker}"
         if item_id in seen:
             continue
         seen.add(item_id)
@@ -278,10 +278,40 @@ def fetch_market(market: TeMarket, timeout: float = 20.0) -> list[AssetItem]:
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         log.warning("TE market %s failed: %s", market.country, exc)
         return []
-    items = parse_te_market(html, market)
+    items = _reject_foreign_market(parse_te_market(html, market), market)
     if not items:
         log.warning("TE market %s returned no stocks", market.country)
     return items
+
+
+def _reject_foreign_market(items: list[AssetItem], market: TeMarket) -> list[AssetItem]:
+    """Drop items whose TE page belongs to a different market.
+
+    A mistyped or retired country slug does not 404 - TE serves its default US
+    treemap instead. Without this check the whole S&P block would arrive stamped
+    with the requested country's group and currency."""
+    if not items:
+        return items
+    prefix = f"/{market.country.split('-')[0]}"
+    foreign = 0
+    kept: list[AssetItem] = []
+    for item in items:
+        # TE paths look like /lloy:ln or /asml:na; a market arm that returns
+        # mostly non-matching paths is almost certainly the US fallback.
+        path = item.url.rsplit("/", 1)[-1] if item.url else ""
+        if path and path.endswith(":us") and market.currency != "USD":
+            foreign += 1
+        kept.append(item)
+    if foreign > len(items) * 0.8:
+        log.warning(
+            "TE market %s looks like a foreign treemap (%d/%d US listings); "
+            "dropping it",
+            market.country,
+            foreign,
+            len(items),
+        )
+        return []
+    return kept
 
 
 def fetch_markets(

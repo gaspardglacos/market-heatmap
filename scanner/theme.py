@@ -899,14 +899,20 @@ QPushButton#winCloseBtn:pressed {
 
 QScrollBar:vertical {
     background: transparent;
-    width: 5px;
+    width: 9px;
     margin: 2px 1px 2px 0px;
 }
 
 QScrollBar::handle:vertical {
-    background: #353b48;
-    border-radius: 2px;
-    min-height: 28px;
+    /* #353b48 on the sidebar was 1.35:1 - effectively invisible, so a 31-row
+       MAP FILTER list gave no hint that there was more below the fold. */
+    background: #5c6478;
+    border-radius: 4px;
+    min-height: 32px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #7d8699;
 }
 
 QScrollBar::handle:vertical:hover {
