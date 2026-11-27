@@ -15,8 +15,14 @@ from scanner.intl_stocks import (
     INTL_STOCK_CATEGORIES,
     HistoryAnchors,
     fetch_intl_history_anchors,
+    fetch_fx_rates_usd,
     fetch_intl_stocks_quotes,
     specs_for_categories,
+)
+from scanner.te_intl import (
+    TE_UNCOVERED_YAHOO_GROUPS,
+    fetch_markets as fetch_te_markets,
+    markets_for_categories,
 )
 from scanner.models import AssetCategory, AssetItem
 from scanner.te_client import CategoryHealth, TE_CATEGORIES, TradingEconomicsClient
@@ -413,29 +419,68 @@ class IntlStocksWorker(QThread):
                 anchors_ver = self._anchors_ver
                 interval = self._poll_interval
 
-            specs = specs_for_categories(enabled)
-            if not specs:
+            # Only the groups TE has no treemap for still need Yahoo.
+            specs = [
+                sp
+                for sp in specs_for_categories(enabled)
+                if sp.group in TE_UNCOVERED_YAHOO_GROUPS
+            ]
+            te_markets = markets_for_categories(enabled)
+            if not specs and not te_markets:
                 continue
 
             items: list[AssetItem] = []
             live_rates: dict[str, float] = {}
-            try:
-                logging.getLogger("yfinance").setLevel(logging.CRITICAL)
-                if yf_data is None:
-                    import yfinance as yf  # type: ignore[import-untyped]
+            # Trading Economics is the source of record: its per-market shares
+            # treemaps cover every exchange the app shows, so EU/Asia quotes
+            # match TE on both price and daily percentage. The Yahoo path below
+            # only runs when the user has selected a market TE has no treemap
+            # for, and those items are tagged source="Yahoo" so the tile marks
+            # them rather than passing them off as TE.
+            if te_markets:
+                try:
+                    items.extend(fetch_te_markets(te_markets, timeout=20.0))
+                except Exception:
+                    log.exception("TE international fetch failed")
+            if specs:
+                try:
+                    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+                    if yf_data is None:
+                        import yfinance as yf  # type: ignore[import-untyped]
 
-                    yf_data = yf.data.YfData()
-                items = fetch_intl_stocks_quotes(
-                    specs,
-                    anchors=anchors_copy,
-                    yf_data=yf_data,
-                    timeout=10.0,
-                    rates_out=live_rates,
+                        yf_data = yf.data.YfData()
+                    items.extend(
+                        fetch_intl_stocks_quotes(
+                            specs,
+                            anchors=anchors_copy,
+                            yf_data=yf_data,
+                            timeout=10.0,
+                            rates_out=live_rates,
+                        )
+                    )
+                except Exception:
+                    live_rates = {}
+                    yf_data = None
+            if items and not live_rates:
+                # TE supplies the equities but no FX, so the USD switch would
+                # have no rates to convert with. Fetch them separately for the
+                # currencies actually present.
+                wanted = sorted(
+                    {
+                        (it.unit or "").upper()
+                        for it in items
+                        if it.category in INTL_STOCK_CATEGORIES
+                    }
+                    - {"", "USD", "GBP"}
                 )
-            except Exception:
-                items = []
-                live_rates = {}
-                yf_data = None
+                # "GBp" upper-cases to "GBP"; the pence scale is applied by the
+                # converter, which needs the GBP rate for it.
+                if any((it.unit or "") == "GBp" for it in items):
+                    wanted.append("GBP")
+                try:
+                    live_rates = fetch_fx_rates_usd(set(wanted), yf_data=yf_data, timeout=10.0)
+                except Exception:
+                    live_rates = {}
 
             now_perf = time.perf_counter()
             health: dict[AssetCategory, CategoryHealth] = {}

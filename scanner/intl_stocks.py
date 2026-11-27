@@ -684,6 +684,63 @@ def fetch_intl_stocks_quotes(
     return items
 
 
+def fetch_fx_rates_usd(
+    currencies: Iterable[str],
+    *,
+    yf_data: Any = None,
+    timeout: float = 10.0,
+) -> dict[str, float]:
+    """Live currency -> USD multipliers for the given currencies.
+
+    The intl quote batch used to be the only thing that populated these, so
+    when TE started supplying the EU/Asia prices the USD switch lost its rates.
+    This fetches them independently, so the toggle works whatever the equity
+    source is. Falls back to the static table for any pair that fails.
+    """
+    wanted = [c for c in currencies if c and c.upper() != "USD"]
+    rates: dict[str, float] = {"USD": 1.0}
+    if not wanted:
+        return rates
+    if yf_data is None:
+        if yf is None:
+            return {**{c: _FALLBACK_USD_RATES.get(c, 1.0) for c in wanted}, "USD": 1.0}
+        yf_data = yf.data.YfData()
+    syms = [_FX_SPECS[c][0] for c in wanted if c in _FX_SPECS]
+    if not syms:
+        return {**{c: _FALLBACK_USD_RATES.get(c, 1.0) for c in wanted}, "USD": 1.0}
+    try:
+        try:
+            resp = yf_data.get(
+                _QUOTE_URL,
+                params={"symbols": ",".join(syms), "fields": _QUOTE_FIELDS},
+                timeout=timeout,
+            )
+        except TypeError:
+            resp = yf_data.get(
+                _QUOTE_URL,
+                params={"symbols": ",".join(syms), "fields": _QUOTE_FIELDS},
+            )
+        payload = resp.json()
+        rows = (payload.get("quoteResponse") or {}).get("result") or []
+    except Exception:
+        rows = []
+    live: dict[str, float] = {}
+    for row in rows:
+        live[str(row.get("symbol") or "")] = row.get("regularMarketPrice")
+    for ccy in wanted:
+        entry = _FX_SPECS.get(ccy)
+        if entry is None:
+            rates[ccy] = _FALLBACK_USD_RATES.get(ccy, 1.0)
+            continue
+        sym, invert = entry
+        rate = _clean_positive(live.get(sym))
+        if rate is None:
+            rates[ccy] = _FALLBACK_USD_RATES.get(ccy, 1.0)
+        else:
+            rates[ccy] = (1.0 / rate) if invert else rate
+    return rates
+
+
 def convert_intl_stocks_to_usd(
     items: list[AssetItem],
     usd_rates: Mapping[str, float] | None = None,

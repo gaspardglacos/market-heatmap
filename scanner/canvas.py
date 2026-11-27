@@ -1371,6 +1371,30 @@ class TreemapCanvas(QWidget):
                 )
             )
 
+        # Source badge: a faint "Y!" in the top-right corner marks a quote that
+        # came from Yahoo Finance rather than Trading Economics, so a fallback
+        # figure can never be mistaken for a TE one. TE items carry
+        # no badge at all, which keeps the default map visually unchanged.
+        if tb.item.source == "Yahoo" and tw >= 26 and th >= 18:
+            badge_pt = max(7, min(11, int(min(tw, th) * 0.17)))
+            badge_font = _get_ticker_font(badge_pt)[0]
+            painter.setFont(badge_font)
+            painter.setPen(QColor(255, 255, 255, 120))
+            if pstate is not None:
+                pstate[0] = badge_font
+                pstate[1] = None
+            badge_box = QRectF(
+                tx + tw - badge_pt * 2.4 - 2.0,
+                ty + 1.0,
+                badge_pt * 2.4,
+                badge_pt * 1.7,
+            )
+            painter.drawText(
+                badge_box,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+                "Y!",
+            )
+
         if tw >= 24 and th >= 14:
             self._draw_tile_text_fast(
                 painter,

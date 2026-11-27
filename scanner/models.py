@@ -103,6 +103,11 @@ class AssetItem:
     # separately from subgroup so searching "USD" or "EUR" does not pollute
     # currency filters with dollar-denominated commodities.
     unit: str = ""
+    # Where this quote came from: "TE" (tradingeconomics.com) or "Yahoo".
+    # TE is the primary source; Yahoo is the fallback for markets TE does not
+    # publish a shares treemap for. The tile shows a small source badge so a
+    # Yahoo-sourced quote is never mistaken for a TE one.
+    source: str = "TE"
 
     def pct_for(self, timeframe: Timeframe) -> float | None:
         if timeframe is Timeframe.D1:
