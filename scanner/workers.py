@@ -379,7 +379,17 @@ class IntlStocksWorker(QThread):
         now_perf = time.perf_counter()
         utc_now = datetime.now(timezone.utc)
         utc_day = (utc_now.year, utc_now.month, utc_now.day)
-        min_complete = int(len(ALL_INTL_STOCK_SPECS) * 0.8)
+        # Only the specs the Yahoo fallback path can ever consume (markets
+        # TE has no treemap for) need history anchors - TE-sourced items
+        # carry their own multi-timeframe returns from the TE page. Fetching
+        # all ~210 curated symbols downloaded 13-month history for 198
+        # symbols whose results were never read.
+        anchor_specs = [
+            sp
+            for sp in ALL_INTL_STOCK_SPECS
+            if sp.group in TE_UNCOVERED_YAHOO_GROUPS
+        ]
+        min_complete = int(len(anchor_specs) * 0.8)
 
         with self._lock:
             if self._stop or self._anchors_inflight:
@@ -398,7 +408,7 @@ class IntlStocksWorker(QThread):
 
         def _bg() -> None:
             try:
-                anchors = fetch_intl_history_anchors(ALL_INTL_STOCK_SPECS)
+                anchors = fetch_intl_history_anchors(anchor_specs)
             except Exception:
                 anchors = {}
             done_perf = time.perf_counter()

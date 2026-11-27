@@ -2077,15 +2077,9 @@ class MainWindow(QMainWindow):
         s.setValue("v1/poll_interval", float(self._current_poll_interval))
         s.setValue("v1/timeframe", self._filter_state.timeframe.value)
         s.setValue("v1/size_mode", self._filter_state.size_mode.value)
-        s.setValue(
-            "v1/categories",
-            [
-                c.value
-                for c in sorted(
-                    self._filter_state.enabled_categories, key=lambda c: c.value
-                )
-            ],
-        )
+        # Category visibility is deliberately NOT persisted (every launch
+        # starts with all asset classes enabled so all feeds load together),
+        # so there is no v1/categories write either.
         s.setValue("v1/excluded_groups", sorted(self._filter_state.excluded_groups))
         s.setValue(
             "v1/pinned_groups",

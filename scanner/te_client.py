@@ -2232,7 +2232,17 @@ class TradingEconomicsClient:
                 except Exception as exc:
                     return cat, old_tab, exc
 
-            renewed = await asyncio.gather(*(_renew_one(c, t) for c, t in to_renew))
+            # Renewals launch politely staggered like every other tab open:
+            # all tabs share the same refresh_minutes, so they come due in
+            # the same poll and an un-staggered gather would burst up to six
+            # simultaneous page loads - exactly what the stagger exists to
+            # prevent.
+            renew_tasks: list[asyncio.Task[Any]] = []
+            for idx, (cat, tab) in enumerate(to_renew):
+                if idx > 0:
+                    await asyncio.sleep(0.08)
+                renew_tasks.append(asyncio.ensure_future(_renew_one(cat, tab)))
+            renewed = await asyncio.gather(*renew_tasks)
             for cat, tab, exc in renewed:
                 if exc is not None:
                     if "403" in str(exc) or "429" in str(exc) or "503" in str(exc):
