@@ -12,6 +12,7 @@ from scanner.intl_stocks import (
     HistoryAnchors,
     IntlStockSpec,
     compute_history_anchors_from_series,
+    convert_intl_stocks_to_usd,
     fetch_intl_stocks_quotes,
     specs_for_categories,
 )
@@ -139,11 +140,14 @@ def test_fetch_intl_stocks_normalizes_gbp_pence_fx_usd_mcap_and_anchors():
     by_tk = {it.ticker: it for it in items}
     assert set(by_tk.keys()) == {"AZN", "ASML", "TSMC", "TOYOTA"}
 
-    # AZN.L: GBp -> GBP normalized for display & dollar volume; marketCap converted from GBP -> USD
+    # AZN.L: London quotes in pence and Trading Economics shows pence
+    # (AZN 13,948.00, LLOY 97.34), so the price is passed through verbatim and
+    # the unit says "GBp". Market cap stays GBP -> USD, and dollar volume is
+    # still computed in POUNDS so it is not inflated 100x.
     azn = by_tk["AZN"]
-    assert azn.unit == "GBP"
-    assert azn.price == pytest.approx(134.50)
-    assert azn.change == pytest.approx(0.50)
+    assert azn.unit == "GBp"
+    assert azn.price == pytest.approx(13450.0)
+    assert azn.change == pytest.approx(50.0)
     assert azn.pct_1d == pytest.approx(0.37)
     assert azn.market_cap == pytest.approx(200e9 * 1.30)
     assert azn.dollar_volume == pytest.approx(1_000_000 * 134.50 * 1.30)
@@ -294,3 +298,68 @@ def test_convert_intl_stocks_to_usd_converts_eu_and_asia_and_preserves_us():
     assert by_id["EU Stocks:CPG"].price == pytest.approx(33.60)
     assert by_id["EU Stocks:CPG"].unit == "USD"
     assert by_id["Stocks:NVDA"].price == pytest.approx(125.53)
+
+
+def test_london_pence_prices_match_trading_economics_scale():
+    """London shares quote in pence and Trading Economics displays those pence
+    figures verbatim. The feed used to divide by 100, so every UK stock showed
+    at 1/100 of the quoted price (LLOY 0.9738 instead of 97.38, AZN 139.20
+    instead of 13,920.00). Verified against tradingeconomics.com for LLOY,
+    HSBA and AZN.
+    """
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeYfData:
+        def get(self, url, params, timeout=10.0):
+            return _FakeResp(
+                {
+                    "quoteResponse": {
+                        "result": [
+                            # Lloyds: 97.38 pence on the LSE.
+                            {
+                                "symbol": "LLOY.L",
+                                "currency": "GBp",
+                                "regularMarketPrice": 97.38,
+                                "regularMarketChange": 1.20,
+                                "regularMarketChangePercent": 1.25,
+                                "regularMarketVolume": 100_000_000,
+                                "marketCap": 60_000_000_000,
+                            },
+                            {"symbol": "GBPUSD=X", "regularMarketPrice": 1.30},
+                        ]
+                    }
+                }
+            )
+
+    specs = [
+        IntlStockSpec(
+            AssetCategory.EU_STOCKS, "United Kingdom", "LLOY.L", "LLOY",
+            "Lloyds Banking", "Banks",
+        )
+    ]
+    items = fetch_intl_stocks_quotes(specs, yf_data=_FakeYfData())
+    it = items[0]
+
+    # The quoted pence figure is shown as-is, exactly like Trading Economics.
+    assert it.price == pytest.approx(97.38)
+    assert it.change == pytest.approx(1.20)
+    # ...and the unit says pence, so the number cannot be misread as pounds.
+    assert it.unit == "GBp"
+
+    # Dollar volume must still be computed in POUNDS, not pence, or it would
+    # come out 100x too large.
+    expected_usd_vol = 100_000_000 * 0.9738 * 1.30
+    assert it.dollar_volume == pytest.approx(expected_usd_vol)
+
+    # The USD switch converts pence -> pounds -> dollars, not pence -> dollars.
+    usd = convert_intl_stocks_to_usd(items, {"GBP": 1.30})
+    assert usd[0].unit == "USD"
+    assert usd[0].price == pytest.approx(97.38 * 0.01 * 1.30)

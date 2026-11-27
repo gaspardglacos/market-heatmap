@@ -628,19 +628,27 @@ def fetch_intl_stocks_quotes(
             raw_mcap = _clean_positive(q.get("marketCap"))
             raw_ccy = str(q.get("currency") or "USD").strip()
 
-            # London Stock Exchange quotes prices in British pence (GBp/GBX = GBP / 100),
-            # while Yahoo reports marketCap in full GBP.
+            # London Stock Exchange quotes prices in British pence (GBp/GBX),
+            # which is 1/100 of a pound. Trading Economics shows those same
+            # pence figures (LLOY 97.34, AZN 13,948.00), so the price is kept
+            # verbatim and the unit says "GBp" to make the scale explicit.
+            # Dividing by 100 here displayed every UK stock at 1/100 of the
+            # quoted price.
             is_pence = raw_ccy in ("GBp", "GBX")
-            display_ccy = "GBP" if is_pence else raw_ccy.upper()
-            price_scale = 0.01 if is_pence else 1.0
+            display_ccy = "GBp" if is_pence else raw_ccy.upper()
 
-            display_price = raw_price * price_scale
-            display_change = (raw_change * price_scale) if raw_change is not None else None
+            display_price = raw_price
+            display_change = raw_change
 
-            fx_to_usd = usd_rates.get(display_ccy, 1.0)
+            # FX rates are per CURRENCY unit, so a pence-denominated price has
+            # to be brought into pounds before converting, or dollar volume
+            # would come out 100x too large.
+            fx_to_usd = usd_rates.get("GBP" if is_pence else display_ccy, 1.0)
             mcap_usd = (raw_mcap * fx_to_usd) if raw_mcap is not None else None
             dollar_vol_usd = (
-                (raw_vol * display_price * fx_to_usd) if raw_vol is not None else None
+                (raw_vol * (display_price / 100.0 if is_pence else display_price) * fx_to_usd)
+                if raw_vol is not None
+                else None
             )
 
             # Compute live multi-TF returns in Yahoo's native price units (so GBp
@@ -694,14 +702,17 @@ def convert_intl_stocks_to_usd(
         if it.category not in INTL_STOCK_CATEGORIES or it.price is None:
             out.append(it)
             continue
-        ccy = (it.unit or "USD").strip().upper()
-        if ccy == "USD":
+        ccy = (it.unit or "USD").strip()
+        ccy_upper = ccy.upper()
+        if ccy_upper == "USD":
             out.append(it)
             continue
-        fx = rates.get(ccy) or _FALLBACK_USD_RATES.get(ccy)
+        fx = rates.get(ccy_upper) or _FALLBACK_USD_RATES.get(ccy_upper)
         if fx is None or not math.isfinite(fx) or fx <= 0.0:
             out.append(it)
             continue
+        # "GBp" is pence: the FX rate is per pound, so divide by 100 first.
+        unit_scale = 0.01 if ccy == "GBp" else 1.0
         changed = True
         out.append(
             AssetItem(
@@ -711,8 +722,8 @@ def convert_intl_stocks_to_usd(
                 category=it.category,
                 group=it.group,
                 subgroup=it.subgroup,
-                price=it.price * fx,
-                change=(it.change * fx) if it.change is not None else None,
+                price=it.price * unit_scale * fx,
+                change=(it.change * unit_scale * fx) if it.change is not None else None,
                 pct_1d=it.pct_1d,
                 pct_1w=it.pct_1w,
                 pct_1m=it.pct_1m,
