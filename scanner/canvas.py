@@ -14,6 +14,7 @@ from scanner.models import (
     ColorMode,
     SizeMode,
     Timeframe,
+    asset_source_name,
     change_to_rgb,
     format_market_cap,
     format_pct,
@@ -909,7 +910,7 @@ class TreemapCanvas(QWidget):
             html = (
                 ("Unpin " if pinned else "Pin only ")
                 + f"<b>{grp}</b>"
-                + ("" if pinned else f" in {cat.value}")
+                + ("" if pinned else f" in {cat.display_name}")
             )
             QToolTip.showText(gpos, html, self)
             self._tooltip_visible = True
@@ -1095,7 +1096,7 @@ class TreemapCanvas(QWidget):
         price_str = format_price(item.price, item.category, item.ticker) + unit
         lines = [
             f"<b>{item.ticker}</b> — {item.name}",
-            f"<span style='color:#9aa6bd'>{item.category.value} · {item.group}"
+            f"<span style='color:#9aa6bd'>{item.category.display_name} · {item.group}"
             + (f" / {item.subgroup}" if item.subgroup else "")
             + "</span>",
             f"{price_lbl}: <b>{price_str}</b>",
@@ -1112,7 +1113,7 @@ class TreemapCanvas(QWidget):
             )
         if item.url:
             lines.append(
-                "<span style='color:#6f7a8d'>Double-click to open on Trading Economics</span>"
+                f"<span style='color:#6f7a8d'>Double-click to open on {asset_source_name(item)}</span>"
             )
         return "<br>".join(lines)
 
@@ -1370,6 +1371,30 @@ class TreemapCanvas(QWidget):
                 )
             )
 
+        # Source badge: a faint "Y!" in the top-right corner marks a quote that
+        # came from Yahoo Finance rather than Trading Economics, so a fallback
+        # figure can never be mistaken for a TE one. TE items carry
+        # no badge at all, which keeps the default map visually unchanged.
+        if tb.item.source == "Yahoo" and tw >= 26 and th >= 18:
+            badge_pt = max(7, min(11, int(min(tw, th) * 0.17)))
+            badge_font = _get_ticker_font(badge_pt)[0]
+            painter.setFont(badge_font)
+            painter.setPen(QColor(255, 255, 255, 120))
+            if pstate is not None:
+                pstate[0] = badge_font
+                pstate[1] = None
+            badge_box = QRectF(
+                tx + tw - badge_pt * 2.4 - 2.0,
+                ty + 1.0,
+                badge_pt * 2.4,
+                badge_pt * 1.7,
+            )
+            painter.drawText(
+                badge_box,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+                "Y!",
+            )
+
         if tw >= 24 and th >= 14:
             self._draw_tile_text_fast(
                 painter,
@@ -1414,7 +1439,7 @@ class TreemapCanvas(QWidget):
             if hx + hw < 0 or hx > cw or hy + hh < 0 or hy > ch:
                 continue
             painter.fillRect(QRectF(hx, hy, hw, hh), _CLR_CAT_HDR)
-            txt = cbox.category.value.upper()
+            txt = cbox.category.display_name.upper()
             if not interacting:
                 txt = cat_fm.elidedText(txt, elide_right, max(10, int(hw - 8)))
             painter.drawText(QRectF(hx + 6.0, hy, hw - 10.0, hh), align_left, txt)

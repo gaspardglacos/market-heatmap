@@ -7,6 +7,7 @@ from scanner.models import AssetCategory, AssetItem
 from scanner.te_client import (
     CategoryTab,
     PollResult,
+    TE_CATEGORIES,
     TradingEconomicsClient,
 )
 
@@ -48,7 +49,7 @@ def _prepared_client(cats: set[AssetCategory]) -> TradingEconomicsClient:
 
 
 def test_poll_result_extracts_all_tabs_concurrently():
-    client = _prepared_client(set(AssetCategory))
+    client = _prepared_client(set(TE_CATEGORIES))
 
     async def fake_extract(tab: CategoryTab) -> list[AssetItem]:
         await asyncio.sleep(0.08)
@@ -57,20 +58,22 @@ def test_poll_result_extracts_all_tabs_concurrently():
     client._extract_tab = fake_extract  # type: ignore[method-assign]
 
     t0 = time.perf_counter()
+    # Passing all AssetCategory (including non-TE EU/Asia) skips non-TE cleanly
     result = asyncio.run(client.poll_categories(set(AssetCategory)))
     elapsed = time.perf_counter() - t0
 
     assert isinstance(result, PollResult)
-    expected_total = 3 * len(AssetCategory)
+    expected_total = 3 * len(TE_CATEGORIES)
     assert len(result.items) == expected_total
     assert result.status.startswith(f"LIVE · {expected_total} assets")
     assert all(h.ok and h.item_count == 3 for h in result.health.values())
+    assert set(result.health.keys()) == set(TE_CATEGORIES)
     # Sequential N x 0.08s would be >= 0.48s; gathered must land far below
     assert elapsed < 0.25
 
 
 def test_one_failing_tab_does_not_zero_out_the_rest():
-    client = _prepared_client(set(AssetCategory))
+    client = _prepared_client(set(TE_CATEGORIES))
 
     async def fake_extract(tab: CategoryTab) -> list[AssetItem]:
         if tab.category == AssetCategory.CRYPTOS:
@@ -79,9 +82,9 @@ def test_one_failing_tab_does_not_zero_out_the_rest():
 
     client._extract_tab = fake_extract  # type: ignore[method-assign]
 
-    result = asyncio.run(client.poll_categories(set(AssetCategory)))
+    result = asyncio.run(client.poll_categories(set(TE_CATEGORIES)))
 
-    assert len(result.items) == 2 * (len(AssetCategory) - 1)  # remaining tabs still contribute
+    assert len(result.items) == 2 * (len(TE_CATEGORIES) - 1)  # remaining tabs still contribute
     assert AssetCategory.CRYPTOS not in client.tabs  # failed tab closed
     assert result.health[AssetCategory.CRYPTOS].ok is False
     assert "read error" in result.health[AssetCategory.CRYPTOS].note
@@ -146,8 +149,8 @@ def test_missing_tabs_open_concurrently_instead_of_serially():
     result = asyncio.run(client.poll_categories(set(AssetCategory)))
     elapsed = time.perf_counter() - t0
 
-    # All categories land in the FIRST snapshot together
-    n_cats = len(AssetCategory)
+    # All TE categories land in the FIRST snapshot together; non-TE skipped
+    n_cats = len(TE_CATEGORIES)
     assert len(result.items) == n_cats
     assert all(h.ok for h in result.health.values())
     # Overlapping waits: ~0.5*(n-1) stagger + 0.6s wait ≈ 3.1s for 6 tabs.
@@ -200,9 +203,9 @@ def test_progress_callback_reports_tab_readiness():
         )
     )
 
-    n_cats = len(AssetCategory)
+    n_cats = len(TE_CATEGORIES)
     assert len(result.items) == n_cats
-    # One milestone per tab, in completion order: 1..N of N
+    # One milestone per TE tab, in completion order: 1..N of N
     assert [o for o, _ in events] == list(range(1, n_cats + 1))
     assert all(t == n_cats for _, t in events)
 

@@ -125,6 +125,8 @@ SVG_WIN_RESTORE = '<rect x="4" y="7.5" width="12.5" height="12.5" rx="1.5"/><pat
 SVG_WIN_CLOSE = '<line x1="4.5" y1="4.5" x2="19.5" y2="19.5"/><line x1="19.5" y1="4.5" x2="4.5" y2="19.5"/>'
 
 SVG_CAT_STOCKS = '<polyline points="3 17 9 11 13 15 21 7"/><polyline points="16 7 21 7 21 12"/>'
+SVG_CAT_EU_STOCKS = '<path d="M18 7a7 7 0 1 0 0 10"/><line x1="4" y1="10" x2="14" y2="10"/><line x1="4" y1="14" x2="13" y2="14"/>'
+SVG_CAT_ASIA_STOCKS = '<polyline points="6 4 12 12 18 4"/><line x1="12" y1="12" x2="12" y2="20"/><line x1="7" y1="14" x2="17" y2="14"/><line x1="7" y1="17.5" x2="17" y2="17.5"/>'
 SVG_CAT_INDEXES = '<circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>'
 SVG_CAT_CRYPTOS = '<polygon points="12 2 20 7 20 17 12 22 4 17 4 7"/><polyline points="12 22 12 12 20 7"/><line x1="12" y1="12" x2="4" y2="7"/>'
 SVG_CAT_BONDS = '<path d="M12 3l8 4.5v5c0 4.8-3.4 8-8 9.5-4.6-1.5-8-4.7-8-9.5v-5z"/><line x1="9" y1="14" x2="15" y2="8"/>'
@@ -133,6 +135,8 @@ SVG_CAT_COMMODITIES = '<path d="M12 3c2.5 3 6 5.5 6 10a6 6 0 0 1-12 0c0-2.2 1-4.
 
 CATEGORY_SVGS: dict[AssetCategory, str] = {
     AssetCategory.STOCKS: SVG_CAT_STOCKS,
+    AssetCategory.EU_STOCKS: SVG_CAT_EU_STOCKS,
+    AssetCategory.ASIA_STOCKS: SVG_CAT_ASIA_STOCKS,
     AssetCategory.INDEXES: SVG_CAT_INDEXES,
     AssetCategory.CRYPTOS: SVG_CAT_CRYPTOS,
     AssetCategory.BONDS: SVG_CAT_BONDS,
@@ -895,14 +899,20 @@ QPushButton#winCloseBtn:pressed {
 
 QScrollBar:vertical {
     background: transparent;
-    width: 5px;
+    width: 9px;
     margin: 2px 1px 2px 0px;
 }
 
 QScrollBar::handle:vertical {
-    background: #353b48;
-    border-radius: 2px;
-    min-height: 28px;
+    /* #353b48 on the sidebar was 1.35:1 - effectively invisible, so a 31-row
+       MAP FILTER list gave no hint that there was more below the fold. */
+    background: #5c6478;
+    border-radius: 4px;
+    min-height: 32px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #7d8699;
 }
 
 QScrollBar::handle:vertical:hover {

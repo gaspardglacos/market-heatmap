@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from scanner.canvas import TreemapCanvas
+from scanner.intl_stocks import INTL_STOCK_CATEGORIES, convert_intl_stocks_to_usd
 from scanner.models import (
     AssetCategory,
     AssetItem,
@@ -40,6 +41,7 @@ from scanner.models import (
     Timeframe,
     TIMEFRAME_COLOR_SCALE,
     asset_page_url,
+    asset_source_name,
     change_to_rgb,
     color_stops,
     compute_fx_strength,
@@ -114,6 +116,7 @@ from scanner.win_native import (
 )
 from scanner.workers import (
     ExtendedHoursWorker as ExtendedHoursWorker,
+    IntlStocksWorker as IntlStocksWorker,
     ScannerWorker as ScannerWorker,
     VolumeWorker as VolumeWorker,
     _remaining_wait as _remaining_wait,
@@ -155,7 +158,7 @@ class MainWindow(QMainWindow):
         "off": "color: #6b7280; font-size: 8px; background: transparent;",
     }
     _DOT_TOOLTIPS = {
-        "live": "Live Socket.IO feed",
+        "live": "Live feed",
         "stale": "Feed quiet or cooling down",
         "error": "Feed error or rate-limited",
         "off": "Category disabled",
@@ -194,7 +197,7 @@ class MainWindow(QMainWindow):
         session_clock: SessionClock | None = None,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Obscura Market Scanner — Trading Economics")
+        self.setWindowTitle("Obscura Market Scanner")
         app_icon = load_app_icon()
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)
@@ -238,6 +241,8 @@ class MainWindow(QMainWindow):
         self._raw_items: list[AssetItem] = []
         self._ext_quotes: dict[str, StockSessionQuote] = {}
         self._extended_hours_live: bool = False
+        self._eu_usd_mode: bool = False
+        self._intl_fx_rates: dict[str, float] = {}
         self._dollar_volumes: dict[str, float] = {}
         self._filter_state = FilterState()
         self._mover_tickers: dict[str, list[str]] = {"gain": [], "lose": []}
@@ -280,6 +285,8 @@ class MainWindow(QMainWindow):
         self._worker: ScannerWorker | None = None
         self._vol_worker: VolumeWorker | None = None
         self._ext_worker: ExtendedHoursWorker | None = None
+        self._intl_worker: IntlStocksWorker | None = None
+        self._category_health: dict[AssetCategory, object] = {}
 
         self._build_ui(resolved_interval)
         restored_categories = self._restore_ui_state()
@@ -293,6 +300,7 @@ class MainWindow(QMainWindow):
         self.canvas._timeframe = self._filter_state.timeframe
         self._refresh_legend_labels(self._filter_state.timeframe)
         self._sync_extended_hours_ui()
+        self._sync_eu_usd_ui()
         self._update_responsive_chrome()
 
         if start_worker:
@@ -326,6 +334,20 @@ class MainWindow(QMainWindow):
             self._ext_worker.quotes_ready.connect(self._on_extended_quotes_ready)
             self._sync_extended_hours_worker()
             self._ext_worker.start()
+
+            self._intl_worker = IntlStocksWorker(
+                poll_interval=max(10.0, self._current_poll_interval)
+            )
+            self._intl_worker.snapshot_ready.connect(self._on_snapshot)
+            self._intl_worker.heartbeat_ready.connect(self._on_heartbeat)
+            self._intl_worker.category_health_ready.connect(self._on_category_health)
+            self._intl_worker.fx_rates_ready.connect(self._on_intl_fx_rates)
+            if verbose:
+                self._intl_worker.snapshot_ready.connect(self._verbose_snapshot)
+                self._intl_worker.heartbeat_ready.connect(self._verbose_status)
+            if restored_categories is not None:
+                self._intl_worker.set_enabled_categories(restored_categories)
+            self._intl_worker.start()
 
     def _build_ui(self, poll_interval: float) -> None:
         root = QFrame()
@@ -437,7 +459,7 @@ class MainWindow(QMainWindow):
             row_l = QHBoxLayout(row)
             row_l.setContentsMargins(0, 0, 0, 0)
             row_l.setSpacing(4)
-            btn = QPushButton(f"  {cat.value}")
+            btn = QPushButton(f"  {cat.display_name}")
             btn.setObjectName("viewAsBtn")
             btn.setIcon(_make_svg_icon(CATEGORY_SVGS[cat], color="#c2c8d4", size=13))
             btn.setIconSize(QSize(13, 13))
@@ -735,16 +757,29 @@ class MainWindow(QMainWindow):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search ticker or asset...")
-        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setToolTip(
+            "Search by ticker, name, country, sector, or category (Ctrl+F · Esc to clear)\n"
+            "Examples: NVDA, ASML, 7203, nestle, japan autos, france luxury"
+        )
         self.search_input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.search_input.addAction(
             _make_svg_icon(SVG_SEARCH, color="#7e8594", size=13),
             QLineEdit.ActionPosition.LeadingPosition,
         )
+        # Custom high-contrast dark-theme clear button (Qt's built-in Windows
+        # clear icon renders faint dark-on-dark inside a #252932 QLineEdit).
+        self._search_clear_action = self.search_input.addAction(
+            _make_svg_icon(SVG_WIN_CLOSE, color="#9aa1b0", size=11),
+            QLineEdit.ActionPosition.TrailingPosition,
+        )
+        self._search_clear_action.setToolTip("Clear search (Esc)")
+        self._search_clear_action.setVisible(False)
+        self._search_clear_action.triggered.connect(self._clear_search)
         self.search_input.setMinimumWidth(110)
         self.search_input.setMaximumWidth(270)
         self.search_input.setFixedHeight(26)
         self.search_input.textChanged.connect(self._on_search_changed)
+        self.search_input.returnPressed.connect(self.search_input.clearFocus)
         tb_layout.addWidget(self.search_input, 1)
 
         # Subtle pill for manual polling interval (seconds + Enter)
@@ -849,6 +884,33 @@ class MainWindow(QMainWindow):
         ext_l.addWidget(self._ext_hours_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         self._ext_hours_wrap.setVisible(False)
         tb_layout.addWidget(self._ext_hours_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Inline iOS-style switch to convert EU & Asia stock prices into USD
+        self._eu_usd_wrap = QWidget(topbar)
+        self._eu_usd_wrap.setObjectName("euUsdWrap")
+        eu_l = QHBoxLayout(self._eu_usd_wrap)
+        eu_l.setContentsMargins(6, 0, 0, 0)
+        eu_l.setSpacing(5)
+
+        self.eu_usd_switch = _IosToggleSwitch(self._eu_usd_wrap)
+        self.eu_usd_switch.setObjectName("euUsdSwitch")
+        self.eu_usd_switch.toggled.connect(self._on_eu_usd_toggled)
+        eu_l.addWidget(self.eu_usd_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._eu_usd_lbl = QPushButton("USD", self._eu_usd_wrap)
+        self._eu_usd_lbl.setObjectName("euUsdLbl")
+        self._eu_usd_lbl.setFlat(True)
+        self._eu_usd_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._eu_usd_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._eu_usd_lbl.setStyleSheet(
+            "QPushButton#euUsdLbl { background: transparent; border: none;"
+            " padding: 0px; color: #8c92a0; font-size: 10px; font-weight: 500; }"
+            "QPushButton#euUsdLbl:hover { color: #d8dce4; }"
+        )
+        self._eu_usd_lbl.clicked.connect(self.eu_usd_switch.toggle)
+        eu_l.addWidget(self._eu_usd_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._eu_usd_wrap.setVisible(False)
+        tb_layout.addWidget(self._eu_usd_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._session_pill = QFrame()
         self._session_pill.setVisible(False)
@@ -1284,11 +1346,13 @@ class MainWindow(QMainWindow):
                 return HTMAXBUTTON
         poll_island = getattr(self, "_poll_island", None)
         ext_wrap = getattr(self, "_ext_hours_wrap", None)
+        eu_usd_wrap = getattr(self, "_eu_usd_wrap", None)
         w = topbar.childAt(tb_pt)
         while w is not None and w is not topbar:
             if (
                 w is poll_island
                 or w is ext_wrap
+                or w is eu_usd_wrap
                 or isinstance(w, (QAbstractButton, QLineEdit, QComboBox))
             ):
                 return HTCLIENT
@@ -1667,13 +1731,18 @@ class MainWindow(QMainWindow):
         if getattr(self, "_map_fullscreen", False) or not self.status_label.isVisible():
             self.canvas.show_toast(message)
 
+    def _clear_search(self) -> None:
+        if self.search_input.text():
+            self.search_input.clear()
+        self.search_input.clearFocus()
+
     def _focus_search(self) -> None:
         if self.search_input.isVisible():
             self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
             self.search_input.selectAll()
 
     def _escape(self) -> None:
-        """Esc leaves fullscreen first; otherwise clears FX currency filter or search."""
+        """Esc leaves fullscreen first; otherwise clears FX filter / search and unfocuses search."""
         if getattr(self, "_map_fullscreen", False):
             self._exit_map_fullscreen()
         elif self._filter_state.fx_currency or self.search_input.text():
@@ -1682,6 +1751,9 @@ class MainWindow(QMainWindow):
                 self.search_input.clear()
             else:
                 self._apply_filters()
+            self.search_input.clearFocus()
+        elif self.search_input.hasFocus():
+            self.search_input.clearFocus()
 
     def _enter_map_fullscreen(self) -> None:
         if getattr(self, "_map_fullscreen", False):
@@ -1952,6 +2024,7 @@ class MainWindow(QMainWindow):
             self.search_input.blockSignals(True)
             self.search_input.setText(search_raw)
             self.search_input.blockSignals(False)
+            self._search_clear_action.setVisible(True)
 
         # Watchlist. A single starred asset reads back as a bare string.
         watch_raw = s.value("v1/watchlist")
@@ -1990,6 +2063,13 @@ class MainWindow(QMainWindow):
             self.ext_hours_switch.setChecked(ext_live)
             self.ext_hours_switch.blockSignals(False)
 
+        eu_usd = _settings_bool(s.value("v1/eu_stocks_usd"))
+        if eu_usd is not None:
+            self._eu_usd_mode = eu_usd
+            self.eu_usd_switch.blockSignals(True)
+            self.eu_usd_switch.setChecked(eu_usd)
+            self.eu_usd_switch.blockSignals(False)
+
         return restored_categories
 
     def _save_settings(self) -> None:
@@ -2025,6 +2105,7 @@ class MainWindow(QMainWindow):
         s.setValue("v1/alert_threshold", float(self._filter_state.alert_threshold or 0.0))
         s.setValue("v1/color_mode", self._filter_state.color_mode.value)
         s.setValue("v1/extended_hours_live", bool(self._extended_hours_live))
+        s.setValue("v1/eu_stocks_usd", bool(self._eu_usd_mode))
         s.sync()
 
     def _on_manual_poll_changed(self) -> None:
@@ -2037,6 +2118,8 @@ class MainWindow(QMainWindow):
             self._current_poll_interval = actual
             if self._worker is not None:
                 self._worker.set_poll_interval(actual)
+            if self._intl_worker is not None:
+                self._intl_worker.set_poll_interval(max(10.0, actual))
             self.poll_input.setText(f"{int(actual)}" if actual.is_integer() else f"{actual:g}")
             self.poll_input.clearFocus()
             self._poll_island.setStyleSheet("")
@@ -2047,6 +2130,9 @@ class MainWindow(QMainWindow):
 
     def _on_search_changed(self, text: str) -> None:
         self._filter_state.search_query = text
+        self._search_clear_action.setVisible(bool(text))
+        if self.canvas._zoom > 1.01 or self.canvas._target_zoom > 1.01:
+            self.canvas.reset_zoom()
         self._apply_filters()
 
     def _on_category_toggled(self) -> None:
@@ -2054,9 +2140,28 @@ class MainWindow(QMainWindow):
         self._filter_state.enabled_categories = enabled
         if AssetCategory.CURRENCIES not in enabled and self._filter_state.fx_currency:
             self._filter_state.fx_currency = None
+        # Drop cached health for newly disabled categories so re-enabling shows
+        # stale until the feed reconnects instead of flashing stale green.
+        for cat in list(self._category_health):
+            if cat not in enabled:
+                self._category_health.pop(cat, None)
         if self._worker is not None:
             self._worker.set_enabled_categories(enabled)
+        if self._intl_worker is not None:
+            self._intl_worker.set_enabled_categories(enabled)
+        self._refresh_category_dots()
+        self._update_responsive_chrome()
+        cur_status = self.status_label.text()
+        if cur_status.startswith("LIVE ·"):
+            base_status = cur_status.rsplit(" · ", 1)[0]
+            self.status_label.setText(
+                f"{self._format_live_status(base_status)} · {self._last_update_str}"
+            )
         self._rebuild_group_checkboxes()
+        # Deliberately NO auto-scroll here. Toggling a category used to jump the
+        # sidebar to that class's first group, which yanked the view out from
+        # under anyone clicking several categories in a row. The EU/ASIA
+        # headers keep the list navigable without hijacking the scroll position.
         self._apply_filters()
 
     def _update_group_row_style(
@@ -2138,7 +2243,19 @@ class MainWindow(QMainWindow):
                 group_counts[g] = group_counts.get(g, 0) + 1
         self._group_categories_cache = group_cats
         self._group_cats_source = (id(self._all_items), len(self._all_items))
-        available_groups = sorted(group_counts.keys())
+        # Order by asset class first, then alphabetically inside it. Plain
+        # alphabetical sorting scattered the 31 country groups across classes,
+        # so "South Korea" sat 24th of 31 - present but 440px below the fold and
+        # effectively undiscoverable. Grouping by class keeps each tab's
+        # countries adjacent, which is what the sidebar is for.
+        def _sort_key(name: str) -> tuple[int, str]:
+            cats = group_cats.get(name) or set()
+            if cats:
+                order = sorted(cats, key=lambda c: list(AssetCategory).index(c))
+                return (list(AssetCategory).index(order[0]), name.lower())
+            return (len(AssetCategory), name.lower())
+
+        available_groups = sorted(group_counts.keys(), key=_sort_key)
 
         existing = list(self._group_checkboxes.keys())
         if existing == available_groups:
@@ -2184,7 +2301,30 @@ class MainWindow(QMainWindow):
         self._group_counts_cache.clear()
         self._group_pin_active_cache.clear()
 
+        # A header whenever the owning asset class changes, so 31 country rows
+        # read as "these are the EU countries, these are the Asia ones" instead
+        # of one undifferentiated alphabetical wall. This is what makes a late
+        # entry like South Korea findable without scrolling blind.
+        last_cat: AssetCategory | None = None
         for grp in available_groups:
+            owners = group_cats.get(grp) or set()
+            cat = (
+                sorted(owners, key=lambda c: list(AssetCategory).index(c))[0]
+                if owners
+                else None
+            )
+            if cat is not None and cat is not last_cat:
+                last_cat = cat
+                hdr = QLabel(cat.display_name.upper())
+                hdr.setObjectName("mapFilterHdr")
+                hdr.setStyleSheet(
+                    "color: #7e8594; font-size: 9px; font-weight: 700;"
+                    " letter-spacing: 0.8px; padding: 6px 2px 1px 2px;"
+                )
+                self._groups_layout.insertWidget(
+                    self._groups_layout.count() - 1, hdr
+                )
+
             is_checked = grp not in self._filter_state.excluded_groups
             cnt = group_counts[grp]
             btn = QPushButton()
@@ -2306,28 +2446,35 @@ class MainWindow(QMainWindow):
     def _resolve_session_items(
         self, raw_items: list[AssetItem], now: datetime
     ) -> list[AssetItem]:
-        """Resolve off-hours US stocks to either live extended-hours quotes or
-        the clean frozen previous regular-session close."""
+        """Resolve off-hours US stocks (live vs regular close) and optional EU USD prices."""
         state = self._session_freezer.clock.state_at(now)
         if state is SessionState.OPEN:
-            return self._session_freezer.apply(raw_items, now)
-        live_ext = self._extended_hours_live and state in (
-            SessionState.PRE,
-            SessionState.POST,
-        )
-        if live_ext:
-            if self._ext_quotes:
-                return apply_stock_session_quotes(
-                    raw_items, self._ext_quotes, state, live_extended=True
-                )
-            return raw_items
-        if self._session_freezer.has_frozen:
-            return self._session_freezer.apply(raw_items, now)
-        if self._ext_quotes:
-            return apply_stock_session_quotes(
-                raw_items, self._ext_quotes, state, live_extended=False
+            resolved = self._session_freezer.apply(raw_items, now)
+        else:
+            live_ext = self._extended_hours_live and state in (
+                SessionState.PRE,
+                SessionState.POST,
             )
-        return raw_items
+            if live_ext:
+                resolved = (
+                    apply_stock_session_quotes(
+                        raw_items, self._ext_quotes, state, live_extended=True
+                    )
+                    if self._ext_quotes
+                    else raw_items
+                )
+            elif self._session_freezer.has_frozen:
+                resolved = self._session_freezer.apply(raw_items, now)
+            elif self._ext_quotes:
+                resolved = apply_stock_session_quotes(
+                    raw_items, self._ext_quotes, state, live_extended=False
+                )
+            else:
+                resolved = raw_items
+
+        if self._eu_usd_mode:
+            resolved = convert_intl_stocks_to_usd(resolved, self._intl_fx_rates)
+        return resolved
 
     def _reapply_session_items(self) -> None:
         if not self._raw_items:
@@ -2336,6 +2483,44 @@ class MainWindow(QMainWindow):
             self._raw_items, datetime.now(timezone.utc)
         )
         self._apply_filters()
+
+    def _on_intl_fx_rates(self, rates: dict[str, float]) -> None:
+        if not rates:
+            return
+        self._intl_fx_rates.update(rates)
+        if self._eu_usd_mode and self._raw_items:
+            self._reapply_session_items()
+
+    def _sync_eu_usd_ui(self) -> None:
+        usd = bool(self._eu_usd_mode)
+        if usd:
+            self._eu_usd_lbl.setStyleSheet(
+                "QPushButton#euUsdLbl { background: transparent; border: none;"
+                " padding: 0px; color: #34c759; font-size: 10px; font-weight: 600; }"
+                "QPushButton#euUsdLbl:hover { color: #52dc75; }"
+            )
+            tip = (
+                "EU & Asia Stocks prices are converted to USD using live FX rates.\n"
+                "Switch OFF to show native local currencies (EUR, GBP, CHF, JPY, HKD, TWD, KRW, etc.)."
+            )
+        else:
+            self._eu_usd_lbl.setStyleSheet(
+                "QPushButton#euUsdLbl { background: transparent; border: none;"
+                " padding: 0px; color: #8c92a0; font-size: 10px; font-weight: 500; }"
+                "QPushButton#euUsdLbl:hover { color: #d8dce4; }"
+            )
+            tip = (
+                "EU & Asia Stocks prices are shown in native local currencies (EUR, GBP, CHF, JPY, HKD, TWD, KRW, etc.).\n"
+                "Switch ON to convert all EU & Asia Stocks prices to USD using live FX rates."
+            )
+        self.eu_usd_switch.setToolTip(tip)
+        self._eu_usd_lbl.setToolTip(tip)
+
+    def _on_eu_usd_toggled(self, checked: bool) -> None:
+        self._eu_usd_mode = bool(checked)
+        self._sync_eu_usd_ui()
+        if not self._restoring_state:
+            self._reapply_session_items()
 
     def _on_extended_quotes_ready(self, quotes: dict[str, StockSessionQuote]) -> None:
         if not quotes:
@@ -2392,21 +2577,23 @@ class MainWindow(QMainWindow):
         if state is SessionState.OPEN:
             self.canvas.set_session_note("")
             self.session_label.setToolTip(
-                "US regular session is open — all stocks update live."
+                "US regular session is open — US Stocks update live. "
+                "EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
             )
         elif in_ext and live:
             self.canvas.set_session_note(
                 f"US {session_name} (live extended hours)"
             )
             self.session_label.setToolTip(
-                f"{state.value} — showing live US {session_name} quotes for Stocks. "
-                "Switch OFF to freeze on the last completed regular session."
+                f"{state.value} — showing live US {session_name} quotes for US Stocks. "
+                "Switch OFF to freeze on the last completed regular session. "
+                "EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
             )
         else:
             self.canvas.set_session_note("Last completed US session — not live")
             self.session_label.setToolTip(
-                f"{state.value} — stocks show the last completed US session while closed. "
-                "Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
+                f"{state.value} — US Stocks show the last completed US session while closed. "
+                "EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies and Commodities are unaffected."
             )
         self._sync_extended_hours_worker()
         self._update_responsive_chrome()
@@ -2417,10 +2604,29 @@ class MainWindow(QMainWindow):
         if not self._restoring_state:
             self._reapply_session_items()
 
+    def _enabled_item_count(self) -> int:
+        enabled = self._filter_state.enabled_categories
+        if not enabled or not self._all_items:
+            return 0
+        return sum(1 for it in self._all_items if it.category in enabled)
+
+    def _format_live_status(self, status: str) -> str:
+        if status.startswith("LIVE ·"):
+            enabled_count = self._enabled_item_count()
+            if enabled_count > 0:
+                suffix = ""
+                paren = status.find(" (")
+                if paren >= 0:
+                    suffix = status[paren:]
+                return f"LIVE · {enabled_count} assets{suffix}"
+        return status
+
     def _on_heartbeat(self, status: str) -> None:
         """Fast path when a poll tick confirmed zero price/pct changes across all feeds."""
         self._last_update_str = time.strftime("%H:%M:%S")
-        self.status_label.setText(f"{status} · {self._last_update_str}")
+        if self._enabled_item_count() > 0:
+            self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
+        self.status_label.setText(f"{self._format_live_status(status)} · {self._last_update_str}")
         self._refresh_session_state()
 
     def _set_status_dot_style(self, style: str) -> None:
@@ -2446,8 +2652,11 @@ class MainWindow(QMainWindow):
             if self._ext_worker is not None:
                 self._ext_worker.submit_items(self._raw_items)
         self._last_update_str = time.strftime("%H:%M:%S")
-        self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
-        self.status_label.setText(f"{status} · {self._last_update_str}")
+        if items or self._enabled_item_count() > 0:
+            self._set_status_dot_style("color: #30cc5a; font-size: 9px;")
+        else:
+            self._set_status_dot_style("color: #6b7280; font-size: 9px;")
+        self.status_label.setText(f"{self._format_live_status(status)} · {self._last_update_str}")
         self._refresh_session_state()
         self._rebuild_group_checkboxes()
         self._apply_filters()
@@ -2477,6 +2686,11 @@ class MainWindow(QMainWindow):
 
     def _on_status(self, status: str) -> None:
         is_warn = any(k in status.lower() for k in ("error", "rate", "cool", "warn"))
+        has_live = self._enabled_item_count() > 0
+        if has_live and not is_warn:
+            # Don't let a slower worker's startup banner ("Connecting...") overwrite
+            # an already-live heatmap (e.g. EU/Asia loaded in 0.4s before TE finishes).
+            return
         if is_warn:
             self.canvas.set_loading(False)
         self._set_status_dot_style(
@@ -2485,7 +2699,8 @@ class MainWindow(QMainWindow):
             else "color: #f59e0b; font-size: 9px;"
         )
         self.status_label.setText(status)
-        self.canvas.set_overlay_message(status)
+        if not has_live:
+            self.canvas.set_overlay_message(status)
 
     def _verbose_status(self, status: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] [status] {status}", flush=True)
@@ -2641,17 +2856,17 @@ class MainWindow(QMainWindow):
                         state[idx] = (False, prev_txt)
             self._mover_tickers[kind] = tickers
 
-    def _on_category_health(self, health: dict) -> None:
+    def _refresh_category_dots(self) -> None:
         for cat, dot in self._category_dots.items():
             if cat not in self._filter_state.enabled_categories:
                 state = "off"
             else:
-                h = health.get(cat)
+                h = self._category_health.get(cat)
                 if h is None:
                     state = "stale"  # no report yet (startup or cooldown)
-                elif h.rate_limited_status is not None or not h.ok:
+                elif getattr(h, "rate_limited_status", None) is not None or not getattr(h, "ok", False):
                     state = "error"
-                elif h.stale:
+                elif getattr(h, "stale", False):
                     state = "stale"
                 else:
                     state = "live"
@@ -2659,6 +2874,15 @@ class MainWindow(QMainWindow):
                 self._category_dot_state[cat] = state
                 dot.setStyleSheet(self._DOT_STYLES[state])
                 dot.setToolTip(self._DOT_TOOLTIPS[state])
+
+    def _on_category_health(self, health: dict) -> None:
+        # Merge per-worker health reports so TE feeds and EU/Asia feeds never
+        # clobber each other's status dots; an empty dict resets all cached health.
+        if not health:
+            self._category_health.clear()
+        else:
+            self._category_health.update(health)
+        self._refresh_category_dots()
 
     def _on_startup_progress(self, opened: int, total: int) -> None:
         self.canvas.set_loading_progress(opened, total)
@@ -2669,14 +2893,14 @@ class MainWindow(QMainWindow):
         self._apply_filters()
 
     def _on_asset_activated(self, item: AssetItem) -> None:
-        """Open the asset's Trading Economics page in the default browser."""
+        """Open the asset's quote page (Trading Economics or Yahoo Finance) in the browser."""
         url = asset_page_url(item)
         if not url:
             # The source page exposed no link for this asset; nothing to open.
             self.status_label.setText(f"No page available for {item.ticker}")
             return
         QDesktopServices.openUrl(QUrl(url))
-        self.status_label.setText(f"Opened {item.ticker} on Trading Economics")
+        self.status_label.setText(f"Opened {item.ticker} on {asset_source_name(item)}")
 
     def _toggle_watch(self, item: AssetItem) -> None:
         """Star or unstar an asset (Ctrl+click on its tile)."""
@@ -2730,14 +2954,27 @@ class MainWindow(QMainWindow):
         visible = filter_assets(self._all_items, self._filter_state)
         empty_msg = None
         if not self._filter_state.enabled_categories:
-            empty_msg = "All categories hidden — enable Stocks, Indexes, Cryptos, Bonds, Currencies, or Commodities in the sidebar."
+            empty_msg = "All categories hidden — enable US Stocks, EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies, or Commodities in the sidebar."
         elif not visible and self._filter_state.watch_only:
             empty_msg = (
                 "Watchlist is empty — Ctrl+click a tile to star it, "
                 "or turn off Watchlist only."
             )
         elif self._all_items and not visible:
-            empty_msg = "No matching assets for the current filter."
+            q_txt = self._filter_state.search_query.strip()
+            if q_txt:
+                unfiltered_hits = filter_assets(
+                    self._all_items, FilterState(search_query=q_txt)
+                )
+                if unfiltered_hits:
+                    empty_msg = (
+                        f'No visible matches for "{q_txt}" — matches exist in hidden '
+                        "categories or filters (press Esc to clear)."
+                    )
+                else:
+                    empty_msg = f'No assets match "{q_txt}" — press Esc to clear search.'
+            else:
+                empty_msg = "No matching assets for the current filter."
 
         # Single batched canvas update: universe, pins, watchlist, color mode,
         # and visible items are handed over together so _recompute() runs once.
@@ -2780,10 +3017,12 @@ class MainWindow(QMainWindow):
             scale_note = ""
         pin_note = ""
         if self._filter_state.pinned_groups:
+            cat_order = {c: idx for idx, c in enumerate(AssetCategory)}
             names = ", ".join(
-                f"{g} ({c.value})"
+                f"{g} ({c.display_name})"
                 for c, g in sorted(
-                    self._filter_state.pinned_groups.items(), key=lambda kv: kv[0].value
+                    self._filter_state.pinned_groups.items(),
+                    key=lambda kv: cat_order.get(kv[0], 99),
                 )
             )
             pin_note = f"  |  Pinned: {names}"
@@ -2827,6 +3066,10 @@ class MainWindow(QMainWindow):
             self._session_state in (SessionState.PRE, SessionState.POST)
             and eff_w >= 930
         )
+        show_eu_usd = (
+            bool(self._filter_state.enabled_categories & INTL_STOCK_CATEGORIES)
+            and eff_w >= (995 if show_ext_toggle else 910)
+        )
 
         vis = (
             show_badge,
@@ -2839,6 +3082,7 @@ class MainWindow(QMainWindow):
             eff_w >= 775,
             eff_w >= 835,
             show_ext_toggle,
+            show_eu_usd,
             bar_w >= 295,
             bar_w >= 430,
             self._fx_has_data and not map_fs and bar_w >= 680,
@@ -2871,11 +3115,13 @@ class MainWindow(QMainWindow):
         if prev is None or vis[9] != prev[9]:
             self._ext_hours_wrap.setVisible(vis[9])
         if prev is None or vis[10] != prev[10]:
-            self._legend.setVisible(vis[10])
+            self._eu_usd_wrap.setVisible(vis[10])
         if prev is None or vis[11] != prev[11]:
-            self.summary_label.setVisible(vis[11])
+            self._legend.setVisible(vis[11])
         if prev is None or vis[12] != prev[12]:
-            self._fx_strip.setVisible(vis[12])
+            self.summary_label.setVisible(vis[12])
+        if prev is None or vis[13] != prev[13]:
+            self._fx_strip.setVisible(vis[13])
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -2899,6 +3145,11 @@ class MainWindow(QMainWindow):
             if not self._ext_worker.wait(2000):
                 self._ext_worker.terminate()
                 self._ext_worker.wait(500)
+        if self._intl_worker is not None:
+            self._intl_worker.stop()
+            if not self._intl_worker.wait(2000):
+                self._intl_worker.terminate()
+                self._intl_worker.wait(500)
         if self._worker is not None:
             self._worker.stop()
             if not self._worker.wait(4000):

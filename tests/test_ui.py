@@ -2985,9 +2985,10 @@ def test_win32_topbar_hit_test_classifies_caption_max_button_and_controls(tmp_pa
         app.processEvents()
 
         # Empty stretch space between left cluster and right icon cluster -> HTCAPTION
-        left_anchor = (
-            win._ext_hours_wrap if win._ext_hours_wrap.isVisible() else win.session_label
-        )
+        left_anchor = win.session_label
+        for cand in (win._ext_hours_wrap, win._eu_usd_wrap):
+            if cand.isVisible():
+                left_anchor = cand
         stretch_x = (left_anchor.geometry().right() + win._tb_sep_left.geometry().left()) // 2
         tb_mid = win._topbar.mapTo(win, QPoint(stretch_x, 18))
         assert win._hit_test_topbar_local(tb_mid) == HTCAPTION
@@ -3145,3 +3146,320 @@ def test_extended_hours_ios_switch_toggles_live_premarket_vs_frozen_close(tmp_pa
         assert not win_open._ext_hours_wrap.isVisible()
     finally:
         win_open.close()
+
+
+def test_eu_and_asia_stocks_sidebar_labels_health_merge_and_tooltips(tmp_path):
+    """Sidebar lists US Stocks, EU Stocks, Asia Stocks in order; TE and Intl
+    health reports merge without clobbering dots; EU/Asia tooltips show native
+    currency + Yahoo Finance link and are unaffected by US session freezing.
+    """
+    from scanner.te_client import CategoryHealth
+
+    class _AlwaysPreClock(SessionClock):
+        def is_trading_day(self, day) -> bool:
+            return True
+
+        def state_at(self, moment):
+            return SessionState.PRE
+
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path), session_clock=_AlwaysPreClock())
+    try:
+        win.resize(1360, 760)
+        win.show()
+        app.processEvents()
+
+        # Sidebar category button order & US Stocks rename
+        labels = [win.category_checks[cat].text().strip() for cat in AssetCategory]
+        assert labels == [
+            "US Stocks",
+            "EU Stocks",
+            "Asia Stocks",
+            "Indexes",
+            "Cryptos",
+            "Bonds",
+            "Currencies",
+            "Commodities",
+        ]
+        # Internal enum value stays "Stocks" for QSettings / ID compatibility
+        assert AssetCategory.STOCKS.value == "Stocks"
+        assert AssetCategory.STOCKS.display_name == "US Stocks"
+
+        # Load US + EU + Asia stocks together
+        items = [
+            AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 125.53, -20.45, -14.01, market_cap=3.1e12, url="/nvda:us"),
+            AssetItem("EU Stocks:ASML", "ASML", "ASML", AssetCategory.EU_STOCKS, "Benelux", "Semis", 1220.6, 52.5, 4.50, market_cap=515e9, dollar_volume=400e6, url="https://finance.yahoo.com/quote/ASML.AS", unit="EUR"),
+            AssetItem("Asia Stocks:TSMC", "TSMC", "TSMC (2330.TW)", AssetCategory.ASIA_STOCKS, "Taiwan", "Semis", 2030.0, 30.0, 1.50, market_cap=1.6e12, dollar_volume=4.2e9, url="https://finance.yahoo.com/quote/2330.TW", unit="TWD"),
+        ]
+        win.load_snapshot_for_test(items, "LIVE · 3 assets")
+        app.processEvents()
+
+        # Health updates from TE worker and Intl worker merge cleanly without clobbering
+        win._on_category_health({
+            AssetCategory.STOCKS: CategoryHealth(AssetCategory.STOCKS, ok=True, item_count=494),
+        })
+        assert win._category_dot_state[AssetCategory.STOCKS] == "live"
+        win._on_category_health({
+            AssetCategory.EU_STOCKS: CategoryHealth(AssetCategory.EU_STOCKS, ok=True, item_count=114),
+            AssetCategory.ASIA_STOCKS: CategoryHealth(AssetCategory.ASIA_STOCKS, ok=True, item_count=96),
+        })
+        assert win._category_dot_state[AssetCategory.STOCKS] == "live"
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "live"
+        assert win._category_dot_state[AssetCategory.ASIA_STOCKS] == "live"
+
+        # Empty health reset still clears all dots back to stale
+        win._on_category_health({})
+        assert win._category_dot_state[AssetCategory.STOCKS] == "stale"
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "stale"
+
+        # Tooltips show display_name, native currency unit, Yahoo Finance link, and no US session freeze note on EU/Asia
+        nvda_tip = win.canvas._format_tooltip(_by_ticker(win, "NVDA"))
+        asml_tip = win.canvas._format_tooltip(_by_ticker(win, "ASML"))
+        tsmc_tip = win.canvas._format_tooltip(_by_ticker(win, "TSMC"))
+        assert "US Stocks" in nvda_tip
+        assert "Trading Economics" in nvda_tip
+        assert "not live" in nvda_tip
+
+        assert "EU Stocks · Benelux / Semis" in asml_tip
+        assert "1,220.60 EUR" in asml_tip
+        assert "Yahoo Finance" in asml_tip
+        assert "not live" not in asml_tip
+
+        assert "Asia Stocks · Taiwan / Semis" in tsmc_tip
+        assert "2,030.00 TWD" in tsmc_tip
+        assert "Yahoo Finance" in tsmc_tip
+        assert "not live" not in tsmc_tip
+
+        # Pinning an EU/Asia country group does not collide with US Stocks
+        win._on_pin_toggled(AssetCategory.EU_STOCKS, "Benelux")
+        assert win._filter_state.pinned_groups == {AssetCategory.EU_STOCKS: "Benelux"}
+        assert "Benelux (EU Stocks)" in win.summary_label.text()
+
+        # Audit regressions:
+        # 1. Status bar counts only enabled categories and preserves feed-error suffix
+        win.load_snapshot_for_test(items, "LIVE · 3 assets (1 feed error)")
+        assert "LIVE · 3 assets (1 feed error)" in win.status_label.text()
+        win.category_checks[AssetCategory.STOCKS].setChecked(False)
+        app.processEvents()
+        assert "LIVE · 2 assets (1 feed error)" in win.status_label.text()
+        # Disabling a category evicts its cached health so re-enabling shows stale until live
+        win._on_category_health({
+            AssetCategory.EU_STOCKS: CategoryHealth(AssetCategory.EU_STOCKS, ok=True, item_count=114),
+        })
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "live"
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "off"
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(True)
+        app.processEvents()
+        assert win._category_dot_state[AssetCategory.EU_STOCKS] == "stale"
+
+        # 2. Startup status messages from TE must not clobber already-live EU/Asia status
+        win.load_snapshot_for_test(items, "LIVE · 2 assets")
+        before_status = win.status_label.text()
+        win._on_status("Connecting to live feeds...")
+        assert win.status_label.text() == before_status
+        assert "#30cc5a" in win._status_dot_style
+    finally:
+        win.close()
+
+
+def test_intl_usd_ios_switch_converts_eu_and_asia_alongside_premarket_switch(tmp_path):
+    """iOS 'USD' switch coexists cleanly alongside the US pre-market switch,
+    converts BOTH EU & Asia Stocks prices/changes to USD using live FX rates,
+    stays HTCLIENT, hides only when both EU & Asia are unchecked, and persists.
+    """
+    from scanner.win_native import HTCLIENT
+
+    class _AlwaysPreClock(SessionClock):
+        def is_trading_day(self, day) -> bool:
+            return True
+
+        def state_at(self, moment):
+            return SessionState.PRE
+
+    app = _app()
+    settings = _fresh_settings(tmp_path)
+    win = MainWindow(start_worker=False, settings=settings, session_clock=_AlwaysPreClock())
+    try:
+        win.resize(1400, 760)
+        win.show()
+        app.processEvents()
+
+        # Both switches are simultaneously visible side-by-side during US pre-market
+        assert win._ext_hours_wrap.isVisible()
+        assert win._eu_usd_wrap.isVisible()
+        assert win._ext_hours_wrap.geometry().right() < win._eu_usd_wrap.geometry().left()
+        assert not win.eu_usd_switch.isChecked()
+        sw_pt = win.eu_usd_switch.mapTo(win, win.eu_usd_switch.rect().center())
+        lbl_pt = win._eu_usd_lbl.mapTo(win, win._eu_usd_lbl.rect().center())
+        assert win._hit_test_topbar_local(sw_pt) == HTCLIENT
+        assert win._hit_test_topbar_local(lbl_pt) == HTCLIENT
+
+        win.load_snapshot_for_test(
+            [
+                AssetItem("EU Stocks:ASML", "ASML", "ASML", AssetCategory.EU_STOCKS, "Benelux", "Semis", 1200.0, 24.0, 2.04, market_cap=500e9, unit="EUR"),
+                AssetItem("EU Stocks:AZN", "AZN", "AstraZeneca", AssetCategory.EU_STOCKS, "United Kingdom", "Pharma", 134.50, 0.50, 0.37, market_cap=260e9, unit="GBP"),
+                AssetItem("Asia Stocks:TOYOTA", "TOYOTA", "Toyota Motor", AssetCategory.ASIA_STOCKS, "Japan", "Autos", 3300.0, -33.0, -0.99, market_cap=244e9, unit="JPY"),
+                AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 125.53, -20.45, -14.01, market_cap=3.1e12),
+            ],
+            "LIVE · 4 assets",
+        )
+        win._on_intl_fx_rates({"EUR": 1.10, "GBP": 1.30, "JPY": 0.0065})
+        app.processEvents()
+
+        # Switch OFF -> native currencies
+        assert _by_ticker(win, "ASML").price == pytest.approx(1200.0)
+        assert _by_ticker(win, "ASML").unit == "EUR"
+        assert _by_ticker(win, "TOYOTA").price == pytest.approx(3300.0)
+        assert _by_ticker(win, "TOYOTA").unit == "JPY"
+
+        # Flip USD switch ON -> BOTH EU and Asia convert immediately; US unchanged
+        win.eu_usd_switch.click()
+        app.processEvents()
+        assert win.eu_usd_switch.isChecked()
+        assert _by_ticker(win, "ASML").price == pytest.approx(1320.0)
+        assert _by_ticker(win, "ASML").unit == "USD"
+        assert "1,320.00 USD" in win.canvas._format_tooltip(_by_ticker(win, "ASML"))
+        assert _by_ticker(win, "AZN").price == pytest.approx(134.50 * 1.30)
+        assert _by_ticker(win, "AZN").unit == "USD"
+        assert _by_ticker(win, "TOYOTA").price == pytest.approx(3300.0 * 0.0065)
+        assert _by_ticker(win, "TOYOTA").unit == "USD"
+        assert _by_ticker(win, "NVDA").price == pytest.approx(125.53)
+
+        # Unchecking only EU keeps switch visible for Asia; unchecking both hides it
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert win._eu_usd_wrap.isVisible()
+        win.category_checks[AssetCategory.ASIA_STOCKS].setChecked(False)
+        app.processEvents()
+        assert not win._eu_usd_wrap.isVisible()
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(True)
+        win.category_checks[AssetCategory.ASIA_STOCKS].setChecked(True)
+        app.processEvents()
+        assert win._eu_usd_wrap.isVisible()
+
+        # Persist across restart
+        win._save_settings()
+    finally:
+        win.close()
+
+    win2 = MainWindow(start_worker=False, settings=settings, session_clock=_AlwaysPreClock())
+    try:
+        assert win2.eu_usd_switch.isChecked()
+    finally:
+        win2.close()
+
+
+def test_search_bar_clear_action_zoom_reset_escape_and_hidden_hint(tmp_path):
+    """Search bar shows custom dark-theme clear action when non-empty, resets
+    zoom when typing while zoomed in, releases focus on Esc, and reports when
+    matches are hidden behind unchecked categories.
+    """
+    app = _app()
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1360, 760)
+        win.show()
+        app.processEvents()
+
+        items = [
+            AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Technology", "Semis", 130.0, 2.0, 1.5, market_cap=3e12),
+            AssetItem("EU Stocks:RMS", "RMS", "Hermès", AssetCategory.EU_STOCKS, "France", "Luxury", 2100.0, 20.0, 1.0, market_cap=220e9, unit="EUR"),
+        ]
+        win.load_snapshot_for_test(items, "LIVE · 2 assets")
+        app.processEvents()
+
+        assert not win._search_clear_action.isVisible()
+
+        # Searching while zoomed in resets zoom so results frame cleanly
+        win.canvas._zoom = win.canvas._target_zoom = 3.0
+        win.search_input.setText("hermes")
+        app.processEvents()
+        assert win._search_clear_action.isVisible()
+        assert [t.item.ticker for t in win.canvas._layout.tiles] == ["RMS"]
+        assert win.canvas._target_zoom == pytest.approx(1.0)
+
+        # Hidden-category hint when EU Stocks is unchecked while searching "hermes"
+        win.category_checks[AssetCategory.EU_STOCKS].setChecked(False)
+        app.processEvents()
+        assert "hidden categories" in win.canvas._status_overlay
+
+        # Truly unmatched query shows direct no-match message
+        win.search_input.setText("zzzzzz")
+        app.processEvents()
+        assert 'No assets match "zzzzzz"' in win.canvas._status_overlay
+
+        # Clear action empties search and hides itself
+        win._search_clear_action.trigger()
+        app.processEvents()
+        assert win.search_input.text() == ""
+        assert not win._search_clear_action.isVisible()
+
+        # Esc clears search cleanly
+        win.search_input.setText("nvda")
+        app.processEvents()
+        win._escape()
+        app.processEvents()
+        assert win.search_input.text() == ""
+        assert not win.search_input.hasFocus()
+    finally:
+        win.close()
+
+
+def test_toggling_categories_does_not_move_the_sidebar_scroll(tmp_path):
+    """Regression: an auto-scroll on category toggle jumped the sidebar to that
+    class's first group, so deselecting several categories in a row yanked the
+    view away after every click."""
+    from PySide6.QtWidgets import QApplication  # noqa: F401
+
+    from scanner.models import AssetCategory, AssetItem
+
+    app = _app()
+
+    def mk(group, cat):
+        return AssetItem(
+            id=f"{cat.value}:{group}:X", ticker="X", name="X", category=cat,
+            group=group, price=100.0, pct_1d=1.0, unit="EUR",
+        )
+
+    items = [mk(g, AssetCategory.EU_STOCKS)
+             for g in ("Austria", "Belgium", "Denmark", "Finland", "France",
+                       "Germany", "Greece", "Ireland", "Italy")]
+    items += [mk(g, AssetCategory.ASIA_STOCKS)
+              for g in ("Japan", "China", "Taiwan", "India", "Turkey")]
+    items.append(AssetItem(
+        id="Cryptos:BTCUSD", ticker="BTCUSD", name="Bitcoin",
+        category=AssetCategory.CRYPTOS, group="Cryptos", price=71000.0, pct_1d=-3.5,
+    ))
+    items.append(AssetItem(
+        id="Commodities:GOLD", ticker="GOLD", name="Gold",
+        category=AssetCategory.COMMODITIES, group="Metals", price=2400.0, pct_1d=0.4,
+    ))
+
+    win = MainWindow(start_worker=False, settings=_fresh_settings(tmp_path))
+    try:
+        win.resize(1200, 620)
+        win._set_sidebar_pinned(True)
+        win.load_snapshot_for_test(items, "LIVE")
+        win.show()
+        for _ in range(4):
+            app.processEvents()
+
+        bar = win.sb_scroll.verticalScrollBar()
+        assert bar.maximum() > 0, "need a scrollable sidebar for this test"
+
+        bar.setValue(min(120, bar.maximum()))
+        app.processEvents()
+        before = bar.value()
+
+        for cat in (AssetCategory.COMMODITIES, AssetCategory.CRYPTOS,
+                    AssetCategory.ASIA_STOCKS):
+            win.category_checks[cat].setChecked(False)
+            for _ in range(2):
+                app.processEvents()
+            assert bar.value() == before, (
+                f"toggling {cat.value} moved the scroll from {before} to {bar.value()}"
+            )
+    finally:
+        win.close()

@@ -7,6 +7,7 @@ from scanner.te_client import (
     CategoryTab,
     EXCLUDED_COMMODITY_GROUPS,
     MAJOR_FOREX_PAIRS,
+    TE_CATEGORIES,
     TradingEconomicsClient,
     parse_bonds_records,
     parse_commodities_records,
@@ -143,7 +144,7 @@ def test_close_disabled_tabs_closes_unchecked_categories_immediately():
         client._tabs_by_sid.pop(tab.session_id, None)
 
     client._close_tab = fake_close_tab  # type: ignore[method-assign]
-    for i, cat in enumerate(AssetCategory):
+    for i, cat in enumerate(TE_CATEGORIES):
         tab = CategoryTab(
             category=cat,
             target_id=f"page-{i}",

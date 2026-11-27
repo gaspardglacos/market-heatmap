@@ -4,15 +4,25 @@ from dataclasses import dataclass, field
 from enum import Enum
 import heapq
 import math
+import unicodedata
 
 
 class AssetCategory(str, Enum):
     STOCKS = "Stocks"
+    EU_STOCKS = "EU Stocks"
+    ASIA_STOCKS = "Asia Stocks"
     INDEXES = "Indexes"
     CRYPTOS = "Cryptos"
     BONDS = "Bonds"
     CURRENCIES = "Currencies"
     COMMODITIES = "Commodities"
+
+    @property
+    def display_name(self) -> str:
+        """User-facing label (keeps STOCKS.value == 'Stocks' for QSettings/ID compatibility)."""
+        if self is AssetCategory.STOCKS:
+            return "US Stocks"
+        return self.value
 
 
 # Canonical G8 currencies in interbank base/quote priority order.
@@ -93,6 +103,11 @@ class AssetItem:
     # separately from subgroup so searching "USD" or "EUR" does not pollute
     # currency filters with dollar-denominated commodities.
     unit: str = ""
+    # Where this quote came from: "TE" (tradingeconomics.com) or "Yahoo".
+    # TE is the primary source; Yahoo is the fallback for markets TE does not
+    # publish a shares treemap for. The tile shows a small source badge so a
+    # Yahoo-sourced quote is never mistaken for a TE one.
+    source: str = "TE"
 
     def pct_for(self, timeframe: Timeframe) -> float | None:
         if timeframe is Timeframe.D1:
@@ -249,8 +264,53 @@ def change_to_rgb(
     )
 
 
+_SEARCH_PUNCT_TABLE = str.maketrans("", "", "/-.'")
+
+
+def _fold_search(text: str) -> str:
+    """Lowercase and strip Unicode diacritics (e.g. 'Hermès' -> 'hermes', 'Nestlé' -> 'nestle')."""
+    if not text:
+        return ""
+    if text.isascii():
+        return text.lower()
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def _item_matches_search(
+    item: AssetItem,
+    tokens: list[str],
+    compact_tokens: list[str],
+) -> bool:
+    """Case-, accent-, and punctuation-insensitive multi-token AND match across
+    ticker, name, group, subgroup, and category display name (deliberately
+    excluding ``item.unit`` so searching 'USD' does not pull in commodities or
+    USD-converted EU/Asia stocks).
+    """
+    hay = (
+        f"{_fold_search(item.ticker)} "
+        f"{_fold_search(item.name)} "
+        f"{_fold_search(item.group)} "
+        f"{_fold_search(item.subgroup)} "
+        f"{item.category.display_name.lower()}"
+    )
+    compact_hay: str | None = None
+    for tok, ctok in zip(tokens, compact_tokens):
+        if tok in hay:
+            continue
+        if ctok:
+            if compact_hay is None:
+                compact_hay = hay.translate(_SEARCH_PUNCT_TABLE)
+            if ctok in compact_hay:
+                continue
+        return False
+    return True
+
+
 def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]:
-    q = state.search_query.strip().lower()
+    q_folded = _fold_search(state.search_query.strip())
+    tokens = q_folded.split() if q_folded else []
+    compact_tokens = [tok.translate(_SEARCH_PUNCT_TABLE) for tok in tokens] if tokens else []
     fx_ccy = (state.fx_currency or "").strip().upper()
     enabled = state.enabled_categories
     watch_only = state.watch_only
@@ -284,14 +344,8 @@ def filter_assets(items: list[AssetItem], state: FilterState) -> list[AssetItem]
                 continue
         elif has_excl and item.group in excluded:
             continue
-        if q:
-            if (
-                q not in item.ticker.lower()
-                and q not in item.name.lower()
-                and q not in item.group.lower()
-                and q not in item.subgroup.lower()
-            ):
-                continue
+        if tokens and not _item_matches_search(item, tokens, compact_tokens):
+            continue
         append(item)
     return result
 
@@ -433,3 +487,11 @@ def asset_page_url(item: AssetItem) -> str | None:
     if not path.startswith("/"):
         path = "/" + path
     return TE_BASE_URL + path
+
+
+def asset_source_name(item: AssetItem) -> str:
+    """Human-readable site name for an asset's clickable external quote page."""
+    url = (item.url or "").lower()
+    if "finance.yahoo.com" in url:
+        return "Yahoo Finance"
+    return "Trading Economics"
