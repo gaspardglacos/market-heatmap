@@ -275,8 +275,14 @@ class _StaticAssetCache:
                 "Accept-Encoding": "gzip, deflate",
             },
         )
+        # Cap the download: the 8s timeout bounds stalls, not throughput, and a
+        # misbehaving CDN response must not balloon memory. The pinned immutable
+        # JS libraries are ~7 MB total, so 16 MB is a generous ceiling.
+        _MAX_BYTES = 16 * 1024 * 1024
         with urlopen(req, timeout=8.0) as resp:
-            data = resp.read()
+            data = resp.read(_MAX_BYTES + 1)
+            if len(data) > _MAX_BYTES:
+                raise ValueError(f"asset {url} exceeds the 16MB cache cap")
             enc = (resp.headers.get("Content-Encoding") or "").lower()
             if "gzip" in enc:
                 return gzip.decompress(data)
@@ -1579,7 +1585,14 @@ class TradingEconomicsClient:
                 ):
                     continue
 
-                msg = json.loads(raw_s)
+                try:
+                    msg = json.loads(raw_s)
+                except json.JSONDecodeError:
+                    # One malformed frame must not kill the reader: tearing the
+                    # websocket down here forced a full obscura respawn (new
+                    # port, all tabs reopened, ~10-15s outage) from a single
+                    # bad frame. Skip it and keep reading.
+                    continue
                 msg_id = msg.get("id")
                 if msg_id is not None and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
@@ -1686,6 +1699,8 @@ class TradingEconomicsClient:
         try:
             # Skip unused Page.enable / Runtime.enable domains to cut event chatter;
             # batch Network + BlockedURLs + immutable CDN Fetch cache in 1 round-trip.
+            # All setup calls are timeout-bounded: a single wedged CDP response
+            # must not hang tab open (and thus the whole poll cycle) forever.
             setup_calls = [
                 self.call("Network.enable", session_id=session_id),
                 self.call(
@@ -1694,7 +1709,7 @@ class TradingEconomicsClient:
                     session_id=session_id,
                 ),
             ]
-            await asyncio.gather(*setup_calls)
+            await asyncio.wait_for(asyncio.gather(*setup_calls), timeout=8.0)
             fetch_enabled = False
             try:
                 await self.call(
@@ -1724,10 +1739,13 @@ class TradingEconomicsClient:
             while time.perf_counter() < deadline:
                 if tab.rate_limited_status is not None:
                     raise RuntimeError(f"HTTP {tab.rate_limited_status} from {url}")
-                ev = await self.call(
-                    "Runtime.evaluate",
-                    {"expression": ready_js, "returnByValue": True},
-                    session_id=session_id,
+                ev = await asyncio.wait_for(
+                    self.call(
+                        "Runtime.evaluate",
+                        {"expression": ready_js, "returnByValue": True},
+                        session_id=session_id,
+                    ),
+                    timeout=8.0,
                 )
                 if ev.get("result", {}).get("result", {}).get("value") is True:
                     if fetch_enabled:

@@ -700,6 +700,15 @@ class ScannerWorker(QThread):
                     cats = set(self._enabled_categories)
                     interval = self._poll_interval
 
+                # Clear BEFORE the poll: a wake() arriving mid-poll (category
+                # toggle, interval change, stop) then leaves the event set, so
+                # the wait below returns immediately instead of discarding the
+                # signal (the old clear-after-poll dropped it and a user
+                # action could wait a full interval; stop() could be swallowed
+                # the same way).
+                assert self._wake_event is not None
+                self._wake_event.clear()
+
                 cycle_start = time.perf_counter()
                 te_cats = cats & TE_CATEGORIES
                 if te_cats:
@@ -724,10 +733,8 @@ class ScannerWorker(QThread):
 
                 # Fixed cadence: the next tick lands at cycle_start + interval,
                 # so poll duration no longer stretches the refresh cycle.
-                assert self._wake_event is not None
                 remaining = _remaining_wait(cycle_start, interval, time.perf_counter())
                 if remaining > 0.0:
-                    self._wake_event.clear()
                     try:
                         await asyncio.wait_for(self._wake_event.wait(), timeout=remaining)
                     except asyncio.TimeoutError:
