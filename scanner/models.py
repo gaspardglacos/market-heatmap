@@ -349,16 +349,19 @@ def compute_top_movers(
     if n <= 0 or not items:
         return [], []
     isfinite = math.isfinite
-    scored: list[tuple[float, str, AssetItem]] = []
+    # (pct, ticker, id): the id breaks the last tie so two items sharing
+    # both pct AND ticker (e.g. a stock and a commodity both "GOLD") keep a
+    # stable order across snapshots instead of flickering with feed order.
+    scored: list[tuple[float, str, str, AssetItem]] = []
     append = scored.append
     for item in items:
         pct = item.pct_for(timeframe)
         if pct is not None and isfinite(pct):
-            append((pct, item.ticker, item))
+            append((pct, item.ticker, item.id, item))
     if not scored:
         return [], []
-    gainers = [it for _, _, it in heapq.nsmallest(n, scored, key=lambda s: (-s[0], s[1]))]
-    losers = [it for _, _, it in heapq.nsmallest(n, scored, key=lambda s: (s[0], s[1]))]
+    gainers = [it for _, _, _, it in heapq.nsmallest(n, scored, key=lambda s: (-s[0], s[1], s[2]))]
+    losers = [it for _, _, _, it in heapq.nsmallest(n, scored, key=lambda s: (s[0], s[1], s[2]))]
     return gainers, losers
 
 
@@ -420,6 +423,8 @@ def compute_fx_strength(
 def format_pct(val: float | None) -> str:
     if val is None:
         return "—"
+    if val == 0:
+        val = 0.0  # normalize -0.0 so a flat day never prints "-0.00%"
     sign = "+" if val > 0 else ""
     return f"{sign}{val:.2f}%"
 

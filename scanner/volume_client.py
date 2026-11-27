@@ -43,8 +43,16 @@ def te_to_yf_symbol(item: AssetItem) -> tuple[str, bool] | None:
         up = t.upper()
         if up in _STOCK_SPECIAL:
             return (_STOCK_SPECIAL[up], False)
-        # Handle share classes like BRKb -> BRK-B, BFb -> BF-B
-        if len(t) >= 3 and t[-1] in ("a", "b", "c") and t[:-1].isupper():
+        # Handle share classes like BRKb -> BRK-B, BFb -> BF-B. Only when the
+        # trailing letter is lowercase: an all-uppercase ticker (NVDA, BF-B
+        # style BRKB is handled by _STOCK_SPECIAL) is a plain symbol whose
+        # final A/B/C is part of the name, not a class suffix.
+        if (
+            len(t) >= 3
+            and t[-1] in ("a", "b", "c")
+            and t[-1].islower()
+            and t[:-1].isupper()
+        ):
             return (f"{t[:-1]}-{t[-1].upper()}", False)
         return (t.replace(".", "-"), False)
     if item.category == AssetCategory.CRYPTOS:

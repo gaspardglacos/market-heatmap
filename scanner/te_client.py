@@ -388,12 +388,14 @@ def parse_number(raw: Any) -> float | None:
         return None
     s = (
         s.replace("\u2212", "-")
-        .replace(",", "")
         .replace("%", "")
         .replace("$", "")
         .replace("+", "")
         .strip()
     )
+    # Strip ONLY 3-digit comma groups: a blanket comma removal misreads a
+    # European decimal-comma cell ("1,23") as 123.0, 100x too high.
+    s = re.sub(r"(?<=\d),(?=\d{3}(\D|$))", "", s)
     try:
         return float(s)
     except ValueError:

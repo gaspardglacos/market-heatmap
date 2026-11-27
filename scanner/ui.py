@@ -2432,6 +2432,7 @@ class MainWindow(QMainWindow):
                         dollar_volume=dv,
                         url=it.url,
                         unit=it.unit,
+                        source=it.source,
                     )
                 )
         return out if changed else items
@@ -3186,4 +3187,11 @@ def run_app(
     )
     app.aboutToQuit.connect(win.close)
     win.show()
-    return app.exec()
+    try:
+        return app.exec()
+    except KeyboardInterrupt:
+        # Ctrl+C: run the same graceful teardown as the window's X button
+        # (stop workers, terminate obscura, save settings) instead of
+        # dying at a C-level breakpoint that skips Python cleanup.
+        win.close()
+        return 0

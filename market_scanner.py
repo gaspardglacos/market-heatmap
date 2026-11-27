@@ -72,7 +72,14 @@ def main() -> None:
     if session_clock.open_time >= session_clock.close_time:
         raise SystemExit("--market-open must be earlier than --market-close")
 
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    # A real KeyboardInterrupt handler instead of SIG_DFL: on Windows,
+    # SIG_DFL hard-terminates the process WITHOUT running Python atexit, so
+    # the obscura child cleanup (atexit-registered close_sync) never ran on
+    # Ctrl+C and teardown relied entirely on the child process inheriting
+    # the console. With the default handler, Ctrl+C raises KeyboardInterrupt
+    # inside app.exec(), run_app turns it into the same graceful close path
+    # as the window's X button (stop workers, kill obscura, save settings).
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.exit(
         run_app(
             obscura_bin=args.obscura_bin,

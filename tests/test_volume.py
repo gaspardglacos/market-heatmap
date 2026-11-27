@@ -25,6 +25,24 @@ def test_te_to_yf_symbol_maps_stocks_cryptos_and_indexes():
     assert te_to_yf_symbol(gold) is None
 
 
+def test_uppercase_share_class_tickers_need_the_explicit_map():
+    """An all-uppercase ticker's trailing letter is part of the name (NVDA),
+    so uppercase share classes (BRKB) cannot be detected heuristically and
+    must come from _STOCK_SPECIAL - the dynamic branch is lowercase-only
+    by design. A heuristic that also accepted 'A/B/C' would mangle NVDA into
+    NVD-A (caught as a regression during the audit remediation).
+    """
+    from scanner.volume_client import _STOCK_SPECIAL
+
+    for up_ticker in _STOCK_SPECIAL:
+        item = AssetItem(f"Stocks:{up_ticker}", up_ticker, "X", AssetCategory.STOCKS, "G")
+        yf_sym = te_to_yf_symbol(item)
+        assert yf_sym is not None
+        assert yf_sym[0] == _STOCK_SPECIAL[up_ticker]
+    nvda = AssetItem("Stocks:NVDA", "NVDA", "Nvidia", AssetCategory.STOCKS, "Tech")
+    assert te_to_yf_symbol(nvda) == ("NVDA", False)
+
+
 def test_treemap_sizes_by_dollar_volume_when_selected():
     # AAPL has slightly larger Market Cap, but NVDA has 10x larger Dollar Volume
     aapl = AssetItem(
