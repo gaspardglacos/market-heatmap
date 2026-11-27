@@ -839,10 +839,6 @@ class MainWindow(QMainWindow):
         )
         tb_layout.addWidget(self.status_label, 0)
 
-        self._status_pill = QFrame()
-        self._status_pill.setVisible(False)
-        self._status_pill.setFixedSize(0, 0)
-
         tb_layout.addSpacing(6)
 
         self._session_dot = QLabel("●")
@@ -911,10 +907,6 @@ class MainWindow(QMainWindow):
         eu_l.addWidget(self._eu_usd_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         self._eu_usd_wrap.setVisible(False)
         tb_layout.addWidget(self._eu_usd_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._session_pill = QFrame()
-        self._session_pill.setVisible(False)
-        self._session_pill.setFixedSize(0, 0)
 
         tb_layout.addStretch(1)
 

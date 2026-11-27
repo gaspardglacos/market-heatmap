@@ -989,7 +989,6 @@ _CLR_WHITE = QColor("#ffffff")
 _CLR_PCT_TXT = QColor("#f2f5fa")
 _CLR_PRICE_TXT = QColor("#cdd7e6")
 _CLR_SHADOW = QColor(0, 0, 0, 150)
-_PEN_BORDER = QPen(QColor("#1c1f26"), 1.0)
 _PEN_HOVER = QPen(QColor("#ffffff"), 2.0)
 _CLR_STAR = QColor("#ffd24a")
 # Deliberately a different hue from the star: a tile can be both starred and

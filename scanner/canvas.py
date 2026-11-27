@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from scanner.models import (
@@ -33,7 +33,6 @@ from scanner.theme import (
     _CLR_STAR,
     _CLR_WHITE,
     _PEN_ALERT,
-    _PEN_BORDER,
     _PEN_HOVER,
     _fit_ticker_font,
     _get_cat_header_font,
@@ -48,7 +47,6 @@ from scanner.treemap import (
     TileBox,
     TreemapLayout,
     TreemapPlan,
-    compute_treemap,
     layout_treemap_plan,
     prepare_treemap_plan,
 )
@@ -645,10 +643,6 @@ class TreemapCanvas(QWidget):
         if dirty_rect is not None:
             self.update(dirty_rect)
 
-    def _warm_base_cache(self) -> None:
-        # DEPRECATED: Base map caching removed to ensure 100% real-time crisp updates
-        pass
-
     def _clamp_pan(self, px: float, py: float, zoom: float) -> tuple[float, float]:
         max_x = max(0.0, float(self.width()) * (zoom - 1.0))
         max_y = max(0.0, float(self.height()) * (zoom - 1.0))
@@ -799,27 +793,6 @@ class TreemapCanvas(QWidget):
         """
         return self._pin_button_rect(header).adjusted(-4.0, -2.0, 3.0, 2.0)
 
-    def set_pinned_groups(self, pinned: dict[AssetCategory, str]) -> None:
-        if pinned == self._pinned_groups:
-            return
-        self._pinned_groups = dict(pinned)
-        # Pinning changes whether a header band is reserved, so the geometry
-        # must be rebuilt rather than merely repainted.
-        if self._items:
-            self._recompute()
-        self.update()
-
-    def set_watchlist(self, ids: set[str]) -> None:
-        """Starred asset ids. Re-renders only when the set actually changes."""
-        if ids == self._watchlist:
-            return
-        self._watchlist = set(ids)
-        # Stars are drawn per tile, so the cache has to be rebuilt to refresh
-        # them; a plain repaint would keep the stale settled pixmap.
-        if self._items:
-            self._recompute()
-        self.update()
-
     def set_alert_threshold(self, threshold: float | None) -> None:
         """Ring tiles whose move for the active timeframe exceeds ``threshold``."""
         if threshold == self._alert_threshold:
@@ -832,21 +805,6 @@ class TreemapCanvas(QWidget):
     @property
     def color_mode(self) -> ColorMode:
         return self._color_mode
-
-    def set_color_mode(self, mode: ColorMode) -> None:
-        if mode is self._color_mode:
-            return
-        self._color_mode = mode
-        if self._items:
-            self._recompute()
-        self.update()
-
-    def set_universe(self, items: list[AssetItem]) -> None:
-        """Full unfiltered list, used as the sector baseline in relative mode."""
-        self._universe = items
-        if self._color_mode is ColorMode.RELATIVE_SECTOR and self._items:
-            self._recompute()
-            self.update()
 
     def _sector_averages(self) -> dict[tuple[AssetCategory, str], float]:
         """Mean move per (category, group) for the active timeframe.
