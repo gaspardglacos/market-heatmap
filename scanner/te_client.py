@@ -865,235 +865,6 @@ def parse_commodities_records(raw_tables: list[dict[str, Any]]) -> list[AssetIte
     return items
 
 
-TREEMAP_EXTRACT_JS = r"""
-(() => {
-  const gs = Array.from(document.querySelectorAll('svg g'));
-  const out = [];
-  for (const g of gs) {
-    const node = g.__data__;
-    const d = node && node.data;
-    if (!d || !d.ticker) continue;
-    let group = '';
-    let subgroup = '';
-    const p1 = node.parent && node.parent.data && node.parent.data.name;
-    const p2 = node.parent && node.parent.parent && node.parent.parent.data && node.parent.parent.data.name;
-    if (p2 && p2 !== '_root_') {
-      group = p2;
-      subgroup = (p1 && p1 !== '_root_') ? p1 : '';
-    } else if (p1 && p1 !== '_root_') {
-      group = p1;
-    }
-    const texts = Array.from(g.querySelectorAll('text'));
-    const livePct = texts.length >= 2 ? texts[1].textContent.trim() : '';
-    const titleEl = g.querySelector('title');
-    out.push({
-      group,
-      subgroup,
-      ticker: d.ticker,
-      name: d.name,
-      value: d.value,
-      price: d.price,
-      change: d.change,
-      p_change: d.p_change,
-      weekly: d.weekly,
-      monthly: d.monthly,
-      ytd: d.ytd,
-      yoy: d.yoy,
-      url: d.url,
-      live_pct: livePct,
-      title_text: titleEl ? titleEl.textContent : ''
-    });
-  }
-  return out;
-})()
-"""
-
-BONDS_EXTRACT_JS = r"""
-(() => {
-  const signedChg = (td) => {
-    if (!td) return '';
-    const dv = td.getAttribute('data-value');
-    if (dv != null && dv.trim() !== '') return dv.trim();
-    const txt = td.innerText.trim();
-    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
-    return txt;
-  };
-  const tables = Array.from(document.querySelectorAll('table'));
-  const out = [];
-  for (const tbl of tables) {
-    const ths = Array.from(tbl.querySelectorAll('thead th'));
-    const region = ths.length >= 2 ? ths[1].innerText.trim() : 'Sovereign';
-    const rows = [];
-    for (const tr of tbl.querySelectorAll('tbody tr')) {
-      const tds = Array.from(tr.querySelectorAll('td'));
-      if (tds.length < 8) continue;
-      const anchor = tr.querySelector('a');
-      rows.push({
-        symbol: tr.getAttribute('data-symbol') || '',
-        country: tds[1].innerText.trim(),
-        yield: tds[2].innerText.trim(),
-        chg: signedChg(tds[3]),
-        weekly: tds[4].innerText.trim(),
-        monthly: tds[5].innerText.trim(),
-        ytd: tds[6].innerText.trim(),
-        yoy: tds[7].innerText.trim(),
-        url: anchor ? (anchor.getAttribute('href') || '') : ''
-      });
-    }
-    if (rows.length > 0) {
-      out.push({ region, rows });
-    }
-  }
-  return out;
-})()
-"""
-
-CURRENCIES_EXTRACT_JS = r"""
-(() => {
-  const signedChg = (td) => {
-    if (!td) return '';
-    const dv = td.getAttribute('data-value');
-    if (dv != null && dv.trim() !== '') return dv.trim();
-    const txt = td.innerText.trim();
-    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
-    return txt;
-  };
-  const tables = Array.from(document.querySelectorAll('table'));
-  const out = [];
-  for (const tbl of tables) {
-    const colMap = {};
-    let col = 0;
-    const hdrRow = tbl.querySelector('thead tr');
-    const ths = hdrRow ? hdrRow.querySelectorAll('th') : tbl.querySelectorAll('thead th');
-    for (const th of ths) {
-      const label = th.innerText.trim().toLowerCase();
-      if (label && !(label in colMap)) {
-        colMap[label] = col;
-      }
-      const span = parseInt(th.getAttribute('colspan') || '1', 10);
-      col += (Number.isFinite(span) && span > 0) ? span : 1;
-    }
-    const idxPrice = ('price' in colMap) ? colMap['price'] : -1;
-    if (idxPrice < 0) continue;
-    const idxChg = ('chg' in colMap) ? colMap['chg'] : -1;
-    const idxPct = ('%chg' in colMap) ? colMap['%chg'] : (('%' in colMap) ? colMap['%'] : -1);
-    const idxWeekly = ('weekly' in colMap) ? colMap['weekly'] : -1;
-    const idxMonthly = ('monthly' in colMap) ? colMap['monthly'] : -1;
-    const idxYtd = ('ytd' in colMap) ? colMap['ytd'] : -1;
-    const idxYoy = ('yoy' in colMap) ? colMap['yoy'] : -1;
-    const rows = [];
-    for (const tr of tbl.querySelectorAll('tbody tr')) {
-      const tds = Array.from(tr.querySelectorAll('td'));
-      if (tds.length <= idxPrice) continue;
-      const pairTd = idxPrice > 0 ? tds[idxPrice - 1] : null;
-      const anchor = (pairTd && pairTd.querySelector('a')) || tr.querySelector('a');
-      const pairText = (anchor ? anchor.innerText : (pairTd ? pairTd.innerText : '')).trim();
-      const cell = (i) => (i >= 0 && i < tds.length ? tds[i].innerText.trim() : '');
-      rows.push({
-        symbol: tr.getAttribute('data-symbol') || '',
-        pair: pairText,
-        price: cell(idxPrice),
-        chg: idxChg >= 0 && idxChg < tds.length ? signedChg(tds[idxChg]) : '',
-        pct: cell(idxPct),
-        weekly: cell(idxWeekly),
-        monthly: cell(idxMonthly),
-        ytd: cell(idxYtd),
-        yoy: cell(idxYoy),
-        url: anchor ? (anchor.getAttribute('href') || '') : ''
-      });
-    }
-    if (rows.length > 0) {
-      out.push({ rows });
-    }
-  }
-  return out;
-})()
-"""
-
-COMMODITIES_EXTRACT_JS = r"""
-(() => {
-  const signedChg = (td) => {
-    if (!td) return '';
-    const dv = td.getAttribute('data-value');
-    if (dv != null && dv.trim() !== '') return dv.trim();
-    const txt = td.innerText.trim();
-    if (txt && !txt.startsWith('-') && td.querySelector('.market-negative-image')) return '-' + txt;
-    return txt;
-  };
-  const tables = Array.from(document.querySelectorAll('table'));
-  const out = [];
-  for (const tbl of tables) {
-    const colMap = {};
-    const hdrEntries = [];
-    let col = 0;
-    const hdrRow = tbl.querySelector('thead tr');
-    const ths = Array.from(hdrRow ? hdrRow.querySelectorAll('th') : tbl.querySelectorAll('thead th'));
-    for (const th of ths) {
-      const rawText = th.innerText.trim();
-      const label = rawText.toLowerCase();
-      hdrEntries.push({ col, text: rawText });
-      if (label && !(label in colMap)) {
-        colMap[label] = col;
-      }
-      const span = parseInt(th.getAttribute('colspan') || '1', 10);
-      col += (Number.isFinite(span) && span > 0) ? span : 1;
-    }
-    const idxPrice = ('price' in colMap) ? colMap['price'] : -1;
-    if (idxPrice < 0) continue;
-    const grpHdr = hdrEntries.find(e => e.col < idxPrice && e.text.length > 0);
-    const group = grpHdr ? grpHdr.text : 'Commodities';
-    const idxChg = ('chg' in colMap) ? colMap['chg'] : (('day' in colMap) ? colMap['day'] : -1);
-    const idxPct = ('%chg' in colMap) ? colMap['%chg'] : (('%' in colMap) ? colMap['%'] : -1);
-    const idxWeekly = ('weekly' in colMap) ? colMap['weekly'] : -1;
-    const idxMonthly = ('monthly' in colMap) ? colMap['monthly'] : -1;
-    const idxYtd = ('ytd' in colMap) ? colMap['ytd'] : -1;
-    const idxYoy = ('yoy' in colMap) ? colMap['yoy'] : -1;
-    const rows = [];
-    for (const tr of tbl.querySelectorAll('tbody tr')) {
-      const cells = [];
-      for (const td of tr.querySelectorAll('td')) {
-        const span = parseInt(td.getAttribute('colspan') || '1', 10);
-        const count = (Number.isFinite(span) && span > 0) ? span : 1;
-        for (let k = 0; k < count; k++) cells.push(td);
-      }
-      if (cells.length <= idxPrice) continue;
-      const nameTd = idxPrice > 0 ? cells[idxPrice - 1] : cells[0];
-      const anchor = nameTd ? nameTd.querySelector('a') : null;
-      const lines = (nameTd ? nameTd.innerText : '')
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean);
-      const anchorLines = (anchor ? anchor.innerText : '')
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean);
-      const name = (anchorLines[0] || '') || (lines[0] || '');
-      const unit = (lines.length > 1 && lines[lines.length - 1] !== name)
-        ? lines[lines.length - 1]
-        : '';
-      const cell = (i) => (i >= 0 && i < cells.length ? cells[i].innerText.trim() : '');
-      rows.push({
-        symbol: tr.getAttribute('data-symbol') || '',
-        name,
-        unit,
-        price: cell(idxPrice),
-        chg: idxChg >= 0 && idxChg < cells.length ? signedChg(cells[idxChg]) : '',
-        pct: cell(idxPct),
-        weekly: cell(idxWeekly),
-        monthly: cell(idxMonthly),
-        ytd: cell(idxYtd),
-        yoy: cell(idxYoy),
-        url: anchor ? (anchor.getAttribute('href') || '') : ''
-      });
-    }
-    if (rows.length > 0) {
-      out.push({ group, rows });
-    }
-  }
-  return out;
-})()
-"""
-
 # Pre-compiled, layout-free (textContent), direct-DOM-ref delta extractors.
 # Installed ONCE per tab into window.__tePoll; subsequent polls evaluate only
 # _POLL_CALL_JS (41 bytes) instead of re-sending & re-parsing ~14 KB of JS.
@@ -1198,8 +969,6 @@ TREEMAP_DELTA_FN_JS = r"""() => {
   return { full: out };
 }"""
 
-TREEMAP_DELTA_JS = f"({TREEMAP_DELTA_FN_JS})()"
-
 BONDS_DELTA_FN_JS = r"""() => {
   const signedChg = (td) => {
     if (!td) return '';
@@ -1300,8 +1069,6 @@ BONDS_DELTA_FN_JS = r"""() => {
   window.__tePrev = refs.length ? { trs: liveTrs, trLen, refs } : null;
   return { full };
 }"""
-
-BONDS_DELTA_JS = f"({BONDS_DELTA_FN_JS})()"
 
 CURRENCIES_DELTA_FN_JS = r"""() => {
   const signedChg = (td) => {
@@ -1436,8 +1203,6 @@ CURRENCIES_DELTA_FN_JS = r"""() => {
   window.__tePrev = refs.length ? { trs: liveTrs, trLen, refs } : null;
   return { full: rows.length ? [{ rows }] : [] };
 }"""
-
-CURRENCIES_DELTA_JS = f"({CURRENCIES_DELTA_FN_JS})()"
 
 COMMODITIES_DELTA_FN_JS = r"""() => {
   const signedChg = (td) => {
@@ -1614,8 +1379,6 @@ COMMODITIES_DELTA_FN_JS = r"""() => {
   window.__tePrev = refs.length ? { trs: liveTrs, trLen, refs } : null;
   return { full };
 }"""
-
-COMMODITIES_DELTA_JS = f"({COMMODITIES_DELTA_FN_JS})()"
 
 
 def _is_te_critical_url(url: str) -> bool:
