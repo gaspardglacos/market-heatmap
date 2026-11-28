@@ -2,7 +2,7 @@
 
 A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python PySide6 app that renders 8 asset classes as an interactive squarified treemap, updated every few seconds from live Trading Economics feeds read through a local headless-browser CDP engine.
 
-![Main map — all eight asset classes live](docs/screenshot-main.png)
+![Obscura Market Scanner](screenshot.png)
 
 - **US Stocks, EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies, Commodities** — one canvas, grouped by sector / region / country
 - **Live 5-second refresh** without tripping rate limits: staggered tab opens, blue-green tab renewal, exponential backoff with jitter on `403`/`429`/`503`, periodic browser recycling
@@ -10,10 +10,6 @@ A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python
 - **US session awareness** — stock quotes freeze at the last regular close when NYSE/Nasdaq are closed; optional live pre-market / after-hours quotes and a native↔USD price switch for EU & Asia stocks
 - **Screening** — real-time accent-insensitive search, sector pinning, watchlist, ±% alert rings, Top Movers strip, per-category freshness dots
 - **Native Windows 11 chrome** — frameless DWM rounded corners, Snap/Aero-Snap, custom caption buttons; zero popups: hover for rich tooltips, double-click for the source page
-
-![US Stocks treemap](docs/screenshot-stocks.png) ![Currencies + FX Strength Meter](docs/screenshot-currencies.png)
-
-![Asia Stocks — TE markets plus the Yahoo-backed South Korea group](docs/screenshot-asia.png)
 
 ## How it works
 
@@ -55,7 +51,7 @@ Useful flags: `--interval 10` (refresh cadence), `--verbose` (status stream), `-
 $env:QT_QPA_PLATFORM="offscreen"; python -m pytest tests/ -q
 ```
 
-232 tests — parser and cross-rate math pinned to exact values, offscreen GUI and pixel-regression tests, worker-thread failure paths, mutation-verified property tests. The suite is hermetic: no browser, no network. The screenshots in `docs/` are real captures from the live app (`docs/_capture_screenshots.py`).
+232 tests — parser and cross-rate math pinned to exact values, offscreen GUI and pixel-regression tests, worker-thread failure paths, mutation-verified property tests. The suite is hermetic: no browser, no network.
 
 ## Known limitations
 
