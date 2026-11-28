@@ -56,10 +56,10 @@ A standalone pure-Python desktop market heatmap scanner styled after the officia
 
 ```powershell
 # Run the desktop scanner
-python market_scanner.py
+python main.py
 
 # Run with custom poll interval (seconds) or verbose status logging
-python market_scanner.py --interval 5 --verbose
+python main.py --interval 5 --verbose
 
 # Install pinned dependencies
 pip install -r requirements.txt
@@ -74,7 +74,7 @@ $env:QT_QPA_PLATFORM="offscreen"; python -m pytest tests/ -v
 
 ```text
 ├── SPEC.md                 → Living project specification
-├── market_scanner.py       → CLI entry point launching QApplication + MainWindow
+├── main.py                → CLI entry point launching QApplication + MainWindow
 ├── requirements.txt        → Pinned runtime & test dependencies
 ├── scanner/
 │   ├── __init__.py

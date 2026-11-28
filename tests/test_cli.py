@@ -10,7 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def test_cli_help_documents_interval_and_verbose():
     out = subprocess.run(
-        [sys.executable, str(ROOT / "market_scanner.py"), "--help"],
+        [sys.executable, str(ROOT / "main.py"), "--help"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -35,7 +35,7 @@ def test_cli_without_obscura_prints_install_instructions(monkeypatch):
     out = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "market_scanner.py"),
+            str(ROOT / "main.py"),
             "--obscura-bin",
             "definitely-not-a-real-browser-binary-xyz",
         ],

@@ -29,7 +29,7 @@ MISSING_OBSCURA_MESSAGE = (
     "the Releases page; note that scoop's default manifest is non-stealth).\n"
     "\n"
     "If it is already installed somewhere unusual, point this app at it:\n"
-    "    python market_scanner.py --obscura-bin C:/path/to/obscura.exe"
+    "    python main.py --obscura-bin C:/path/to/obscura.exe"
 )
 
 

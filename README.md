@@ -44,10 +44,10 @@ pip install -r requirements.txt
 **Step 3 — run:**
 
 ```powershell
-python market_scanner.py
+python main.py
 ```
 
-> If Obscura is already installed somewhere unusual, point the scanner at it: `python market_scanner.py --obscura-bin C:/path/to/obscura.exe`. If it can't be found, the app exits immediately with a message telling you exactly this.
+> If Obscura is already installed somewhere unusual, point the scanner at it: `python main.py --obscura-bin C:/path/to/obscura.exe`. If it can't be found, the app exits immediately with a message telling you exactly this.
 
 Useful flags: `--interval 10` (refresh cadence), `--verbose` (status stream), `--refresh-minutes`, `--recycle-hours`, `--market-open 09:30 --market-close 16:00`.
 
