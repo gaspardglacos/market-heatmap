@@ -1,5 +1,7 @@
 # Market Heatmap
 
+**A complete, ready-to-run market heatmap — not a bring-your-own-data framework.** All 8 asset classes stream live market data the moment you launch it: **no API key, no subscription, no account, no data to plug in** — the data pipeline is the product, built in and working. The only prerequisites are Python and the free, open-source Obscura browser engine. Clone, install, run — free forever.
+
 A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python PySide6 app that renders 8 asset classes as an interactive squarified treemap, updated every few seconds from live Trading Economics feeds read through [Obscura](https://github.com/h4ckf0r0day/obscura), a local headless-browser engine.
 
 ![Market Heatmap](screenshot.png)
