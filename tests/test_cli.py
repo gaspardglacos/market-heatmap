@@ -26,6 +26,26 @@ def test_cli_help_documents_interval_and_verbose():
         assert flag in out.stdout
 
 
+def test_cli_rejects_non_finite_interval():
+    """`--interval inf` must fail fast, not freeze the app after one poll.
+
+    The poll box and the settings restore path both reject non-finite
+    intervals; the CLI flag path must enforce the same rule.
+    """
+    for bad in ("inf", "-1", "0", "nan"):
+        out = subprocess.run(
+            [sys.executable, str(ROOT / "main.py"), "--interval", bad],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**os.environ, "PATH": str(ROOT)},  # preflight won't find obscura either
+        )
+        assert out.returncode != 0, f"--interval {bad} was accepted"
+        # Clear message, no traceback.
+        assert "interval" in out.stderr.lower() or "interval" in out.stdout.lower()
+        assert "Traceback" not in (out.stderr + out.stdout)
+
+
 def test_cli_without_obscura_prints_install_instructions(monkeypatch):
     """A cloner who has not installed Obscura must be told how, not shown a
     localized WinError. Hermetic: PATH is stripped and --obscura-bin points

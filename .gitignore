@@ -7,4 +7,3 @@ __pycache__/
 *.png
 !screenshot.png
 !scanner/assets/*.png
-!docs/*.png

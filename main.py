@@ -6,6 +6,7 @@ Entry point for the Market Heatmap desktop application.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shutil
 import signal
@@ -110,6 +111,16 @@ def main() -> None:
     )
     if session_clock.open_time >= session_clock.close_time:
         raise SystemExit("--market-open must be earlier than --market-close")
+
+    # Same finiteness rule the poll box and settings restore already enforce:
+    # inf/nan pass a plain `> 0` check and would make the fixed-cadence loop
+    # sleep forever after one poll.
+    if args.interval is not None and not (
+        math.isfinite(args.interval) and args.interval > 0
+    ):
+        raise SystemExit(
+            f"--interval must be a finite positive number of seconds, got {args.interval!r}"
+        )
 
     check_obscura_available(args.obscura_bin)
 

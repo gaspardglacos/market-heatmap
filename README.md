@@ -15,7 +15,7 @@ A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python
 
 ## How it works
 
-One persistent `obscura serve --stealth` process keeps at most six Trading Economics overview tabs open. A hand-rolled **Chrome DevTools Protocol client** (a single WebSocket, no Selenium/Playwright/Node) multiplexes calls by message id and polls each tab with a delta-extraction protocol: a tiny JS function is installed once per tab, then steady-state polls cost ~7 bytes and only changed tiles are patched — so a 494-stock map refreshes on a fixed cadence with near-zero overhead. A shared disk cache serves ~7 MB of immutable CDN JavaScript to tabs 2..6 with zero repeat transfers, and ad/tracker URLs are blocked at the network layer.
+One persistent `obscura serve --stealth` process keeps at most six Trading Economics overview tabs open. A hand-rolled **Chrome DevTools Protocol client** (a single WebSocket, no Selenium/Playwright/Node) multiplexes calls by message id and polls each tab with a delta-extraction protocol: a tiny JS function is installed once per tab, then steady-state polls cost ~7 bytes and only changed tiles are patched — so a ~500-stock map refreshes on a fixed cadence with near-zero overhead. A shared disk cache serves ~7 MB of immutable CDN JavaScript to tabs 2..6 with zero repeat transfers, and ad/tracker URLs are blocked at the network layer.
 
 EU & Asia stocks come from Trading Economics' per-market treemaps (one bounded, deadline-capped HTTP read per country, grouped by country); only markets TE doesn't publish (South Korea) fall back to Yahoo Finance, badged on the tile.
 
@@ -34,7 +34,7 @@ The layout engine is a **pure-Python squarified treemap** with balanced `sqrt(co
 **Step 1 — clone and install the Python dependencies:**
 
 ```powershell
-git clone <this repo>
+git clone https://github.com/gaspardglacos/market-heatmap.git
 cd market-heatmap
 pip install -r requirements.txt
 ```
@@ -66,7 +66,7 @@ Useful flags: `--interval 10` (refresh cadence), `--verbose` (status stream), `-
 $env:QT_QPA_PLATFORM="offscreen"; python -m pytest tests/ -q
 ```
 
-232 tests — parser and cross-rate math pinned to exact values, offscreen GUI and pixel-regression tests, worker-thread failure paths, mutation-verified property tests. The suite is hermetic: no browser, no network.
+233 tests — parser and cross-rate math pinned to exact values, offscreen GUI and pixel-regression tests, worker-thread failure paths, mutation-verified property tests. The suite is hermetic: no browser, no network.
 
 ## Known limitations
 
