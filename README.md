@@ -1,8 +1,8 @@
-# Obscura Market Scanner
+# Market Heatmap
 
 A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python PySide6 app that renders 8 asset classes as an interactive squarified treemap, updated every few seconds from live Trading Economics feeds read through [Obscura](https://github.com/h4ckf0r0day/obscura), a local headless-browser engine.
 
-![Obscura Market Scanner](screenshot.png)
+![Market Heatmap](screenshot.png)
 
 - **US Stocks, EU Stocks, Asia Stocks, Indexes, Cryptos, Bonds, Currencies, Commodities** — one canvas, grouped by sector / region / country
 - **Live 5-second refresh** without tripping rate limits: staggered tab opens, blue-green tab renewal, exponential backoff with jitter on `403`/`429`/`503`, periodic browser recycling
@@ -33,7 +33,7 @@ The layout engine is a **pure-Python squarified treemap** with balanced `sqrt(co
 
 ```powershell
 git clone <this repo>
-cd market-scanner
+cd market-heatmap
 pip install -r requirements.txt
 ```
 

@@ -126,7 +126,7 @@ from scanner.workers import (
 )
 
 
-_SETTINGS_ORG = "obscura-market-scanner"
+_SETTINGS_ORG = "market-heatmap"
 _SETTINGS_APP = "MainWindow"
 
 
@@ -204,7 +204,7 @@ class MainWindow(QMainWindow):
         session_clock: SessionClock | None = None,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Obscura Market Scanner")
+        self.setWindowTitle("Market Heatmap")
         app_icon = load_app_icon()
         if not app_icon.isNull():
             self.setWindowIcon(app_icon)

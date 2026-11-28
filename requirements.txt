@@ -1,4 +1,4 @@
-# Obscura Market Heatmap Scanner
+# Market Heatmap
 # Python 3.14
 
 # Runtime

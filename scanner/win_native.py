@@ -21,7 +21,7 @@ DWMWCP_ROUND = 2
 
 S_OK = 0
 
-APP_USER_MODEL_ID = "obscura.market.scanner"
+APP_USER_MODEL_ID = "market.heatmap.scanner"
 
 # Win32 window style & SetWindowPos constants for native frameless Aero Snap
 GWL_STYLE = -16

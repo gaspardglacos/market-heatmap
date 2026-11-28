@@ -1,4 +1,4 @@
-# Spec: Obscura Market Heatmap Scanner
+# Spec: Market Heatmap
 
 ## Capability Map
 

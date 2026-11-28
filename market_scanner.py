@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Entry point for the Obscura Market Heatmap Scanner desktop application.
+Entry point for the Market Heatmap desktop application.
 """
 
 from __future__ import annotations
