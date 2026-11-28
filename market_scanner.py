@@ -6,12 +6,51 @@ Entry point for the Obscura Market Heatmap Scanner desktop application.
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import signal
 import sys
 from datetime import time
 
 from scanner.session import SessionClock
 from scanner.ui import run_app
+
+OBSCURA_INSTALL_URL = "https://github.com/h4ckf0r0day/obscura"
+
+MISSING_OBSCURA_MESSAGE = (
+    "Obscura not found: {bin_name!r} is not on PATH and not an executable file.\n"
+    "\n"
+    "This scanner reads live Trading Economics feeds through Obscura, a local\n"
+    "headless browser, so it must be installed first (the app launches and\n"
+    "manages it automatically - you never run it by hand).\n"
+    "\n"
+    "Install it from: " + OBSCURA_INSTALL_URL + "\n"
+    "The scanner needs a STEALTH build (Windows: the '-stealth' archive from\n"
+    "the Releases page; note that scoop's default manifest is non-stealth).\n"
+    "\n"
+    "If it is already installed somewhere unusual, point this app at it:\n"
+    "    python market_scanner.py --obscura-bin C:/path/to/obscura.exe"
+)
+
+
+def check_obscura_available(obscura_bin: str) -> None:
+    """Fail fast with actionable instructions when Obscura is missing.
+
+    Popen on a missing binary raises an OS-level FileNotFoundError deep in
+    the worker startup path, surfacing in the GUI status bar as a cryptic
+    localized WinError. A missing prerequisite is a configuration problem:
+    check it before Qt launches and print how to fix it instead.
+    """
+    if os.path.isabs(obscura_bin) or os.sep in obscura_bin or (
+        os.path.altsep and os.path.altsep in obscura_bin
+    ):
+        # An explicit path: only that location counts as installed.
+        found = os.path.isfile(obscura_bin) and os.access(obscura_bin, os.X_OK)
+    else:
+        found = shutil.which(obscura_bin) is not None
+    if not found:
+        sys.stderr.write(MISSING_OBSCURA_MESSAGE.format(bin_name=obscura_bin) + "\n")
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -71,6 +110,8 @@ def main() -> None:
     )
     if session_clock.open_time >= session_clock.close_time:
         raise SystemExit("--market-open must be earlier than --market-close")
+
+    check_obscura_available(args.obscura_bin)
 
     # A real KeyboardInterrupt handler instead of SIG_DFL: on Windows,
     # SIG_DFL hard-terminates the process WITHOUT running Python atexit, so

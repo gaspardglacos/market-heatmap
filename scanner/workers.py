@@ -699,6 +699,15 @@ class ScannerWorker(QThread):
         try:
             ready_ms = await self._client.start()
             self.status_changed.emit("Connecting to live feeds...")
+        except FileNotFoundError:
+            # Obscura binary missing at runtime (e.g. uninstalled after the
+            # app started, or run_app used without the CLI preflight).
+            self.status_changed.emit(
+                "Startup error: Obscura not found. Install the stealth build "
+                "from github.com/h4ckf0r0day/obscura/releases, or pass "
+                "--obscura-bin <path>. See README for details."
+            )
+            return
         except Exception as exc:
             self.status_changed.emit(f"Startup error: {exc}")
             return

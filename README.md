@@ -1,6 +1,6 @@
 # Obscura Market Scanner
 
-A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python PySide6 app that renders 8 asset classes as an interactive squarified treemap, updated every few seconds from live Trading Economics feeds read through a local headless-browser CDP engine.
+A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python PySide6 app that renders 8 asset classes as an interactive squarified treemap, updated every few seconds from live Trading Economics feeds read through [Obscura](https://github.com/h4ckf0r0day/obscura), a local headless-browser engine.
 
 ![Obscura Market Scanner](screenshot.png)
 
@@ -29,12 +29,25 @@ The layout engine is a **pure-Python squarified treemap** with balanced `sqrt(co
 
 ## Quick start
 
+**Step 1 — clone and install the Python dependencies:**
+
 ```powershell
+git clone <this repo>
+cd market-scanner
 pip install -r requirements.txt
+```
+
+**Step 2 — install [Obscura](https://github.com/h4ckf0r0day/obscura) (required, one-time):** the scanner reads its live feeds through Obscura, a single-binary Rust headless browser, and it is **not** a pip package — the app cannot run without it. On Windows, download the **`-stealth`** archive from the [Releases page](https://github.com/h4ckf0r0day/obscura/releases) (the scanner needs the stealth build; scoop's default manifest is non-stealth), extract it, and put the folder on your PATH. Full instructions for all platforms are in the [Obscura repository](https://github.com/h4ckf0r0day/obscura). The app then launches and manages Obscura entirely in the background — you never run it by hand.
+
+**Step 3 — run:**
+
+```powershell
 python market_scanner.py
 ```
 
-Useful flags: `--interval 10` (refresh cadence), `--verbose` (status stream), `--refresh-minutes`, `--recycle-hours`, `--obscura-bin <path>`, `--market-open 09:30 --market-close 16:00`.
+> If Obscura is already installed somewhere unusual, point the scanner at it: `python market_scanner.py --obscura-bin C:/path/to/obscura.exe`. If it can't be found, the app exits immediately with a message telling you exactly this.
+
+Useful flags: `--interval 10` (refresh cadence), `--verbose` (status stream), `--refresh-minutes`, `--recycle-hours`, `--market-open 09:30 --market-close 16:00`.
 
 | Shortcut | Action |
 |---|---|
