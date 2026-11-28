@@ -13,6 +13,8 @@ A **Finviz-style live market heatmap for the Windows desktop** — a pure-Python
 
 ![US Stocks treemap](docs/screenshot-stocks.png) ![Currencies + FX Strength Meter](docs/screenshot-currencies.png)
 
+![Asia Stocks — TE markets plus the Yahoo-backed South Korea group](docs/screenshot-asia.png)
+
 ## How it works
 
 One persistent `obscura serve --stealth` process keeps at most six Trading Economics overview tabs open. A hand-rolled **Chrome DevTools Protocol client** (a single WebSocket, no Selenium/Playwright/Node) multiplexes calls by message id and polls each tab with a delta-extraction protocol: a tiny JS function is installed once per tab, then steady-state polls cost ~7 bytes and only changed tiles are patched — so a 494-stock map refreshes on a fixed cadence with near-zero overhead. A shared disk cache serves ~7 MB of immutable CDN JavaScript to tabs 2..6 with zero repeat transfers, and ad/tracker URLs are blocked at the network layer.
