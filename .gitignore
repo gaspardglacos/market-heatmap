@@ -5,3 +5,4 @@ __pycache__/
 # Ad-hoc debug screenshots
 *.png
 !scanner/assets/*.png
+!docs/*.png
